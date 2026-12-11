@@ -1,0 +1,39 @@
+{
+  "name": "seek2mp4",
+  "version": "0.1.0",
+  "description": "Deterministic HTML-to-MP4 renderer using Electron offscreen shared-texture capture and WebGL2 subframe accumulation.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "seek2mp4": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "electron",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "electron": "45.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

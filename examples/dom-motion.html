@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>seek2mp4 DOM Motion Example</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: linear-gradient(160deg, #0d1117 0%, #161b22 50%, #1f2937 100%);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #f0f6fc;
+  }
+  .stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+  }
+  .card {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 72%;
+    padding: 48px 40px;
+    border-radius: 24px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 2px solid rgba(255, 255, 255, 0.14);
+    transform: translate(-50%, -50%);
+    text-align: center;
+  }
+  .title {
+    font-size: 72px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin-bottom: 16px;
+  }
+  .time {
+    font-size: 36px;
+    font-variant-numeric: tabular-nums;
+    color: #58a6ff;
+  }
+  .orb {
+    position: absolute;
+    width: 140px;
+    height: 140px;
+    border-radius: 50%;
+    background: #f97316;
+    box-shadow: 0 0 40px rgba(249, 115, 22, 0.5);
+  }
+  .bar {
+    position: absolute;
+    left: 10%;
+    bottom: 12%;
+    height: 16px;
+    width: 80%;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 100%;
+    background: #38bdf8;
+    transform-origin: left center;
+  }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="orb" id="orb"></div>
+  <div class="card" id="card">
+    <div class="title">seek2mp4</div>
+    <div class="time" id="time">t = 0.000s</div>
+  </div>
+  <div class="bar"><div class="bar-fill" id="fill"></div></div>
+</div>
+<script>
+  const orb = document.getElementById('orb');
+  const card = document.getElementById('card');
+  const timeEl = document.getElementById('time');
+  const fill = document.getElementById('fill');
+
+  window.seek = (t) => {
+    const w = document.documentElement.clientWidth;
+    const h = document.documentElement.clientHeight;
+    const angle = t * Math.PI * 1.5;
+    const ox = w * 0.5 + Math.cos(angle) * (w * 0.32) - 70;
+    const oy = h * 0.25 + Math.sin(angle * 2) * (h * 0.08) - 70;
+    orb.style.transform = `translate3d(${ox.toFixed(2)}px, ${oy.toFixed(2)}px, 0)`;
+
+    const bob = Math.sin(t * Math.PI * 2) * 18;
+    card.style.transform = `translate3d(-50%, calc(-50% + ${bob.toFixed(2)}px), 0)`;
+    timeEl.textContent = `t = ${t.toFixed(3)}s`;
+
+    const p = Math.max(0, Math.min(1, t / 3));
+    fill.style.transform = `scaleX(${p.toFixed(4)})`;
+  };
+</script>
+</body>
+</html>

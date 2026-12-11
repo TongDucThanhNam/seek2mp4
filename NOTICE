@@ -1,0 +1,8 @@
+seek2mp4
+Copyright 2026 The seek2mp4 authors
+
+This product includes software developed by The seek2mp4 authors.
+
+The WebGL2 dithering shader in electron/acc.html uses the PCG3D hash function
+from Mark Jarzynski and Marc Olano, "Hash Functions for GPU Rendering",
+Journal of Computer Graphics Techniques (JCGT), Vol. 9, No. 3, 2020.

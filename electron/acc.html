@@ -1,0 +1,1063 @@
+<!doctype html>
+<html>
+<body>
+<canvas id="c" width="16" height="16"></canvas>
+<script>
+'use strict';
+const { sharedTexture, ipcRenderer } = require('electron');
+const { spawn } = require('node:child_process');
+
+const MK = 8;
+const canvasEl = document.getElementById('c');
+const gl = canvasEl.getContext('webgl2', {
+  antialias: false,
+  premultipliedAlpha: false,
+  preserveDrawingBuffer: false
+});
+if (!gl) {
+  ipcRenderer.send('acc-loaded', { ok: false, error: 'WebGL2 context unavailable' });
+  throw new Error('WebGL2 context unavailable');
+}
+if (!gl.getExtension('EXT_color_buffer_float')) {
+  ipcRenderer.send('acc-loaded', { ok: false, error: 'WebGL2 EXT_color_buffer_float unavailable' });
+  throw new Error('WebGL2 EXT_color_buffer_float unavailable');
+}
+canvasEl.addEventListener('webglcontextlost', (e) => {
+  e.preventDefault();
+  failFatal('seek2mp4 accumulator WebGL2 context lost');
+});
+const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+const gpuRenderer = dbg
+  ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL))
+  : String(gl.getParameter(gl.RENDERER));
+
+const compileShader = (type, src) => {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    throw new Error(gl.getShaderInfoLog(s) || 'Shader compile failed');
+  }
+  return s;
+};
+
+const createProgram = (fsSrc) => {
+  const p = gl.createProgram();
+  gl.attachShader(
+    p,
+    compileShader(
+      gl.VERTEX_SHADER,
+      '#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}'
+    )
+  );
+  gl.attachShader(p, compileShader(gl.FRAGMENT_SHADER, fsSrc));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(p) || 'Program link failed');
+  }
+  return p;
+};
+
+const addP = createProgram(
+  '#version 300 es\nprecision highp float;'
+  + 'uniform highp sampler2D tex;uniform float uWeight;out vec4 o;'
+  + 'void main(){o=floor(texelFetch(tex,ivec2(gl_FragCoord.xy),0)*255.+.5)*uWeight;}'
+);
+
+// PCG3D hash from Mark Jarzynski and Marc Olano, "Hash Functions for GPU Rendering", JCGT 2020.
+const yuvFinP = createProgram(`#version 300 es
+precision highp float;
+precision highp int;
+uniform highp sampler2D sum;
+uniform int uW;
+uniform int uH;
+uniform int uSub;
+uniform uint uSeed;
+out float o;
+uvec3 pcg(uvec3 v){
+  v=v*1664525u+1013904223u;
+  v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;
+  v^=v>>16u;
+  v.x+=v.y*v.z;v.y+=v.z*v.x;v.z+=v.x*v.y;
+  return v;
+}
+vec3 sampleRgb(ivec2 p) {
+  ivec3 si = ivec3(texelFetch(sum, p, 0).rgb + 0.5);
+  vec3 q = vec3((si + (uSub >> 1)) / uSub);
+  vec3 n = vec3(pcg(uvec3(uvec2(p), uSeed)) % 3u) - 1.0;
+  return clamp(q + n, 0.0, 255.0);
+}
+void main() {
+  ivec2 fc = ivec2(gl_FragCoord.xy);
+  int yBytes = uW * uH;
+  int halfW = uW >> 1;
+  int cBytes = halfW * (uH >> 1);
+  int off = fc.y * uW + fc.x;
+  if (off < yBytes) {
+    vec3 c = sampleRgb(fc);
+    float y = 16.0 + (0.182586 * c.r + 0.614231 * c.g + 0.062007 * c.b);
+    o = clamp(floor(y + 0.5), 16.0, 235.0) / 255.0;
+  } else if (off < yBytes + cBytes) {
+    int idx = off - yBytes;
+    int ux = (idx % halfW) * 2;
+    int uy = (idx / halfW) * 2;
+    vec3 c = 0.25 * (
+      sampleRgb(ivec2(ux, uy)) + sampleRgb(ivec2(ux + 1, uy)) +
+      sampleRgb(ivec2(ux, uy + 1)) + sampleRgb(ivec2(ux + 1, uy + 1))
+    );
+    float u = 128.0 + (-0.100644 * c.r - 0.338572 * c.g + 0.439216 * c.b);
+    o = clamp(floor(u + 0.5), 16.0, 240.0) / 255.0;
+  } else {
+    int idx = off - yBytes - cBytes;
+    int vx = (idx % halfW) * 2;
+    int vy = (idx / halfW) * 2;
+    vec3 c = 0.25 * (
+      sampleRgb(ivec2(vx, vy)) + sampleRgb(ivec2(vx + 1, vy)) +
+      sampleRgb(ivec2(vx, vy + 1)) + sampleRgb(ivec2(vx + 1, vy + 1))
+    );
+    float v = 128.0 + (0.439216 * c.r - 0.398942 * c.g - 0.040274 * c.b);
+    o = clamp(floor(v + 0.5), 16.0, 240.0) / 255.0;
+  }
+}`);
+
+const locAddTex = gl.getUniformLocation(addP, 'tex');
+const locAddWeight = gl.getUniformLocation(addP, 'uWeight');
+const locYuvSum = gl.getUniformLocation(yuvFinP, 'sum');
+const locYuvW = gl.getUniformLocation(yuvFinP, 'uW');
+const locYuvH = gl.getUniformLocation(yuvFinP, 'uH');
+const locYuvSub = gl.getUniformLocation(yuvFinP, 'uSub');
+const locYuvSeed = gl.getUniformLocation(yuvFinP, 'uSeed');
+
+const mkTex = (fmt, w, h, linear = false) => {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  const filter = linear ? gl.LINEAR : gl.NEAREST;
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  if (fmt) gl.texStorage2D(gl.TEXTURE_2D, 1, fmt, w, h);
+  return t;
+};
+
+const mkFbo = (t) => {
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  if (status !== gl.FRAMEBUFFER_COMPLETE) {
+    throw new Error('Incomplete WebGL framebuffer: 0x' + status.toString(16));
+  }
+  return f;
+};
+
+const vao = gl.createVertexArray();
+const mk = new Uint8Array(MK * 4);
+
+let W = 0, H = 0, yuvH = 0, sub = 8, ditherSeed = 1701;
+const MARKER_RING_SIZE = 2;
+const YUV_PBO_SLOTS = 2;
+const YUV_BUF_POOL_SIZE = 4;
+const MAX_LIVE_SYNCS = MARKER_RING_SIZE + YUV_PBO_SLOTS;
+const FENCE_WATCHDOG_MS = 5000;
+
+let sumTex = null, yuvTex = null, sumF = null, yuvF = null;
+let yuvBytes = 0;
+let markerSlots = [];
+let yuvSlots = [];
+let yuvRing = null;
+const incomingTexQueue = [];
+const pendingMarkerQueue = [];
+const pendingYuvQueue = [];
+let pollTimer = null;
+
+let ff = null;
+let ffExit = null;
+let ffErr = '';
+let ffClosed = false;
+let drainingFf = null;
+let pendingFfmpegArgs = null;
+let pendingFfmpegMeta = null;
+let liveFfmpegCount = 0;
+let activeFfEpoch = 0;
+let currentSegIndex = 0;
+
+let streaming = false;
+let finishing = false;
+let fatalError = null;
+let totalFrames = 0;
+let framesEncoded = 0;
+let nextExpected = 1;
+let subInFrame = 0;
+let epoch = 0;
+let accumMask = 0;
+let accumWeightSum = 0;
+let rejectedStale = 0;
+let rewinds = 0;
+let maxRewinds = 200;
+let captureGaps = 0;
+let lastCaptureSeq = 0;
+let markerDisagreements = 0;
+let syncsCreated = 0;
+let syncsDeleted = 0;
+let syncsLive = 0;
+let readMs = 0;
+let accumMs = 0;
+let lastProgressSent = 0;
+
+const cancelFencePoll = () => {
+  if (pollTimer !== null) {
+    window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+};
+
+const failFatal = (msg) => {
+  if (fatalError) return;
+  fatalError = String(msg);
+  streaming = false;
+  cancelFencePoll();
+  ipcRenderer.send('acc-fatal', { error: fatalError });
+};
+
+const clearSum = () => {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sumF);
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  accumMask = 0;
+  accumWeightSum = 0;
+};
+
+const addTexToSum = (tex, weight = 1, subIdx = -1) => {
+  if (subIdx >= 0) {
+    const bit = 1 << subIdx;
+    if ((accumMask & bit) !== 0) {
+      failFatal('seek2mp4 duplicate subframe accumulation at frame ' + framesEncoded + ' k=' + subIdx + ' mask=0x' + accumMask.toString(16));
+      return;
+    }
+    accumMask |= bit;
+    accumWeightSum += weight;
+  }
+  const tAccum = performance.now();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, sumF);
+  gl.viewport(0, 0, W, H);
+  gl.useProgram(addP);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.uniform1i(locAddTex, 0);
+  gl.uniform1f(locAddWeight, weight);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE);
+  gl.blendEquation(gl.FUNC_ADD);
+  gl.bindVertexArray(vao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  gl.disable(gl.BLEND);
+  accumMs += performance.now() - tAccum;
+};
+
+const createFenceSync = (kind) => {
+  if (syncsLive >= MAX_LIVE_SYNCS) {
+    failFatal('seek2mp4 WebGL fenceSync live bound exceeded (' + syncsLive + '/' + MAX_LIVE_SYNCS + ') on ' + kind);
+    return null;
+  }
+  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  if (!sync) {
+    failFatal('seek2mp4 WebGL fenceSync returned null on ' + kind);
+    return null;
+  }
+  gl.flush();
+  syncsCreated++;
+  syncsLive++;
+  return { sync, createdAt: performance.now() };
+};
+
+const deleteFenceSync = (sync) => {
+  if (!sync) return;
+  try { gl.deleteSync(sync); } catch {}
+  syncsDeleted++;
+  syncsLive--;
+  if (syncsLive < 0) {
+    failFatal('seek2mp4 WebGL fenceSync double-delete detected (live=' + syncsLive + ')');
+  }
+};
+
+// BEGIN YUV_BUFFER_RING
+const createYuvBufferRing = ({ frameBytes, poolSize, getStream, isDeferred, isClosed, hasPendingGpu }) => {
+  const pool = [];
+  for (let i = 0; i < poolSize; i++) pool.push(Buffer.allocUnsafe(frameBytes));
+  const queue = [];
+  let writePaused = false;
+  let inFlightWrites = 0;
+  let aborted = false;
+  let drainEpoch = 0;
+  const idleResolvers = [];
+
+  const borrow = () => (pool.length > 0 ? pool.pop() : Buffer.allocUnsafe(frameBytes));
+  const release = (buf) => {
+    if (buf && buf.length === frameBytes && pool.length < poolSize) {
+      pool.push(buf);
+    }
+  };
+  const maybeResolveIdle = () => {
+    if (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0) {
+      while (idleResolvers.length > 0) {
+        const fn = idleResolvers.shift();
+        try { fn(); } catch {}
+      }
+    }
+  };
+  const pump = () => {
+    if (aborted) return;
+    if (isDeferred()) return;
+    while (!writePaused && queue.length > 0 && !aborted) {
+      const w = queue[0];
+      const stream = getStream();
+      if (isClosed() || !stream || !stream.writable) {
+        queue.shift();
+        w.refs -= w.remaining;
+        w.remaining = 0;
+        if (w.refs <= 0) release(w.buf);
+        if (w.onDone) { const cb = w.onDone; w.onDone = null; cb(); }
+        continue;
+      }
+      w.remaining--;
+      inFlightWrites++;
+      const ok = stream.write(w.buf, () => {
+        inFlightWrites--;
+        w.refs--;
+        if (w.refs <= 0) release(w.buf);
+        maybeResolveIdle();
+      });
+      if (w.remaining === 0) {
+        queue.shift();
+        if (w.onDone) { const cb = w.onDone; w.onDone = null; cb(); }
+      }
+      if (!ok) {
+        writePaused = true;
+        const myEpoch = drainEpoch;
+        stream.once('drain', () => {
+          if (myEpoch !== drainEpoch) return;
+          writePaused = false;
+          pump();
+          maybeResolveIdle();
+        });
+        break;
+      }
+    }
+    maybeResolveIdle();
+  };
+  const enqueue = (buf, repeatCount, onDone) => {
+    if (aborted) {
+      release(buf);
+      if (onDone) { try { onDone(); } catch {} }
+      return;
+    }
+    queue.push({ buf, remaining: repeatCount, refs: repeatCount, onDone: onDone || null });
+    pump();
+  };
+  const abort = () => {
+    aborted = true;
+    drainEpoch++;
+    while (queue.length > 0) {
+      const w = queue.shift();
+      w.refs -= w.remaining;
+      w.remaining = 0;
+      if (w.refs <= 0) release(w.buf);
+      if (w.onDone) { const cb = w.onDone; w.onDone = null; try { cb(); } catch {} }
+    }
+    writePaused = false;
+    maybeResolveIdle();
+  };
+  const reset = () => {
+    aborted = false;
+    drainEpoch++;
+    writePaused = false;
+  };
+  const waitIdle = () => {
+    if (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      idleResolvers.push(resolve);
+      maybeResolveIdle();
+    });
+  };
+  return {
+    borrow,
+    release,
+    enqueue,
+    pump,
+    abort,
+    reset,
+    waitIdle,
+    maybeResolveIdle,
+    stats: () => ({ poolCount: pool.length, queueLength: queue.length, writePaused, inFlightWrites, aborted })
+  };
+};
+// END YUV_BUFFER_RING
+
+const maybeResolveYuvIdle = () => { if (yuvRing) yuvRing.maybeResolveIdle(); };
+const pumpYuvWrites = () => { if (yuvRing) yuvRing.pump(); };
+
+const completeYuvJob = (job) => {
+  if (job.slot.sync) {
+    deleteFenceSync(job.slot.sync);
+    job.slot.sync = null;
+    job.slot.syncCreatedAt = 0;
+  }
+  const buf = yuvRing.borrow();
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, job.slot.pbo);
+  gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, buf);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  job.slot.state = 'FREE';
+  readMs += performance.now() - job.tQueued;
+  yuvRing.enqueue(buf, job.repeatCount, job.onWritten);
+};
+
+const drainPendingYuv = (forceOne = false) => {
+  while (pendingYuvQueue.length > 0) {
+    const job = pendingYuvQueue[0];
+    const st = gl.getSyncParameter(job.slot.sync, gl.SYNC_STATUS);
+    if (st !== gl.SIGNALED) {
+      gl.flush();
+      if (!forceOne) {
+        if (job.slot.syncCreatedAt > 0 && performance.now() - job.slot.syncCreatedAt > FENCE_WATCHDOG_MS) {
+          pendingYuvQueue.shift();
+          deleteFenceSync(job.slot.sync);
+          job.slot.sync = null;
+          job.slot.syncCreatedAt = 0;
+          job.slot.state = 'FREE';
+          failFatal('seek2mp4 WebGL fenceSync watchdog timeout (>' + FENCE_WATCHDOG_MS + 'ms) on YUV readback');
+        }
+        break;
+      }
+      gl.finish();
+    }
+    pendingYuvQueue.shift();
+    completeYuvJob(job);
+    if (forceOne) break;
+  }
+  maybeResolveYuvIdle();
+};
+
+const enqueueYuvPboReadback = (tStart, repeatCount = 1) => {
+  let slot = yuvSlots.find((s) => s.state === 'FREE');
+  if (!slot) {
+    drainPendingYuv(true);
+    slot = yuvSlots.find((s) => s.state === 'FREE');
+  }
+  if (!slot) {
+    failFatal('seek2mp4 YUV PBO ring exhausted');
+    return null;
+  }
+  slot.state = 'PACKING';
+  gl.bindFramebuffer(gl.FRAMEBUFFER, yuvF);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.pbo);
+  gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+  gl.readPixels(0, 0, W, yuvH, gl.RED, gl.UNSIGNED_BYTE, 0);
+  gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+  const f = createFenceSync('yuv');
+  if (!f) {
+    slot.state = 'FREE';
+    return null;
+  }
+  slot.sync = f.sync;
+  slot.syncCreatedAt = f.createdAt;
+  const job = { slot, tQueued: tStart, repeatCount, onWritten: null };
+  pendingYuvQueue.push(job);
+  scheduleFencePoll();
+  return job;
+};
+
+const emitFrameFromSum = (divSub, expectedMask, expectedWeight) => {
+  if (expectedMask !== undefined && accumMask !== expectedMask) {
+    failFatal('seek2mp4 incomplete subframe bitmask at frame ' + framesEncoded + ': got 0x' + accumMask.toString(16) + ', expected 0x' + expectedMask.toString(16));
+    return null;
+  }
+  if (expectedWeight !== undefined && accumWeightSum !== expectedWeight) {
+    failFatal('seek2mp4 subframe weight mismatch at frame ' + framesEncoded + ': got ' + accumWeightSum + ', expected ' + expectedWeight);
+    return null;
+  }
+  const tRead = performance.now();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, yuvF);
+  gl.viewport(0, 0, W, yuvH);
+  gl.useProgram(yuvFinP);
+  gl.activeTexture(gl.TEXTURE0);
+  gl.bindTexture(gl.TEXTURE_2D, sumTex);
+  gl.uniform1i(locYuvSum, 0);
+  gl.uniform1i(locYuvW, W);
+  gl.uniform1i(locYuvH, H);
+  gl.uniform1i(locYuvSub, divSub);
+  gl.uniform1ui(locYuvSeed, ditherSeed);
+  gl.bindVertexArray(vao);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const yuvJob = enqueueYuvPboReadback(tRead, 1);
+  clearSum();
+  framesEncoded++;
+  const now = performance.now();
+  if (framesEncoded === totalFrames || now - lastProgressSent >= 200) {
+    lastProgressSent = now;
+    ipcRenderer.send('acc-progress', { frame: framesEncoded });
+  }
+  return yuvJob;
+};
+
+const releaseMarkerSlot = (slot) => {
+  if (slot.sync) {
+    deleteFenceSync(slot.sync);
+    slot.sync = null;
+    slot.syncCreatedAt = 0;
+  }
+  if (slot.vf) { try { slot.vf.close(); } catch {} slot.vf = null; }
+  if (slot.imp) { try { slot.imp.release(); } catch {} slot.imp = null; }
+  slot.state = 'FREE';
+};
+
+const releaseAllPendingMarkers = () => {
+  while (incomingTexQueue.length > 0) {
+    const item = incomingTexQueue.shift();
+    if (item && item.imp) { try { item.imp.release(); } catch {} }
+  }
+  while (pendingMarkerQueue.length > 0) {
+    const slot = pendingMarkerQueue.shift();
+    releaseMarkerSlot(slot);
+  }
+  for (const slot of markerSlots) {
+    if (slot.state !== 'FREE' || slot.sync || slot.vf || slot.imp) {
+      releaseMarkerSlot(slot);
+    }
+  }
+};
+
+const abortPendingYuv = () => {
+  while (pendingYuvQueue.length > 0) {
+    const job = pendingYuvQueue.shift();
+    if (job.slot.sync) {
+      deleteFenceSync(job.slot.sync);
+      job.slot.sync = null;
+      job.slot.syncCreatedAt = 0;
+    }
+    job.slot.state = 'FREE';
+  }
+  if (yuvRing) yuvRing.abort();
+};
+
+const flushAllPendingYuv = async () => {
+  cancelFencePoll();
+  while (pendingYuvQueue.length > 0) {
+    drainPendingYuv(true);
+  }
+  if (yuvRing) await yuvRing.waitIdle();
+};
+
+// Decodes the 8x1px RGB marker bar, requiring exact RGB consensus across all MK pixels.
+const decodeMarker = (px) => {
+  const r = px[0], g = px[1], b = px[2];
+  for (let i = 1; i < MK; i++) {
+    const o = i * 4;
+    if (px[o] !== r || px[o + 1] !== g || px[o + 2] !== b) {
+      markerDisagreements++;
+      return -1;
+    }
+  }
+  return r | (g << 8) | (b << 16);
+};
+
+const spawnFfmpeg = (ffmpegArgs, segIndex, segEpoch) => {
+  if (liveFfmpegCount > 0 || ff || drainingFf) {
+    failFatal('seek2mp4 invariant violation: attempted concurrent ffmpeg spawn (live=' + liveFfmpegCount + ')');
+    return;
+  }
+  const errBox = { text: '' };
+  ffErr = '';
+  ffClosed = false;
+  const proc = spawn(ffmpegArgs[0], ffmpegArgs.slice(1), {
+    stdio: ['pipe', 'ignore', 'pipe'],
+    windowsHide: true
+  });
+  proc.__errBox = errBox;
+  proc.__segEpoch = segEpoch;
+  proc.__segIndex = segIndex;
+  proc.__countedExit = false;
+  liveFfmpegCount++;
+  const markProcExited = () => {
+    if (!proc.__countedExit) {
+      proc.__countedExit = true;
+      liveFfmpegCount = Math.max(0, liveFfmpegCount - 1);
+    }
+  };
+  ff = proc;
+  if (proc.pid) ipcRenderer.send('ff-spawn', { pid: proc.pid, segIndex, segEpoch });
+  proc.stderr.on('data', (chunk) => {
+    errBox.text += chunk.toString('utf8');
+    if (errBox.text.length > 16384) errBox.text = errBox.text.slice(-16384);
+    if (ff === proc && proc.__segEpoch === activeFfEpoch) ffErr = errBox.text;
+  });
+  let resolveExit = null;
+  let exitSettled = false;
+  const settleExit = (res) => {
+    markProcExited();
+    if (!exitSettled) {
+      exitSettled = true;
+      if (resolveExit) resolveExit(res);
+    }
+  };
+  ffExit = new Promise((resolve) => { resolveExit = resolve; });
+  proc.on('error', (err) => {
+    errBox.text += '\n' + (err?.message || String(err));
+    if (ff === proc) ffClosed = true;
+    settleExit({ code: -1, sig: null, err: errBox.text });
+  });
+  proc.on('close', (code, sig) => {
+    if (ff === proc) ffClosed = true;
+    settleExit({ code: code ?? -1, sig, err: errBox.text });
+  });
+  proc.stdin.on('error', () => {
+    if (ff === proc) ffClosed = true;
+  });
+};
+
+ipcRenderer.on('init', (_event, cfg) => {
+  try {
+    W = cfg.W;
+    H = cfg.H;
+    yuvH = (H * 3) / 2;
+    sub = cfg.sub;
+    ditherSeed = cfg.ditherSeed >>> 0;
+    yuvBytes = W * yuvH;
+
+    markerSlots = [];
+    for (let i = 0; i < MARKER_RING_SIZE; i++) {
+      const tex = mkTex(gl.RGBA8, W, H + 1);
+      const fbo = mkFbo(tex);
+      const mkPbo = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, mkPbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, MK * 4, gl.STREAM_READ);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      markerSlots.push({ idx: i, tex, fbo, mkPbo, state: 'FREE', vf: null, imp: null, sync: null, syncCreatedAt: 0 });
+    }
+    yuvSlots = [];
+    for (let i = 0; i < YUV_PBO_SLOTS; i++) {
+      const pbo = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, yuvBytes, gl.STREAM_READ);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      yuvSlots.push({ idx: i, pbo, sync: null, syncCreatedAt: 0, state: 'FREE' });
+    }
+    yuvRing = createYuvBufferRing({
+      frameBytes: yuvBytes,
+      poolSize: YUV_BUF_POOL_SIZE,
+      getStream: () => (ff ? ff.stdin : null),
+      isDeferred: () => Boolean(pendingFfmpegArgs && !ff),
+      isClosed: () => ffClosed,
+      hasPendingGpu: () => pendingYuvQueue.length > 0
+    });
+    syncsCreated = 0;
+    syncsDeleted = 0;
+    syncsLive = 0;
+    markerDisagreements = 0;
+    sumTex = mkTex(gl.RGBA32F, W, H);
+    yuvTex = mkTex(gl.R8, W, yuvH);
+    sumF = mkFbo(sumTex);
+    yuvF = mkFbo(yuvTex);
+    clearSum();
+
+    ipcRenderer.send('acc-init', { ok: true, gpuRenderer });
+  } catch (err) {
+    ipcRenderer.send('acc-init', { ok: false, error: err instanceof Error ? err.message : String(err), gpuRenderer });
+  }
+});
+
+window.__beginSegment = (segCfg) => {
+  try {
+    streaming = false;
+    finishing = false;
+    fatalError = null;
+    cancelFencePoll();
+    releaseAllPendingMarkers();
+    abortPendingYuv();
+    if (syncsLive !== 0) {
+      throw new Error('seek2mp4 WebGL fenceSync leak before segment start: live=' + syncsLive);
+    }
+    syncsCreated = 0;
+    syncsDeleted = 0;
+    syncsLive = 0;
+    markerDisagreements = 0;
+    captureGaps = 0;
+    if (ff && !ffClosed) {
+      try { ff.kill(); } catch {}
+    }
+    ff = null;
+    ffExit = null;
+    ffClosed = false;
+    if (yuvRing) yuvRing.reset();
+    pendingFfmpegArgs = null;
+    pendingFfmpegMeta = null;
+    activeFfEpoch = typeof segCfg.segEpoch === 'number' ? segCfg.segEpoch : (activeFfEpoch + 1);
+    currentSegIndex = typeof segCfg.segIndex === 'number' ? segCfg.segIndex : currentSegIndex;
+    totalFrames = Number(segCfg.frames) || 0;
+    maxRewinds = Math.max(200, totalFrames * 4);
+    framesEncoded = 0;
+    nextExpected = 1;
+    subInFrame = 0;
+    epoch = (Number(segCfg.initialEpoch) || 0) & 0xf;
+    rejectedStale = 0;
+    rewinds = 0;
+    readMs = 0;
+    accumMs = 0;
+    lastProgressSent = 0;
+    clearSum();
+    if (drainingFf) {
+      pendingFfmpegArgs = segCfg.ffmpegArgs;
+      pendingFfmpegMeta = { segIndex: currentSegIndex, segEpoch: activeFfEpoch };
+    } else if (Array.isArray(segCfg.ffmpegArgs) && segCfg.ffmpegArgs.length > 0) {
+      spawnFfmpeg(segCfg.ffmpegArgs, currentSegIndex, activeFfEpoch);
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+};
+
+const sendAck = (payload, yuvJob) => {
+  if (yuvJob && payload.done) {
+    yuvJob.onWritten = () => ipcRenderer.send('acc-ack', payload);
+    return;
+  }
+  ipcRenderer.send('acc-ack', payload);
+};
+
+const startMarkerUploadIntoSlot = (slot, importedSharedTexture, syncMarker) => {
+  let vf = null;
+  try {
+    vf = importedSharedTexture.getVideoFrame();
+    const width = vf.displayWidth || vf.codedWidth || 0;
+    const height = vf.displayHeight || vf.codedHeight || 0;
+    if (!streaming || fatalError || framesEncoded >= totalFrames) {
+      try { vf.close(); } catch {}
+      try { importedSharedTexture.release(); } catch {}
+      return;
+    }
+    if (width !== W || height !== H + 1) {
+      rejectedStale++;
+      try { vf.close(); } catch {}
+      try { importedSharedTexture.release(); } catch {}
+      return;
+    }
+    if (syncMarker) {
+      if (pendingMarkerQueue.length > 0) {
+        drainPendingMarkers(true);
+        if (!streaming || fatalError || framesEncoded >= totalFrames) {
+          try { vf.close(); } catch {}
+          try { importedSharedTexture.release(); } catch {}
+          return;
+        }
+      }
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, slot.tex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H + 1, gl.RGBA, gl.UNSIGNED_BYTE, vf);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, slot.fbo);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+      gl.readPixels(0, H, MK, 1, gl.RGBA, gl.UNSIGNED_BYTE, mk);
+      try { vf.close(); } catch {}
+      vf = null;
+      try { importedSharedTexture.release(); } catch {}
+      if (streaming && !fatalError && framesEncoded < totalFrames) {
+        processVerifiedFrame(slot.tex, mk);
+      }
+      slot.state = 'FREE';
+      pumpIncomingQueue();
+      return;
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, slot.tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H + 1, gl.RGBA, gl.UNSIGNED_BYTE, vf);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, slot.fbo);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.mkPbo);
+    gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+    gl.readPixels(0, H, MK, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const f = createFenceSync('marker');
+    if (!f) {
+      if (vf) { try { vf.close(); } catch {} }
+      try { importedSharedTexture.release(); } catch {}
+      releaseMarkerSlot(slot);
+      return;
+    }
+    slot.sync = f.sync;
+    slot.syncCreatedAt = f.createdAt;
+    slot.vf = vf;
+    slot.imp = importedSharedTexture;
+    slot.state = 'PENDING_MARKER';
+    pendingMarkerQueue.push(slot);
+    scheduleFencePoll();
+  } catch (err) {
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    if (vf) { try { vf.close(); } catch {} }
+    try { importedSharedTexture.release(); } catch {}
+    releaseMarkerSlot(slot);
+    failFatal(err instanceof Error ? err.message : String(err));
+  }
+};
+
+const pumpIncomingQueue = () => {
+  while (incomingTexQueue.length > 0) {
+    if (!streaming || fatalError || framesEncoded >= totalFrames || markerSlots.length === 0) {
+      const item = incomingTexQueue.shift();
+      if (item && item.imp) { try { item.imp.release(); } catch {} }
+      continue;
+    }
+    const freeSlot = markerSlots.find((s) => s.state === 'FREE');
+    if (!freeSlot) break;
+    const item = incomingTexQueue.shift();
+    startMarkerUploadIntoSlot(freeSlot, item.imp, item.syncMarker);
+  }
+};
+
+const drainPendingMarkers = (forceAll = false) => {
+  while (pendingMarkerQueue.length > 0) {
+    const slot = pendingMarkerQueue[0];
+    const st = gl.getSyncParameter(slot.sync, gl.SYNC_STATUS);
+    if (st !== gl.SIGNALED) {
+      gl.flush();
+      if (!forceAll) {
+        if (slot.syncCreatedAt > 0 && performance.now() - slot.syncCreatedAt > FENCE_WATCHDOG_MS) {
+          pendingMarkerQueue.shift();
+          releaseMarkerSlot(slot);
+          failFatal('seek2mp4 WebGL fenceSync watchdog timeout (>' + FENCE_WATCHDOG_MS + 'ms) on marker readback');
+        }
+        break;
+      }
+      gl.finish();
+    }
+    pendingMarkerQueue.shift();
+    deleteFenceSync(slot.sync);
+    slot.sync = null;
+    slot.syncCreatedAt = 0;
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, slot.mkPbo);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, mk);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    const vf = slot.vf; slot.vf = null;
+    const imp = slot.imp; slot.imp = null;
+    if (vf) { try { vf.close(); } catch {} }
+    if (imp) { try { imp.release(); } catch {} }
+
+    if (streaming && !fatalError && framesEncoded < totalFrames) {
+      processVerifiedFrame(slot.tex, mk);
+    }
+    slot.state = 'FREE';
+    if (!forceAll) pumpIncomingQueue();
+  }
+};
+
+const pollFences = () => {
+  pollTimer = null;
+  if (fatalError) {
+    cancelFencePoll();
+    return;
+  }
+  drainPendingMarkers(false);
+  drainPendingYuv(false);
+  if (pendingMarkerQueue.length + pendingYuvQueue.length > 0 && !finishing) {
+    scheduleFencePoll();
+  }
+};
+
+const scheduleFencePoll = () => {
+  if (fatalError || finishing) return;
+  if (pollTimer !== null) return;
+  const delayMs = pendingMarkerQueue.length > 0 ? 4 : 8;
+  pollTimer = window.setTimeout(() => pollFences(), delayMs);
+};
+
+const processIncomingTexture = (importedSharedTexture, extraData) => {
+  if (extraData && typeof extraData.captureSeq === 'number') {
+    if (lastCaptureSeq > 0 && extraData.captureSeq !== lastCaptureSeq + 1) {
+      captureGaps += Math.max(1, extraData.captureSeq - lastCaptureSeq - 1);
+    }
+    lastCaptureSeq = extraData.captureSeq;
+  }
+  const syncMarker = Boolean(extraData && extraData.syncMarker);
+  if (pendingMarkerQueue.length > 0) drainPendingMarkers(false);
+  if (pendingYuvQueue.length > 0) drainPendingYuv(false);
+
+  if (!streaming || fatalError || framesEncoded >= totalFrames || markerSlots.length === 0) {
+    try { importedSharedTexture.release(); } catch {}
+    return;
+  }
+  const freeSlot = markerSlots.find((s) => s.state === 'FREE');
+  if (freeSlot && incomingTexQueue.length === 0) {
+    startMarkerUploadIntoSlot(freeSlot, importedSharedTexture, syncMarker);
+  } else {
+    incomingTexQueue.push({ imp: importedSharedTexture, syncMarker });
+    pumpIncomingQueue();
+  }
+};
+
+const processVerifiedFrame = (frameTex, mkBuf) => {
+  const raw = decodeMarker(mkBuf);
+  if (raw < 0) {
+    rejectedStale++;
+    return;
+  }
+  const ep = (raw >>> 20) & 0xf;
+  const id = raw & 0xfffff;
+  const fullSubMask = (1 << sub) - 1;
+
+  if (id === 0 || ep !== epoch || id < nextExpected) {
+    rejectedStale++;
+    return;
+  }
+  if (id > nextExpected) {
+    rewinds++;
+    if (rewinds > maxRewinds) {
+      failFatal('seek2mp4 rewind limit exceeded (' + rewinds + ') at frame ' + framesEncoded + '/' + totalFrames);
+      return;
+    }
+    epoch = (epoch + 1) & 0xf;
+    nextExpected = framesEncoded * sub + 1;
+    subInFrame = 0;
+    clearSum();
+    ipcRenderer.send('acc-ack', { status: 'rewind', rewindId: nextExpected, epoch });
+    return;
+  }
+
+  addTexToSum(frameTex, 1, subInFrame);
+  if (fatalError) return;
+
+  nextExpected++;
+  subInFrame++;
+
+  let yuvJob = null;
+  if (subInFrame === sub) {
+    ipcRenderer.send('acc-ack', { status: 'copied', id, epoch });
+    yuvJob = emitFrameFromSum(sub, fullSubMask, sub);
+    subInFrame = 0;
+  }
+
+  sendAck({ status: 'ok', id, epoch, done: framesEncoded >= totalFrames }, yuvJob);
+};
+
+sharedTexture.setSharedTextureReceiver(({ importedSharedTexture }, extraData) => {
+  processIncomingTexture(importedSharedTexture, extraData);
+});
+
+window.__startCapture = () => {
+  streaming = true;
+  return true;
+};
+
+window.__abort = () => {
+  finishing = true;
+  streaming = false;
+  pendingFfmpegArgs = null;
+  pendingFfmpegMeta = null;
+  cancelFencePoll();
+  releaseAllPendingMarkers();
+  abortPendingYuv();
+  if (ff && !ffClosed) {
+    try { ff.kill(); } catch {}
+  }
+  if (drainingFf && drainingFf.proc) {
+    try { drainingFf.proc.kill(); } catch {}
+  }
+  return true;
+};
+
+const buildFinishStats = (code, sig, errStr, drainMs) => {
+  const totalPaints = framesEncoded * sub;
+  return {
+    code,
+    signal: sig,
+    err: String(errStr || '').slice(-2000),
+    fatalError,
+    frames: framesEncoded,
+    subframes: totalPaints,
+    paints: totalPaints,
+    rejectedStale,
+    rewinds,
+    captureGaps,
+    markerDisagreements,
+    syncsCreated,
+    syncsDeleted,
+    syncsLive,
+    accumMs,
+    readMs,
+    drainMs,
+    gpuRenderer,
+    finalEpoch: epoch
+  };
+};
+
+const assertSyncsBalanced = (where) => {
+  if (syncsCreated !== syncsDeleted || syncsLive !== 0) {
+    failFatal(
+      'seek2mp4 WebGL fenceSync imbalance at ' + where
+      + ': created=' + syncsCreated + ', deleted=' + syncsDeleted + ', live=' + syncsLive
+    );
+  }
+};
+
+window.__waitDrainIdle = async () => {
+  if (drainingFf) {
+    await drainingFf.donePromise;
+  }
+  return true;
+};
+
+window.__finishAsyncDrain = async (segIndex, segEpoch) => {
+  const t0 = performance.now();
+  finishing = true;
+  streaming = false;
+  releaseAllPendingMarkers();
+  await flushAllPendingYuv();
+  assertSyncsBalanced('finishAsyncDrain');
+  const proc = ff;
+  const exitP = ffExit;
+  const stampEpoch = typeof segEpoch === 'number' ? segEpoch : activeFfEpoch;
+  ff = null;
+  ffExit = null;
+  ffClosed = false;
+  if (proc && proc.stdin && proc.stdin.writable) {
+    try { proc.stdin.end(); } catch {}
+  }
+  const flushMs = performance.now() - t0;
+  const stats = buildFinishStats(0, null, '', flushMs);
+  const entry = { segIndex, segEpoch: stampEpoch, proc, donePromise: null };
+  entry.donePromise = (exitP ? exitP : Promise.resolve({ code: 0, sig: null, err: '' })).then((exited) => {
+    const drainMs = performance.now() - t0;
+    if (drainingFf === entry) drainingFf = null;
+    ipcRenderer.send('acc-drain-done', {
+      segIndex,
+      segEpoch: stampEpoch,
+      code: exited.code,
+      sig: exited.sig,
+      err: String(exited.err || '').slice(-2000),
+      drainMs
+    });
+    if (pendingFfmpegArgs && !ff && !fatalError) {
+      const args = pendingFfmpegArgs;
+      const meta = pendingFfmpegMeta || { segIndex: currentSegIndex, segEpoch: activeFfEpoch };
+      pendingFfmpegArgs = null;
+      pendingFfmpegMeta = null;
+      spawnFfmpeg(args, meta.segIndex, meta.segEpoch);
+      pumpYuvWrites();
+    }
+    return exited;
+  });
+  drainingFf = entry;
+  return stats;
+};
+
+ipcRenderer.send('acc-loaded', { ok: true, gpuRenderer });
+</script>
+</body>
+</html>
