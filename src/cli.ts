@@ -55,8 +55,9 @@ Commands:
   render                      Render an HTML page that defines window.seek(t) to MP4.
 
 Render options:
-  -o, --output <path>         Output MP4 file path, or "-" to stream live fMP4 to stdout (required)
-  --format <fmt>              mp4 (+faststart, default) | fmp4 (fragmented live streaming MP4)
+  -o, --output <path>         Output video path (.mp4, or .mov/.webm with --transparent), or "-" for live fMP4
+  --transparent               Preserve RGBA alpha channel (ProRes 4444 .mov by default, or VP9 .webm for .webm)
+  --format <fmt>              mp4 (+faststart, default) | fmp4 | mov (ProRes 4444 alpha) | webm (VP9 alpha)
   --chunk-frames <n>          CMAF live fMP4 chunk size in frames for -o - (default: 15; 0=per-segment)
   --daemon                    Render via the persistent auto-idle warm background daemon
   --width <px>                Frame width, even integer (required unless --element gives it)
@@ -92,7 +93,7 @@ Render options:
   --no-composite-transforms   Disable automatic will-change: transform promotion (on by default;
                               pass this to force per-frame DOM re-rasterization)
   --composite-transforms      Explicitly enable automatic transform compositing (default)
-  --encoder <mode>            auto | nvenc | qsv | amf | vt | x264 (default: auto; vt = Apple VideoToolbox)
+  --encoder <mode>            auto | nvenc | qsv | amf | vaapi | vt | x264 (default: auto; vaapi = Linux VA-API, vt = Apple VideoToolbox)
   --preset <mode>             Hardware preset: fast | balanced | quality (default: balanced)
   --audio [auto|none|<path>]  Mux audio: AAC/MP4 natively or .mp3/.wav/.ogg via FFmpeg (default: none; bare --audio = auto)
   --load-timeout <ms>         Timeout in ms for page load and window.ready (default: 30000; fonts capped at 10000)
@@ -182,6 +183,7 @@ function parseArgs(argv: string[]) {
   let props: Record<string, unknown> | undefined;
   let variables: Record<string, unknown> | undefined;
   let encoder: EncoderChoice | undefined;
+  let transparent = false;
   let format: OutputFormat | undefined;
   let preset: NvencPreset | undefined;
   let audio: AudioOption | undefined;
@@ -225,6 +227,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--props') { props = parseProps(take(i++, a)); }
     else if (a === '--variables' || a === '--variables-file') { variables = parseProps(take(i++, a), a); }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
+    else if (a === '--transparent') { transparent = true; }
     else if (a === '--format') { format = take(i++, a) as OutputFormat; }
     else if (a === '--preset') { preset = take(i++, a) as NvencPreset; }
     else if (a === '--audio') {
@@ -261,7 +264,7 @@ function parseArgs(argv: string[]) {
   const click: string[] | 'none' | undefined = clickParts.length === 0 ? undefined : (clickParts[0] === 'none' ? 'none' : clickParts);
   return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, element, click, variables,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
-    encoder, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
+    encoder, transparent, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }
 
 // --duration / --fps left out: take them from the page's window.__fx bridge. --width / --height left
@@ -329,6 +332,10 @@ function printStats(res: RenderResult): void {
   console.log(`Mux: ${res.muxMs} ms (${res.muxer})`);
   console.log(`Busiest worker: ${secs(busiest)} of ${secs(res.wallMs)} wall `
     + `(startup, mux and idle: ${secs(Math.max(0, res.wallMs - busiest))})`);
+  const reusedTotal = res.segmentStats.reduce((sum, s) => sum + (s.reusedFrames ?? 0), 0);
+  if (reusedTotal > 0) {
+    console.log(`Reused hold frames: ${reusedTotal}/${res.frames} (${((reusedTotal / Math.max(1, res.frames)) * 100).toFixed(1)}%)`);
+  }
   const poolStats = res.poolStats ?? computePoolTelemetry(res.segmentStats, res.workers);
   for (const l of formatPoolTelemetryLines(res.wallMs, poolStats)) {
     console.log(l);

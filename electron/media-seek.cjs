@@ -1233,12 +1233,17 @@ async function installSeekAdapter(opts = {}) {
   // page whose own clock only moves while playing, so virtual time would render a still video.
   // Its seek becomes window.seek, and step 1 adds the usual <video> handling. Not ready yet: report
   // not installed so the worker retries (the worker also waits for ready before this runs).
+  // Only an explicit page window.seek(t) with no managed <video> elements opts into hold-frame
+  // reuse by returning false. Managed video wrappers and third-party adapters normalize returns to
+  // undefined so returning false never freezes a background video or triggers accidental skips.
+  const swallowReturn = (r) => (r && typeof r.then === 'function' ? r.then(() => undefined) : undefined);
+
   let fxBridge = false;
   if ((mode === 'auto' || mode === 'fx-bridge') && typeof window.seek !== 'function') {
     const fx = window.__fx;
     if (fx && fx.bridge === 1) {
       if (fx.ready === true && typeof fx.seek === 'function') {
-        window.seek = (t) => window.__fx.seek(t);
+        window.seek = (t) => swallowReturn(window.__fx.seek(t));
         fxBridge = true;
       } else if (fx.ready !== true) {
         return { installed: false, driver: null, destroy: () => {} };
@@ -1264,9 +1269,9 @@ async function installSeekAdapter(opts = {}) {
         window.seek = (t) => {
           const vp = mgr.seekAll(t);
           if (vp && typeof vp.then === 'function') {
-            return vp.then(() => origSeek(t));
+            return vp.then(() => origSeek(t)).then(() => undefined);
           }
-          return origSeek(t);
+          return swallowReturn(origSeek(t));
         };
         return {
           installed: true,
@@ -1296,13 +1301,13 @@ async function installSeekAdapter(opts = {}) {
             }
             return mgrPromise.then((m) => {
               const vp = m.seekAll(t);
-              if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t));
-              return origSeek(t);
+              if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t)).then(() => undefined);
+              return swallowReturn(origSeek(t));
             });
           }
           const vp = mgr.seekAll(t);
-          if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t));
-          return origSeek(t);
+          if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t)).then(() => undefined);
+          return swallowReturn(origSeek(t));
         };
         return { installed: true, driver: explicitDriver('window.seek'), destroy: () => { if (mgr) mgr.destroy(); } };
       }
@@ -1325,7 +1330,7 @@ async function installSeekAdapter(opts = {}) {
       : (typeof window.__remotion_setFrame === 'function' ? window.__remotion_setFrame : null);
     if (setFrame) {
       if (vt) vt.disarm();
-      window.seek = (t) => setFrame(Math.round((Number(t) || 0) * fps));
+      window.seek = (t) => swallowReturn(setFrame(Math.round((Number(t) || 0) * fps)));
       return { installed: true, driver: 'remotion', destroy: () => {} };
     }
     if (mode === 'remotion') {
@@ -1347,10 +1352,10 @@ async function installSeekAdapter(opts = {}) {
     const hfSeek = (window.__hf && typeof window.__hf.seek === 'function' && ((t) => {
       window.__hf.seek(t);
       const wait = window.__hfWaitForSeekCompletion;
-      return typeof wait === 'function' ? wait() : undefined;
+      return typeof wait === 'function' ? swallowReturn(wait()) : undefined;
     }))
-      || (window.__hyperframes && typeof window.__hyperframes.seek === 'function' && ((t) => window.__hyperframes.seek(t)))
-      || (typeof window.seekTo === 'function' && ((t) => window.seekTo(t)))
+      || (window.__hyperframes && typeof window.__hyperframes.seek === 'function' && ((t) => swallowReturn(window.__hyperframes.seek(t))))
+      || (typeof window.seekTo === 'function' && ((t) => swallowReturn(window.seekTo(t))))
       || null;
     if (hfSeek) {
       hyperframes.releasePage(window);
@@ -1369,7 +1374,7 @@ async function installSeekAdapter(opts = {}) {
       const pageSeek = typeof window.seek === 'function' ? window.seek : null;
       window.seek = !pageSeek ? composition.seek : (t) => {
         const pending = composition.seek(t);
-        return pending ? pending.then(() => pageSeek(t)) : pageSeek(t);
+        return pending ? pending.then(() => pageSeek(t)).then(() => undefined) : swallowReturn(pageSeek(t));
       };
       return {
         installed: true, warnings: composition.warnings,

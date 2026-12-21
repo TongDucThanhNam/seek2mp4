@@ -5,10 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   cpuBackendArgs,
-  CPU_BACKEND_NVIDIA_WEBGL_ARGS,
-  findNvidiaWebgl,
+  CPU_BACKEND_GPU_WEBGL_ARGS,
+  findLinuxGpuWebgl,
+  findVaapiDevice,
   electronDir,
   electronLaunchArgs,
+  electronSpawnEnv,
   electronRuntimeStatus,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
@@ -21,7 +23,7 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
-import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
+import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -99,7 +101,15 @@ function indent(text: string): string {
   return text.split('\n').map((l) => '        ' + l).join('\n');
 }
 
-function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nvencListed: boolean; qsvListed: boolean; amfListed: boolean } {
+function ffmpegEncoders(ffmpegBin: string): {
+  version: string;
+  x264: boolean;
+  nvencListed: boolean;
+  qsvListed: boolean;
+  vaapiListed: boolean;
+  proresVtListed: boolean;
+  amfListed: boolean;
+} {
   const ver = spawnSync(ffmpegBin, ['-hide_banner', '-version'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const enc = spawnSync(ffmpegBin, ['-hide_banner', '-encoders'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const version = (ver.stdout || '').split(/\r?\n/)[0]?.replace(/\s*Copyright.*$/, '').replace(/^ffmpeg version /, '').trim() || 'unknown version';
@@ -109,6 +119,8 @@ function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nv
     x264: /\blibx264\b/.test(list),
     nvencListed: /\bh264_nvenc\b/.test(list),
     qsvListed: /\bh264_qsv\b/.test(list),
+    vaapiListed: /\bh264_vaapi\b/.test(list),
+    proresVtListed: /\bprores_videotoolbox\b/.test(list),
     amfListed: /\bh264_amf\b/.test(list)
   };
 }
@@ -133,7 +145,7 @@ function probeGpu(electronBin: string, backend = resolveBackend(), override?: { 
 
   return new Promise<string>((resolve, reject) => {
     const proc = spawn(electronBin, [...electronLaunchArgs(backend), path.join(electronDir(), 'worker.cjs')], {
-      env: { ...process.env, ...(override?.env || {}), SEEK2MP4_CFG: cfgPath },
+      env: electronSpawnEnv({ ...(override?.env || {}), SEEK2MP4_CFG: cfgPath }),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       ...spawnGroupOptions()
@@ -242,18 +254,20 @@ interface EncoderProbeCache {
   nvenc: boolean;
   qsv: boolean;
   amf: boolean;
+  vaapi?: boolean;
+  proresVt?: boolean;
 }
 
 /**
  * Identifies what the hardware-encoder probes depend on: the ffmpeg binary itself and the GPU driver.
- * Windows: the GPU fingerprint (adapter + driver version). Linux: whether the NVIDIA device node
- * exists, so installing the driver later (e.g. a Colab GPU runtime) invalidates a cached "no NVENC".
+ * Windows: the GPU fingerprint (adapter + driver version). Linux: whether NVIDIA or DRI render nodes
+ * exist, so installing a driver or passing a GPU later invalidates a cached probe.
  */
 export function encoderProbeKey(ffmpegBin: string): string {
   const st = fs.statSync(ffmpegBin);
   const driver = process.platform === 'win32'
     ? getGpuFingerprint()
-    : `nvidiactl=${fs.existsSync('/dev/nvidiactl') ? 1 : 0}`;
+    : `nvidiactl=${fs.existsSync('/dev/nvidiactl') ? 1 : 0},dri=${findVaapiDevice() || ''}`;
   return JSON.stringify([path.resolve(ffmpegBin), st.size, Math.floor(st.mtimeMs), driver]);
 }
 
@@ -261,14 +275,26 @@ export function encoderProbeKey(ffmpegBin: string): string {
  * Hardware-encoder availability recorded by the last successful setup for this exact ffmpeg binary
  * and GPU driver, or null (probe live). SEEK2MP4_ENCODER_PROBE_CACHE=0 always probes live.
  */
-export function readCachedEncoderProbe(ffmpegBin: string): { nvenc: boolean; qsv: boolean; amf: boolean } | null {
+export function readCachedEncoderProbe(ffmpegBin: string): {
+  nvenc: boolean;
+  qsv: boolean;
+  amf: boolean;
+  vaapi?: boolean;
+  proresVt?: boolean;
+} | null {
   if (process.env.SEEK2MP4_ENCODER_PROBE_CACHE === '0') return null;
   try {
     const state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
     if (state.v !== 1 || state.packageVersion !== packageVersion()) return null;
     const c = state.encoderProbe;
     if (!c || typeof c.key !== 'string' || c.key !== encoderProbeKey(ffmpegBin)) return null;
-    return { nvenc: c.nvenc === true, qsv: c.qsv === true, amf: c.amf === true };
+    return {
+      nvenc: c.nvenc === true,
+      qsv: c.qsv === true,
+      amf: c.amf === true,
+      ...(typeof c.vaapi === 'boolean' ? { vaapi: c.vaapi } : {}),
+      ...(typeof c.proresVt === 'boolean' ? { proresVt: c.proresVt } : {})
+    };
   } catch {
     return null;
   }
@@ -451,25 +477,27 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const gpuKey = getGpuFingerprint({ fresh: true });
   const nvidiaGpus = caps.gpus.map((g) => g.name).filter(Boolean);
   let renderer = '';
-  // Linux CPU backend with an NVIDIA driver (Colab T4/L4): try WebGL on the GPU; keep it only if the
-  // page really gets a hardware WebGL renderer, otherwise stay on SwiftShader.
-  const nvidiaWebgl = backend === 'cpu' ? findNvidiaWebgl() : null;
+  // Linux CPU backend with an NVIDIA or Intel/AMD Mesa driver: try WebGL on the GPU; keep it only
+  // if the page really gets a hardware WebGL renderer, otherwise stay on SwiftShader.
+  const linuxGpuWebgl = backend === 'cpu' ? findLinuxGpuWebgl() : null;
   let cpuWebglKey: string | undefined;
-  let nvidiaWebglNote = '';
+  let gpuWebglNote = '';
   let metalWebgl = false;
-  if (electronBin && nvidiaWebgl) {
+  if (electronBin && linuxGpuWebgl) {
+    const label = linuxGpuWebgl.vendor === 'mesa' ? 'Mesa' : 'NVIDIA';
     try {
-      const r = await probeGpu(electronBin, backend, { args: CPU_BACKEND_NVIDIA_WEBGL_ARGS, env: nvidiaWebgl.env });
-      if (/swiftshader|llvmpipe|softpipe|^no webgl$/i.test(r) || !r) nvidiaWebglNote = `NVIDIA WebGL unavailable (got ${r || 'no WebGL'}); using SwiftShader.`;
-      else { cpuWebglKey = nvidiaWebgl.key; renderer = r; }
+      const r = await probeGpu(electronBin, backend, { args: CPU_BACKEND_GPU_WEBGL_ARGS, env: linuxGpuWebgl.env });
+      if (/swiftshader|llvmpipe|softpipe|^no webgl$/i.test(r) || !r) gpuWebglNote = `${label} WebGL unavailable (got ${r || 'no WebGL'}); using SwiftShader.`;
+      else { cpuWebglKey = linuxGpuWebgl.key; renderer = r; }
     } catch (err) {
-      nvidiaWebglNote = `NVIDIA WebGL failed to start (${errorMessage(err).slice(0, 200)}); using SwiftShader.`;
+      gpuWebglNote = `${label} WebGL failed to start (${errorMessage(err).slice(0, 200)}); using SwiftShader.`;
     }
   }
   if (electronBin) {
     try {
       if (!cpuWebglKey) renderer = await probeGpu(electronBin, backend);
       metalWebgl = backend === 'cpu' && !cpuWebglKey && /\bMetal\b/i.test(renderer);
+      const gpuVendorLabel = linuxGpuWebgl?.vendor === 'mesa' ? 'Mesa' : 'NVIDIA';
       checks.push(backend === 'cpu' && metalWebgl && macGpuCapture()
         ? {
             id: 'gpu', status: 'ok',
@@ -487,10 +515,10 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
               : (metalWebgl
                 ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the GPU through Metal. `
                 : cpuWebglKey
-                ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the NVIDIA GPU (${nvidiaWebgl?.libDir}). `
+                ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the ${gpuVendorLabel} GPU (${linuxGpuWebgl?.libDir}). `
                 : `${process.platform} has no Direct3D 11, so pages are composited on the CPU (WebGL through SwiftShader). `)
                 + 'Renders work everywhere but are several times slower than the Windows GPU path; --nvof and --atlas are unavailable.'
-                + (nvidiaWebglNote ? ' ' + nvidiaWebglNote : '')
+                + (gpuWebglNote ? ' ' + gpuWebglNote : '')
           }
         : { id: 'gpu', status: 'ok', summary: `GPU ${renderer}` });
     } catch (err) {
@@ -583,13 +611,23 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   };
   try {
     const bin = resolveFfmpeg(options.ffmpegPath);
-    const { version, x264, nvencListed, qsvListed, amfListed } = ffmpegEncoders(bin);
+    const { version, x264, nvencListed, qsvListed, vaapiListed, proresVtListed, amfListed } = ffmpegEncoders(bin);
     const qsv = qsvListed && probeQsv(bin);
+    const vaapi = vaapiListed && probeVaapi(bin);
+    const proresVt = proresVtListed && probeProresVideotoolbox(bin);
     const amf = amfListed && probeAmf(bin);
     const nvenc = nvencListed && probeNvenc(bin);
-    try { encoderProbe = { key: encoderProbeKey(bin), nvenc, qsv, amf }; } catch {}
-    const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}, libx264 ${x264 ? 'yes' : 'no'}`;
-    if (!x264 && !nvenc && !qsv && !amf) {
+    try { encoderProbe = { key: encoderProbeKey(bin), nvenc, qsv, amf, vaapi, proresVt }; } catch {}
+    const encParts = [
+      `h264_nvenc ${nvenc ? 'yes' : 'no'}`,
+      `h264_qsv ${qsv ? 'yes' : 'no'}`,
+      ...(process.platform === 'linux' ? [`h264_vaapi ${vaapi ? 'yes' : 'no'}`] : []),
+      ...(process.platform === 'darwin' ? [`prores_videotoolbox ${proresVt ? 'yes' : 'no'}`] : []),
+      `h264_amf ${amf ? 'yes' : 'no'}`,
+      `libx264 ${x264 ? 'yes' : 'no'}`
+    ];
+    const encoders = encParts.join(', ');
+    if (!x264 && !nvenc && !qsv && !vaapi && !amf) {
       checks.push({
         id: 'ffmpeg', status: directEncode ? 'warn' : 'fail',
         summary: `ffmpeg ${version} has no working H.264 encoder`, detail: `${bin}\nUse a full build such as gyan.dev "release essentials".`, fix: ffmpegFix
@@ -613,7 +651,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   if (!blocking) {
     try {
       const prevWebgl = process.env.SEEK2MP4_CPU_WEBGL;
-      if (cpuWebglKey && prevWebgl === undefined) process.env.SEEK2MP4_CPU_WEBGL = 'nvidia';
+      if (cpuWebglKey && linuxGpuWebgl && prevWebgl === undefined) process.env.SEEK2MP4_CPU_WEBGL = linuxGpuWebgl.vendor;
       let t: { ms: number; encoder: string };
       try {
         t = await selfTest(options.ffmpegPath);

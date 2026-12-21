@@ -13,8 +13,8 @@ const ELEMENT_ATTR = 'data-seek2mp4-element';
 const ANCESTOR_ATTR = 'data-seek2mp4-ancestor';
 const STYLE_ID = '__seek2mp4-element-style';
 
-const ELEMENT_CSS = [
-  'html,body{background:#000!important}',
+const buildElementCss = (transparent) => [
+  `html,body{background:${transparent ? 'transparent' : '#000'}!important}`,
   'body *{visibility:hidden!important}',
   `[${ELEMENT_ATTR}],[${ELEMENT_ATTR}] *,[data-seek2mp4-video-overlay="1"]{visibility:visible!important}`,
   `[${ANCESTOR_ATTR}]{transform:none!important;translate:none!important;rotate:none!important;scale:none!important;`
@@ -27,6 +27,8 @@ const ELEMENT_CSS = [
     + 'z-index:2147483646!important;box-sizing:border-box!important}',
   `canvas[${ELEMENT_ATTR}],video[${ELEMENT_ATTR}],img[${ELEMENT_ATTR}]{object-fit:contain!important}`
 ].join('\n');
+
+const ELEMENT_CSS = buildElementCss(false);
 
 // A label that starts with a play glyph or says only "play". Anything about pausing, replaying,
 // recording, exporting or downloading is never pressed.
@@ -88,7 +90,7 @@ function queryOne(doc, selector, flag) {
   return el;
 }
 
-function isolateElement(doc, selector) {
+function isolateElement(doc, selector, transparent = false) {
   const el = queryOne(doc, selector, '--element');
   if (el === doc.documentElement || el === doc.body) {
     throw new Error(`--element "${selector}" is the whole page; leave --element out instead.`);
@@ -102,7 +104,7 @@ function isolateElement(doc, selector) {
     style.id = STYLE_ID;
     (doc.head || doc.documentElement).appendChild(style);
   }
-  style.textContent = ELEMENT_CSS;
+  style.textContent = transparent ? buildElementCss(true) : ELEMENT_CSS;
   return { tag: el.tagName.toLowerCase(), ...size };
 }
 
@@ -124,7 +126,7 @@ function preparePage(win, opts = {}) {
       found[0].click();
     }
   }
-  if (opts.element) out.element = isolateElement(doc, opts.element);
+  if (opts.element) out.element = isolateElement(doc, opts.element, Boolean(opts.transparent));
   return out;
 }
 
