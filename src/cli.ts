@@ -90,7 +90,7 @@ Render options:
   --no-composite-transforms   Disable automatic will-change: transform promotion (on by default;
                               pass this to force per-frame DOM re-rasterization)
   --composite-transforms      Explicitly enable automatic transform compositing (default)
-  --encoder <mode>            auto | nvenc | qsv | amf | x264 (default: auto)
+  --encoder <mode>            auto | nvenc | qsv | amf | vt | x264 (default: auto; vt = Apple VideoToolbox)
   --preset <mode>             Hardware preset: fast | balanced | quality (default: balanced)
   --audio [auto|none|<path>]  Mux audio: AAC/MP4 natively or .mp3/.wav/.ogg via FFmpeg (default: none; bare --audio = auto)
   --load-timeout <ms>         Timeout in ms for page load and window.ready (default: 30000; fonts capped at 10000)

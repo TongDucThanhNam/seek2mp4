@@ -13,6 +13,7 @@ import {
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
   killProcessTree,
+  macGpuCapture,
   resolveBackend,
   packageRoot,
   resolveElectronBinary,
@@ -20,7 +21,7 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
-import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
+import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeAmf, probeNvenc, probeQsv, probeVt, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -98,7 +99,7 @@ function indent(text: string): string {
   return text.split('\n').map((l) => '        ' + l).join('\n');
 }
 
-function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nvencListed: boolean; qsvListed: boolean; amfListed: boolean } {
+function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nvencListed: boolean; qsvListed: boolean; amfListed: boolean; vtListed: boolean } {
   const ver = spawnSync(ffmpegBin, ['-hide_banner', '-version'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const enc = spawnSync(ffmpegBin, ['-hide_banner', '-encoders'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const version = (ver.stdout || '').split(/\r?\n/)[0]?.replace(/\s*Copyright.*$/, '').replace(/^ffmpeg version /, '').trim() || 'unknown version';
@@ -108,7 +109,8 @@ function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nv
     x264: /\blibx264\b/.test(list),
     nvencListed: /\bh264_nvenc\b/.test(list),
     qsvListed: /\bh264_qsv\b/.test(list),
-    amfListed: /\bh264_amf\b/.test(list)
+    amfListed: /\bh264_amf\b/.test(list),
+    vtListed: /\bh264_videotoolbox\b/.test(list)
   };
 }
 
@@ -241,6 +243,7 @@ interface EncoderProbeCache {
   nvenc: boolean;
   qsv: boolean;
   amf: boolean;
+  vt?: boolean;
 }
 
 /**
@@ -260,14 +263,14 @@ export function encoderProbeKey(ffmpegBin: string): string {
  * Hardware-encoder availability recorded by the last successful setup for this exact ffmpeg binary
  * and GPU driver, or null (probe live). SEEK2MP4_ENCODER_PROBE_CACHE=0 always probes live.
  */
-export function readCachedEncoderProbe(ffmpegBin: string): { nvenc: boolean; qsv: boolean; amf: boolean } | null {
+export function readCachedEncoderProbe(ffmpegBin: string): { nvenc: boolean; qsv: boolean; amf: boolean; vt: boolean } | null {
   if (process.env.SEEK2MP4_ENCODER_PROBE_CACHE === '0') return null;
   try {
     const state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
     if (state.v !== 1 || state.packageVersion !== packageVersion()) return null;
     const c = state.encoderProbe;
     if (!c || typeof c.key !== 'string' || c.key !== encoderProbeKey(ffmpegBin)) return null;
-    return { nvenc: c.nvenc === true, qsv: c.qsv === true, amf: c.amf === true };
+    return { nvenc: c.nvenc === true, qsv: c.qsv === true, amf: c.amf === true, vt: c.vt === true };
   } catch {
     return null;
   }
@@ -469,7 +472,15 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     try {
       if (!cpuWebglKey) renderer = await probeGpu(electronBin, backend);
       metalWebgl = backend === 'cpu' && !cpuWebglKey && /\bMetal\b/i.test(renderer);
-      checks.push(backend === 'cpu'
+      checks.push(backend === 'cpu' && metalWebgl && macGpuCapture()
+        ? {
+            id: 'gpu', status: 'ok',
+            summary: `macOS GPU capture: Metal compositing, WebGL on ${renderer}`,
+            detail: 'Chromium composites on Metal and each frame is read from its IOSurface in unified memory '
+              + '(electron/mac-iosurface.node); YUV conversion and libx264 run on the CPU. SEEK2MP4_MAC_GPU=0 composites on the CPU instead; '
+              + '--encoder vt encodes on the media engine (less CPU, slower on large frames). --nvof and --atlas are unavailable.'
+          }
+        : backend === 'cpu'
         ? {
             id: 'gpu', status: 'warn',
             summary: `Portable CPU backend: CPU compositing, WebGL on ${cpuWebglKey || metalWebgl ? renderer : 'SwiftShader (software)'}`,
@@ -565,13 +576,14 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   };
   try {
     const bin = resolveFfmpeg(options.ffmpegPath);
-    const { version, x264, nvencListed, qsvListed, amfListed } = ffmpegEncoders(bin);
+    const { version, x264, nvencListed, qsvListed, amfListed, vtListed } = ffmpegEncoders(bin);
+    const vt = vtListed && probeVt(bin);
     const qsv = qsvListed && probeQsv(bin);
     const amf = amfListed && probeAmf(bin);
     const nvenc = nvencListed && probeNvenc(bin);
-    try { encoderProbe = { key: encoderProbeKey(bin), nvenc, qsv, amf }; } catch {}
-    const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}, libx264 ${x264 ? 'yes' : 'no'}`;
-    if (!x264 && !nvenc && !qsv && !amf) {
+    try { encoderProbe = { key: encoderProbeKey(bin), nvenc, qsv, amf, vt }; } catch {}
+    const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}${process.platform === 'darwin' ? `, h264_videotoolbox ${vt ? 'yes' : 'no'}` : ''}, libx264 ${x264 ? 'yes' : 'no'}`;
+    if (!x264 && !nvenc && !qsv && !amf && !vt) {
       checks.push({
         id: 'ffmpeg', status: directEncode ? 'warn' : 'fail',
         summary: `ffmpeg ${version} has no working H.264 encoder`, detail: `${bin}\nUse a full build such as gyan.dev "release essentials".`, fix: ffmpegFix
