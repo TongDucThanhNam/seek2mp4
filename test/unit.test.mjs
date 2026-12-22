@@ -664,20 +664,6 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
     assert.deepEqual(calls, []);
   });
 
-  it('VideoToolbox is opt-in: auto never picks it, --encoder vt needs a working probe', () => {
-    const none = { hasNativeNvenc: () => false, probeNvenc: () => false, probeQsv: () => false, probeAmf: () => false };
-    assert.equal(resolveEncoderChoice('auto', { ...none, probeVt: () => true }).encoder, 'x264');
-    assert.equal(resolveEncoderChoice('vt', { ...none, probeVt: () => true }).encoder, 'vt');
-    assert.throws(() => resolveEncoderChoice('vt', { ...none, probeVt: () => false }), /h264_videotoolbox/);
-    assert.throws(() => resolveEncoderChoice('vt', none), /h264_videotoolbox/);
-    // Hardware only, no B-frames (segments are joined with -c copy), quality from --qp: 100 - 2*qp.
-    const a = buildFfmpegArgs('ffmpeg', 1080, 1920, 60, 'vt', 14, 16, 'out.mp4');
-    assert.equal(a[a.indexOf('-c:v') + 1], 'h264_videotoolbox');
-    assert.equal(a[a.indexOf('-allow_sw') + 1], '0');
-    assert.equal(a[a.indexOf('-q:v') + 1], '72');
-    assert.equal(a[a.indexOf('-bf') + 1], '0');
-  });
-
   it('validates explicit qsv / amf choices cleanly', () => {
     const okQsv = resolveEncoderChoice('qsv', {
       hasNativeNvenc: () => false, probeNvenc: () => false, probeQsv: () => true, probeAmf: () => false

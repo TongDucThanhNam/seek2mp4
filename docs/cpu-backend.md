@@ -79,13 +79,13 @@ On a Mac the page is not composited on the CPU. Chromium rasterizes and composit
 
 Measured on a MacBook Pro with an M4 (Mac16,1: 10 cores, 16 GB; macOS 27.0, ffmpeg 9.0.2, Node.js 24.3; other apps running), 1080x1920 at 60 fps, libx264, wall clock including start-up, median of 3 interleaved runs:
 
-| Clip | Software compositing (`SEEK2MP4_MAC_GPU=0 SEEK2MP4_MAC_PIPE=0`) | GPU capture (default) | Speed-up | `--encoder vt` |
-| --- | --- | --- | --- | --- |
-| `dom-motion` 12 s | 9.1 s | 4.9 s | 1.85x | 4.9 s |
-| `dom-motion` 2 s, `--subframes 8` | 10.2 s | 5.7 s | 1.8x | 5.2 s |
-| `bench/ai-pages/a-gsap.html` 8 s | 7.1 s | 3.8 s | 1.9x | 4.1 s |
-| `bench/ai-pages/b-react-framer.html` 8 s | 5.4 s | 3.4 s | 1.6x | 3.9 s |
-| `bench/ai-pages/c-threejs.html` 6 s | 9.4 s | 6.6 s | 1.4x | 4.5 s |
+| Clip | Software compositing (`SEEK2MP4_MAC_GPU=0 SEEK2MP4_MAC_PIPE=0`) | GPU capture (default) | Speed-up |
+| --- | --- | --- | --- |
+| `dom-motion` 12 s | 9.1 s | 4.9 s | 1.85x |
+| `dom-motion` 2 s, `--subframes 8` | 10.2 s | 5.7 s | 1.8x |
+| `bench/ai-pages/a-gsap.html` 8 s | 7.1 s | 3.8 s | 1.9x |
+| `bench/ai-pages/b-react-framer.html` 8 s | 5.4 s | 3.4 s | 1.6x |
+| `bench/ai-pages/c-threejs.html` 6 s | 9.4 s | 6.6 s | 1.4x |
 
 Against the usual way and against the Windows GPU path, the two clips of [benchmarks](benchmarks.md#compared-with-playwright-screenshots--ffmpeg) (`dom-motion`, 6 s, 1080x1920 at 60 fps, libx264 on the Mac, median of 3 runs, same M4 under load from other apps):
 
@@ -96,15 +96,11 @@ Against the usual way and against the Windows GPU path, the two clips of [benchm
 | seek2mp4 with GPU capture | **2.8 s** (1.7x) | **8.2 s** (3.1x) |
 | For reference: RTX 5060 desktop, from the benchmarks page | 0.90 s (5.0x over its own Playwright run) | 1.92 s (14.5x) |
 
-The Mac stays 3 to 4 times behind the NVIDIA path because the encode stage cannot leave the CPU cheaply: VideoToolbox on the M4 tops out near 215 fps of 1080x1920 (H.264 and HEVC, any rate-control mode, `-realtime` and `-prio_speed` included; 680 fps at 540x960, so it is a pixel-rate limit), where NVENC takes 850 fps on an RTX 3060 Laptop, and subframes are summed in WASM after a copy instead of in a GPU shader.
-
 Three things changed for macOS:
 
 - **GPU capture.** Capturing 120 frames of `dom-motion` took a worker 3.4 s with software compositing (a `top` sample during that render showed 47% system time machine-wide; Electron makes two fresh 8 MB copies per frame there) and 1.0-1.2 s from the IOSurface. Output with libx264 is still byte-identical across runs and worker counts. Against software compositing, frames differ only in anti-aliasing (lowest per-frame PSNR: 49.1 dB on `dom-motion`, 52.4 dB on `canvas`, 46.5 dB on `effects`; `bench/pages/webgl.html` is identical).
 - **A real pipe to ffmpeg.** Node gives a child's stdin a socketpair and writes it from the event loop a few KB per wakeup. With 3 MB frames that held six ffmpeg processes to 230 fps in total while 60% of the CPU was idle. A pipe written by `fs.write` on the libuv threadpool reached 480 fps in the same test (ffmpeg reading a file: 605 fps). `SEEK2MP4_MAC_PIPE=0` goes back to Node's stdin.
 - **A bound on frames waiting for ffmpeg.** Capture is now faster than libx264, and the queue of converted frames had no limit on the CPU backend: 8 workers held 4-5 GB, and a 16 GB Mac started compressing memory. On macOS the queue is held to 64 MB per worker (`SEEK2MP4_YUV_BACKLOG_MB`).
-
-`--encoder vt` encodes with VideoToolbox (`h264_videotoolbox`, hardware only). `auto` never picks it: the M4's media engine encodes about 230 fps of 1080x1920 however many sessions share it (1, 3 and 6 parallel encodes: 222, 232, 232 fps), so libx264 on the cores usually finishes first, and VideoToolbox's MP4 bytes differ from run to run (the decoded frames are identical). It costs about 1 ms of CPU per frame instead of 8, so it wins when the cores are busy with the page (three.js above) or with other work. `--qp` maps to its quality scale as `100 - 2*qp` (default 72, ~53 dB PSNR on `dom-motion`).
 
 Not measured: an Intel Mac (the addon is built for x86_64 too, but its GPU memory is not shared the same way), other Apple Silicon chips, 4K frames. `SEEK2MP4_MAC_GPU=0` returns to software compositing with WebGL on Metal. The addon is built by `node scripts/build-mac-iosurface.mjs` (clang and this Node.js's headers).
 
