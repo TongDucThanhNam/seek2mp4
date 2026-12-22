@@ -1,5 +1,6 @@
 ﻿'use strict';
 const { spawn } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const { parseFragmentedMp4 } = require('./frag-mp4.cjs');
@@ -18,6 +19,13 @@ function tryLoadNativeAddon() {
     return null;
   }
 }
+
+// macOS: libuv feeds a child's stdin through a socketpair from the event loop, a few KB per wakeup,
+// so 3 MB YUV frames held ffmpeg near 40 fps per process (6 at once: 230 fps on an M4, CPU 60% idle).
+// A real pipe written by fs.write on the libuv threadpool (blocking) takes them ~2x faster (480 fps).
+const macPipe = process.platform === 'darwin' && process.env.SEEK2MP4_MAC_PIPE !== '0'
+  ? (() => { try { return require('./mac-iosurface.node').pipe; } catch { return null; } })()
+  : null;
 
 function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, hasPendingGpu, sharedPool, onWritten }) {
   const pool = sharedPool || [];
@@ -309,7 +317,10 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   // at segment boundaries, and on the HD 630 the queue reached ~800 MB in the main process. While it is
   // over SEEK2MP4_YUV_BACKLOG_MB (default 256 MB, ~86 frames at 1080x1920, ~21 at 4K) the worker holds
   // the page's next frame. Without overlap the queue is left as it was before 0.2.4.
-  const backlogLimit = Math.max(8, Math.floor((Number(process.env.SEEK2MP4_YUV_BACKLOG_MB) || 256) * 1048576 / Math.max(1, yuvBytes || 1)));
+  // macOS GPU capture paints faster than ffmpeg encodes, so without a bound every frame of a segment
+  // waited in RAM (8 workers: 4-5 GB on a 16 GB Mac, which then compressed memory). 64 MB there.
+  const macBound = process.platform === 'darwin';
+  const backlogLimit = Math.max(8, Math.floor((Number(process.env.SEEK2MP4_YUV_BACKLOG_MB) || (macBound ? 64 : 256)) * 1048576 / Math.max(1, yuvBytes || 1)));
   const backlogWaiters = [];
   const yuvBacklog = () => {
     if (!curLane) return 0;
@@ -324,7 +335,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     }
   };
   const whenBacklogRoom = (fn) => {
-    if (nvencActive || overlapLimit === 0 || fatalError || yuvBacklog() < backlogLimit) { fn(); return; }
+    if (nvencActive || (overlapLimit === 0 && !macBound) || fatalError || yuvBacklog() < backlogLimit) { fn(); return; }
     backlogWaiters.push(fn);
   };
   curLane = nvencActive ? null : makeLane();
@@ -396,10 +407,15 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     // With 'pipe:1' as output the segment stays in memory and goes to the parent, which writes the
     // final file (src/stream-mux.ts); otherwise ffmpeg writes a segment file.
     const toMemory = ffmpegArgs[ffmpegArgs.length - 1] === 'pipe:1';
+    const fds = macPipe ? macPipe() : null;
     const proc = spawn(ffmpegArgs[0], ffmpegArgs.slice(1), {
-      stdio: ['pipe', toMemory ? 'pipe' : 'ignore', 'pipe'],
+      stdio: [fds ? fds[0] : 'pipe', toMemory ? 'pipe' : 'ignore', 'pipe'],
       windowsHide: true
     });
+    if (fds) {
+      fs.closeSync(fds[0]);
+      proc.stdin = fs.createWriteStream('', { fd: fds[1], highWaterMark: 4 * yuvBytes });
+    }
     if (toMemory) {
       proc.__outChunks = [];
       proc.stdout.on('data', (chunk) => proc.__outChunks.push(chunk));

@@ -53,7 +53,7 @@ Nothing matches? The render fails with the signals it found instead of writing a
 | Windows 10/11, AMD GPU | GPU capture, encode through ffmpeg (AMF, else libx264); `SEEK2MP4_MF=1` tries the direct path | Not measured yet |
 | Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–3.4x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
-| macOS on Apple Silicon | CPU capture, WebGL on Metal, ffmpeg libx264 | Not measured yet. The full test suite passes on GitHub's macOS arm64 runners (a virtual machine); not yet tried on a physical Mac |
+| macOS on Apple Silicon | GPU capture: Metal compositing read from the IOSurface, ffmpeg libx264 | 1.4x to 1.9x faster than software compositing on an M4 ([numbers](docs/cpu-backend.md#macos-on-apple-silicon-gpu-capture)) |
 
 The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file. Intel Macs have not been tested.
 

@@ -426,6 +426,7 @@ function createCpuAddon() {
     if (sub === 1) {
       const packed = shared ? e.kernels.packShared(bmp) : null;
       if (shared) e.stats.readMs += performance.now() - t0;
+      if (!shared) bmp.__held = true; // a pooled (macOS GPU capture) bitmap goes back after packBgra
       e.pending.push({ yuv: null, bmp: shared ? null : bmp, packed });
       e.nextExpected++;
       e.framesEncoded++;
@@ -469,6 +470,8 @@ function createCpuAddon() {
       const t0 = performance.now();
       e.kernels.packBgra(item.bmp).copy(buf, 0, 0, e.yuvBytes);
       e.stats.readMs += performance.now() - t0;
+      item.bmp.__held = false;
+      if (item.bmp.__pool) item.bmp.__pool.push(item.bmp);
     } else {
       item.yuv.copy(buf, 0, 0, e.yuvBytes);
       if (e.yuvPool.length < MAX_PENDING_YUV) e.yuvPool.push(item.yuv);

@@ -33,6 +33,10 @@ const cpuBackend = cfg.backend === 'cpu';
 const shmCapture = cpuBackend && shmCaptureSupported();
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = '1';
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=metal')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = 'metal';
+// macOS GPU capture (env.ts MAC_GPU_ARGS): Chromium composites on Metal and paints into an IOSurface,
+// which mac-iosurface.node copies into a pooled Buffer. Everything after that is the CPU pipeline.
+const macGpu = cpuBackend && process.platform === 'darwin' && (cfg.chromiumArgs || []).includes('--enable-gpu-rasterization');
+const macSurface = macGpu ? require('./mac-iosurface.node') : null;
 
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
@@ -491,7 +495,7 @@ async function runWorkerSlot(slotId) {
     enableLargerThanScreen: true,
     webPreferences: {
       partition: (cfg.persistentCache ? 'persist:' : '') + 'seek2mp4-slot-' + slotId,
-      offscreen: cpuBackend ? true : { useSharedTexture: true },
+      offscreen: cpuBackend && !macGpu ? true : { useSharedTexture: true },
       backgroundThrottling: false,
       contextIsolation: false,
       sandbox: false,
@@ -907,16 +911,36 @@ async function runWorkerSlot(slotId) {
 
   if (cpuBackend) {
     // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
-    wc.on('paint', (_e, _dirty, image) => {
+    // macOS GPU capture: bitmaps the accumulator is done with come back here (cpu-acc's __pool).
+    const macPool = [];
+    wc.on('paint', (e, _dirty, image) => {
       if (onShmProbePaint && image) onShmProbePaint(image);
+      const tex = macGpu ? e.texture : null;
       if (slotClosing || globalClosing || !accReady || !capturing || !nativeAcc) {
+        if (tex) tex.release();
         if (onDroppedPaintProbe && !slotClosing && !globalClosing) onDroppedPaintProbe(performance.now());
         return;
       }
-      if (!image) return;
+      let bmp;
+      if (macGpu) {
+        if (!tex) return;
+        const r = tex.textureInfo.visibleRect;
+        bmp = macPool.pop();
+        if (!bmp || bmp.length !== r.width * r.height * 4) {
+          bmp = Buffer.allocUnsafeSlow(r.width * r.height * 4);
+          bmp.__pool = macPool;
+        }
+        const copied = macSurface.copy(tex.textureInfo.handle.ioSurface, bmp, r.x, r.y, r.width, r.height);
+        tex.release();
+        if (!copied) { macPool.push(bmp); return; }
+      } else {
+        if (!image) return;
+        bmp = image.toBitmap();
+      }
       totalTexCaptured++;
       totalTexReleased++;
-      const res = nativeAcc.processPaint(image.toBitmap(), () => {});
+      const res = nativeAcc.processPaint(bmp, () => {});
+      if (macGpu && !bmp.__held) macPool.push(bmp);
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
           sendNativeAck(res);
@@ -929,6 +953,7 @@ async function runWorkerSlot(slotId) {
   }
 
   wc.on('paint', (e) => {
+    if (cpuBackend) return; // the CPU backend's handler above takes macOS GPU textures too
     const tex = e.texture;
     if (!tex) return;
     if (slotClosing || globalClosing || !accReady || !capturing || (!nativeAcc && (!acc || acc.isDestroyed()))) {

@@ -13,6 +13,7 @@ import {
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
   killProcessTree,
+  macGpuCapture,
   resolveBackend,
   packageRoot,
   resolveElectronBinary,
@@ -469,7 +470,15 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
     try {
       if (!cpuWebglKey) renderer = await probeGpu(electronBin, backend);
       metalWebgl = backend === 'cpu' && !cpuWebglKey && /\bMetal\b/i.test(renderer);
-      checks.push(backend === 'cpu'
+      checks.push(backend === 'cpu' && metalWebgl && macGpuCapture()
+        ? {
+            id: 'gpu', status: 'ok',
+            summary: `macOS GPU capture: Metal compositing, WebGL on ${renderer}`,
+            detail: 'Chromium composites on Metal and each frame is read from its IOSurface in unified memory '
+              + '(electron/mac-iosurface.node); YUV conversion and libx264 run on the CPU. SEEK2MP4_MAC_GPU=0 composites on the CPU instead. '
+              + '--nvof and --atlas are unavailable.'
+          }
+        : backend === 'cpu'
         ? {
             id: 'gpu', status: 'warn',
             summary: `Portable CPU backend: CPU compositing, WebGL on ${cpuWebglKey || metalWebgl ? renderer : 'SwiftShader (software)'}`,

@@ -77,6 +77,37 @@ Tried and rejected, with the measurement: a lower paint rate (360 or 180 Hz inst
 
 **Transparent huge pages** (`/sys/kernel/mm/transparent_hugepage/enabled` set to `always`) made renders ~5% faster in 0.2.9 and earlier by halving ~4,400 page faults per frame. Shared-memory capture leaves about 230, so there is little left to gain on Linux x64; it can still help where capture goes through `paint` (Arm).
 
+## macOS on Apple Silicon: GPU capture
+
+On a Mac the page is not composited on the CPU. Chromium rasterizes and composites on Metal and paints offscreen into an IOSurface (Electron's shared texture); `electron/mac-iosurface.node` reads that surface in place, because Apple Silicon shares memory between GPU and CPU, and copies it into a reused buffer. From there the frame takes the CPU pipeline unchanged: marker check, WASM subframe sums and YUV conversion, ffmpeg.
+
+Measured on a MacBook Pro with an M4 (Mac16,1: 10 cores, 16 GB; macOS 27.0, ffmpeg 9.0.2, Node.js 24.3; other apps running), 1080x1920 at 60 fps, libx264, wall clock including start-up, median of 3 interleaved runs:
+
+| Clip | Software compositing (`SEEK2MP4_MAC_GPU=0 SEEK2MP4_MAC_PIPE=0`) | GPU capture (default) | Speed-up |
+| --- | --- | --- | --- |
+| `dom-motion` 12 s | 9.1 s | 4.9 s | 1.85x |
+| `dom-motion` 2 s, `--subframes 8` | 10.2 s | 5.7 s | 1.8x |
+| `bench/ai-pages/a-gsap.html` 8 s | 7.1 s | 3.8 s | 1.9x |
+| `bench/ai-pages/b-react-framer.html` 8 s | 5.4 s | 3.4 s | 1.6x |
+| `bench/ai-pages/c-threejs.html` 6 s | 9.4 s | 6.6 s | 1.4x |
+
+Against the usual way and against the Windows GPU path, the two clips of [benchmarks](benchmarks.md#compared-with-playwright-screenshots--ffmpeg) (`dom-motion`, 6 s, 1080x1920 at 60 fps, libx264 on the Mac, median of 3 runs, same M4 under load from other apps):
+
+| Pipeline | No motion blur | 8-subframe motion blur |
+| --- | --- | --- |
+| Playwright x6, JPEG q90 | 4.7 s | 25.4 s |
+| seek2mp4 with software compositing (as before) | 4.4 s (1.07x) | 23.2 s (1.1x) |
+| seek2mp4 with GPU capture | **2.8 s** (1.7x) | **8.2 s** (3.1x) |
+| For reference: RTX 5060 desktop, from the benchmarks page | 0.90 s (5.0x over its own Playwright run) | 1.92 s (14.5x) |
+
+Three things changed for macOS:
+
+- **GPU capture.** Capturing 120 frames of `dom-motion` took a worker 3.4 s with software compositing (a `top` sample during that render showed 47% system time machine-wide; Electron makes two fresh 8 MB copies per frame there) and 1.0-1.2 s from the IOSurface. Output with libx264 is still byte-identical across runs and worker counts. Against software compositing, frames differ only in anti-aliasing (lowest per-frame PSNR: 49.1 dB on `dom-motion`, 52.4 dB on `canvas`, 46.5 dB on `effects`; `bench/pages/webgl.html` is identical).
+- **A real pipe to ffmpeg.** Node gives a child's stdin a socketpair and writes it from the event loop a few KB per wakeup. With 3 MB frames that held six ffmpeg processes to 230 fps in total while 60% of the CPU was idle. A pipe written by `fs.write` on the libuv threadpool reached 480 fps in the same test (ffmpeg reading a file: 605 fps). `SEEK2MP4_MAC_PIPE=0` goes back to Node's stdin.
+- **A bound on frames waiting for ffmpeg.** Capture is now faster than libx264, and the queue of converted frames had no limit on the CPU backend: 8 workers held 4-5 GB, and a 16 GB Mac started compressing memory. On macOS the queue is held to 64 MB per worker (`SEEK2MP4_YUV_BACKLOG_MB`).
+
+Not measured: an Intel Mac (the addon is built for x86_64 too, but its GPU memory is not shared the same way), other Apple Silicon chips, 4K frames. `SEEK2MP4_MAC_GPU=0` returns to software compositing with WebGL on Metal. The addon is built by `node scripts/build-mac-iosurface.mjs` (clang and this Node.js's headers).
+
 ## Colab: what to expect
 
 Measured on Google Colab in December 2026 (runtime image `20261216`, Ubuntu 24.04, Node.js 22.23 and ffmpeg 6.1 preinstalled), 1080x1920 at 60 fps, default options, through [colab-cli](https://github.com/googlecolab/google-colab-cli) over `colab ssh`:
@@ -153,6 +184,8 @@ Output is byte-identical across runs and across worker counts on the same machin
 | `SEEK2MP4_BACKEND=cpu` | Use the CPU backend on Windows too (for comparisons, or a GPU driver that will not start). Other values (`native`, `webgl`) choose the accumulator of the GPU backend and are ignored elsewhere |
 | `SEEK2MP4_CPU_WASM=0` | Use the JavaScript kernels instead of WASM SIMD (about 3x slower YUV conversion; same bytes) |
 | `SEEK2MP4_SHM_CAPTURE=0` | Linux x64: capture through Electron's `paint` events instead of [shared memory](#shared-memory-capture-linux-x64) (same bytes, slower) |
+| `SEEK2MP4_MAC_GPU=0` | macOS: composite on the CPU instead of Metal ([GPU capture](#macos-on-apple-silicon-gpu-capture)) |
+| `SEEK2MP4_MAC_PIPE=0` | macOS: feed ffmpeg through Node's stdin stream instead of a pipe |
 | `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | Linux with an NVIDIA driver: run WebGL on the GPU for every page, or never ([NVIDIA WebGL on Linux](#nvidia-webgl-on-linux)) |
 
 ## How it works
