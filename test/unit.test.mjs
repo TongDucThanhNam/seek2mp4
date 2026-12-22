@@ -307,11 +307,18 @@ describe('chromiumArgsFor', () => {
     assert.ok(soft.includes('--use-angle=metal'));
     assert.ok(soft.includes('--disable-gpu-compositing'));
     assert.ok(!soft.includes('--use-angle=swiftshader-webgl'));
-    // electron/mac-iosurface.node ships with the package (built by scripts/build-mac-iosurface.mjs).
+    // GPU capture needs electron/mac-iosurface.node, which is not in the repository: it is built from
+    // native/mac-iosurface/iosurface.c (scripts/build-mac-iosurface.mjs). Without it, macOS keeps
+    // software compositing, so the worker never loads the addon.
     const gpu = chromiumArgsFor({}, 'cpu', 'darwin');
     assert.ok(gpu.includes('--use-angle=metal'));
-    assert.ok(gpu.includes('--enable-gpu-rasterization'), 'the worker keys macOS GPU capture on this switch');
-    assert.ok(!gpu.includes('--disable-gpu-compositing'));
+    if (fs.existsSync(path.join(root, 'electron', 'mac-iosurface.node'))) {
+      assert.ok(gpu.includes('--enable-gpu-rasterization'), 'the worker keys macOS GPU capture on this switch');
+      assert.ok(!gpu.includes('--disable-gpu-compositing'));
+    } else {
+      assert.deepEqual(gpu, soft, 'without the addon macOS keeps software compositing');
+      assert.ok(!gpu.includes('--enable-gpu-rasterization'), 'or the worker would try to load the missing addon');
+    }
     assert.ok(withEnv('SEEK2MP4_CPU_WEBGL', 'swiftshader', () => chromiumArgsFor({}, 'cpu', 'darwin')).includes('--use-angle=swiftshader-webgl'));
   });
 });

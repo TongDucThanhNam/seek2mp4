@@ -79,6 +79,8 @@ Tried and rejected, with the measurement: a lower paint rate (360 or 180 Hz inst
 
 ## macOS on Apple Silicon: GPU capture
 
+**Availability:** the addon is not committed to the repository or shipped in the npm package yet, so a normal install keeps software compositing, exactly as before this section. GPU capture turns on only when `electron/mac-iosurface.node` is present: build it from `native/mac-iosurface/iosurface.c` with `node scripts/build-mac-iosurface.mjs` (needs Xcode's clang), or take the file from the "Build mac-iosurface.node" workflow. Without the file nothing loads it.
+
 On a Mac the page is not composited on the CPU. Chromium rasterizes and composites on Metal and paints offscreen into an IOSurface (Electron's shared texture); `electron/mac-iosurface.node` reads that surface in place, because Apple Silicon shares memory between GPU and CPU, and copies it into a reused buffer. From there the frame takes the CPU pipeline unchanged: marker check, WASM subframe sums and YUV conversion, ffmpeg.
 
 Measured on a MacBook Pro with an M4 (Mac16,1: 10 cores, 16 GB; macOS 27.0, ffmpeg 9.0.2, Node.js 24.3; other apps running), 1080x1920 at 60 fps, libx264, wall clock including start-up, median of 3 interleaved runs:
