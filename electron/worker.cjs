@@ -2066,6 +2066,13 @@ async function runWorkerSlot(slotId) {
       isOwner: true
     };
 
+    // Without an ffmpeg command the engine itself has to encode. When its encoder had not started,
+    // every frame used to be dropped and the segment still reported success (issue #4).
+    if (!(nativeAcc && nativeAcc.nvencActive) && !(Array.isArray(cmd.ffmpegArgs) && cmd.ffmpegArgs.length > 0)) {
+      throw new Error(`The "${cfg.encoder || 'nvenc'}" encoder did not start on "${loadInfo.gpuRenderer}", and this render was started without ffmpeg as a fallback. `
+        + 'If the GPU or its Windows graphics preference changed, run "seek2mp4 setup" again; --encoder x264 encodes with ffmpeg.');
+    }
+
     const beginPayload = {
       segIndex: cmd.segIndex,
       segEpoch: drainEpoch,

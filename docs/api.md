@@ -88,3 +88,5 @@ Reports:
 - how many NVENC engines the NVIDIA GPUs have (detected via `nvml.dll`).
 
 The default worker count scales to use every engine.
+
+On a machine with two GPUs, it starts seek2mp4's own Electron for a moment to ask: Windows picks the GPU per `.exe`, and renders run on Electron's, which can differ from your `node.exe`'s. After a successful `setup` the saved answer is used instead, until the GPUs or drivers change.

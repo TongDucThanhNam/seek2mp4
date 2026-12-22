@@ -29,7 +29,7 @@ const REQUIRED_FILES = [
   'package.json', 'README.md', 'LICENSE', 'NOTICE',
   'dist/cli.js', 'dist/index.js', 'dist/index.d.ts', 'dist/env.js', 'dist/pool.js', 'dist/setup.js',
   'electron/worker.cjs', 'electron/preload.cjs', 'electron/cpu-acc.cjs', 'electron/cpu-pack.wasm', 'electron/shm-frames.cjs', 'electron/animated-image.cjs',
-  'electron/native-acc.cjs', 'electron/virtual-time.cjs', 'electron/acc.html',
+  'electron/native-acc.cjs', 'electron/gpu-caps.cjs', 'electron/virtual-time.cjs', 'electron/acc.html',
   'native/seek2mp4_gpu.node',
   'examples/dom-motion.html',
   'skills/seek2mp4/SKILL.md'

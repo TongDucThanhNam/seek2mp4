@@ -27,7 +27,9 @@ import {
   electronLaunchArgs,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
+  gpuCapsInElectron,
   killProcessTree,
+  probeGpuCaps,
   spawnGroupOptions,
   waitProcessGroupsExit,
   resolveBackend,
@@ -649,7 +651,7 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
   const addon = tryLoadNativeAddonNode();
   if (addon && typeof addon.getGpuCapabilities === 'function') {
     try {
-      const c = addon.getGpuCapabilities();
+      const c = probeGpuCaps(getGpuFingerprint({ fresh: true }), () => addon.getGpuCapabilities(), () => gpuCapsInElectron());
       const caps: GpuCapabilities = {
         gpuRenderer: String(c.gpuRenderer || ''),
         nvencAvailable: Boolean(c.nvencAvailable),

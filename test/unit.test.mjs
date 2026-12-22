@@ -6,10 +6,10 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
-import { electronRuntimeStatus } from '../dist/env.js';
+import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
 import { createSharedSchedule, orderPendingSegments, pickVtSegmentIndex, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
@@ -754,6 +754,83 @@ describe('Multi-vendor encoder resolution & FFmpeg args (NVENC / QSV / AMF / x26
     } finally {
       if (prevBackend === undefined) delete process.env.SEEK2MP4_BACKEND; else process.env.SEEK2MP4_BACKEND = prevBackend;
       if (prevNvenc === undefined) delete process.env.SEEK2MP4_NVENC; else process.env.SEEK2MP4_NVENC = prevNvenc;
+    }
+  });
+});
+
+describe('GPU probe on machines with two GPUs (issue #4)', () => {
+  // Windows gives every .exe its own default adapter. On a laptop with "High performance" set for
+  // seek2mp4's electron.exe only, node.exe still gets the Intel GPU while the engine runs on NVIDIA.
+  const intel = 'dxgi:8086:a7a8:00000000:04:128:Intel(R) UHD Graphics';
+  const nvidia = 'dxgi:10de:2d18:00000000:a1:8151:NVIDIA GeForce RTX 5050 Laptop GPU';
+  const rest = 'reg:pci\\ven_10de&dev_2d18|32.0.16.2124|NVIDIA GeForce RTX 5050 Laptop GPU\ndll:nvEncodeAPI64.dll:1:1';
+  const probe = (fingerprint, electronCaps) => {
+    const asked = [];
+    const caps = probeGpuCaps(
+      fingerprint,
+      () => { asked.push('node'); return { adapterVendorId: 0x8086 }; },
+      () => { asked.push('electron'); return electronCaps; }
+    );
+    return { vendor: caps.adapterVendorId, asked };
+  };
+
+  it('asks the executable that renders, not this process', () => {
+    assert.deepEqual(probe([nvidia, intel, rest].join('\n'), { adapterVendorId: 0x10de }), { vendor: 0x10de, asked: ['electron'] });
+  });
+
+  it('starts no extra process with one GPU, or when the GPUs are unknown', () => {
+    assert.deepEqual(probe([intel, rest].join('\n'), { adapterVendorId: 0x10de }), { vendor: 0x8086, asked: ['node'] });
+    assert.deepEqual(probe('', { adapterVendorId: 0x10de }), { vendor: 0x8086, asked: ['node'] });
+  });
+
+  it('falls back to this process when Electron cannot answer', () => {
+    assert.deepEqual(probe([nvidia, intel].join('\n'), null), { vendor: 0x8086, asked: ['electron', 'node'] });
+  });
+
+  it('getGpuCapabilities() plans for the GPU Electron gets', { skip: process.platform === 'win32' && 'a script cannot stand in for electron.exe' }, () => {
+    // Two stand-ins that disagree, as in the issue: the addon in this Node.js says Intel with QuickSync,
+    // the "Electron" executable says NVIDIA with NVENC.
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-two-gpus-'));
+    try {
+      const pathTxt = path.join(path.dirname(require.resolve('electron/package.json')), 'path.txt');
+      const electron = path.join(tmp, fs.existsSync(pathTxt) ? fs.readFileSync(pathTxt, 'utf8') : 'electron');
+      fs.mkdirSync(path.dirname(electron), { recursive: true });
+      fs.writeFileSync(electron, `#!/bin/sh\necho '__SEEK2MP4_EVENT__ {"adapterVendorId":${0x10de},"nvencAvailable":true,"nvencEngines":1}'\n`, { mode: 0o755 });
+      const script = path.join(tmp, 'plan.mjs');
+      fs.writeFileSync(script, `
+        import { createRequire } from 'node:module';
+        createRequire(import.meta.url).cache[${JSON.stringify(path.join(root, 'native', 'seek2mp4_gpu.node'))}] = { loaded: true, exports: {
+          getGpuFingerprint: () => ${JSON.stringify([nvidia, intel, rest].join('\n'))},
+          getGpuCapabilities: () => ({ adapterVendorId: 0x8086, nvencAvailable: false, mfEncoder: 'Intel(R) Quick Sync Video H.264 Encoder MFT' })
+        } };
+        const { getGpuCapabilities } = await import(${JSON.stringify(pathToFileURL(path.join(root, 'dist', 'index.js')).href)});
+        const { adapterVendorId, nvencAvailable, mfEncoder } = getGpuCapabilities({ live: true });
+        console.log(JSON.stringify({ adapterVendorId, nvencAvailable, mfEncoder }));`);
+      const out = execFileSync(process.execPath, [script], { encoding: 'utf8', env: { ...process.env, ELECTRON_OVERRIDE_DIST_PATH: tmp } });
+      assert.deepEqual(JSON.parse(out), { adapterVendorId: 0x10de, nvencAvailable: true, mfEncoder: '' });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('runs the addon inside the Electron binary itself', { skip: electronRuntimeStatus().installed ? false : 'Electron runtime not downloaded' }, () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-gpu-caps-'));
+    const prev = process.env.NODE_OPTIONS;
+    try {
+      const addon = path.join(tmp, 'addon.cjs');
+      fs.writeFileSync(addon, 'exports.getGpuCapabilities = () => ({ exe: process.execPath, electron: process.versions.electron, type: process.type ?? null });');
+      // What a debugger terminal leaves behind: the helper must not load it.
+      process.env.NODE_OPTIONS = `--require ${JSON.stringify(path.join(tmp, 'missing.cjs').replace(/\\/g, '/'))}`;
+      const caps = gpuCapsInElectron(addon);
+      assert.ok(caps, 'the probe must answer');
+      assert.equal(fs.realpathSync(caps.exe), fs.realpathSync(resolveElectronBinary()));
+      assert.ok(caps.electron, 'inside Electron');
+      assert.equal(caps.type, null, 'plain Node.js, no Chromium');
+      fs.writeFileSync(addon, 'throw new Error("cannot load");');
+      assert.equal(gpuCapsInElectron(addon), null);
+    } finally {
+      if (prev === undefined) delete process.env.NODE_OPTIONS; else process.env.NODE_OPTIONS = prev;
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

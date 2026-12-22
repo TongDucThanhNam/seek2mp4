@@ -8,8 +8,9 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
-import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, resolveBackend } from '../dist/env.js';
+import { chromiumArgsFor, createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
+import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, resolveBackend, resolveElectronBinary } from '../dist/env.js';
+import { runWorkerPool } from '../dist/pool.js';
 
 // The portable CPU backend (non-Windows, or SEEK2MP4_BACKEND=cpu) has no D3D11 atlas, no native
 // HLSL accumulator and no NVOF. Tests of those GPU-only paths skip there with this reason.
@@ -539,6 +540,17 @@ describe('seek2mp4 render integration', () => {
     const base = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 1 };
     await assert.rejects(render({ ...base, output: path.join(tmpDir, 'cpu-atlas.mp4'), subframes: 8, atlas: true }), /--atlas needs the Windows GPU backend/);
     await assert.rejects(render({ ...base, output: path.join(tmpDir, 'cpu-nvof.mp4'), blurMode: 'optical-flow' }), /optical-flow.*needs the Windows GPU backend/);
+  });
+
+  it('fails with a clear message when neither the engine nor ffmpeg encodes a segment (issue #4)', async () => {
+    // The parent passes no ffmpeg command when it expects the engine to encode. If it was wrong about the
+    // GPU, the worker dropped every frame, reported success, and render() ended in "ENOENT ... seg-0000.mp4".
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'no-encoder-'));
+    await assert.rejects(runWorkerPool({
+      electronBin: resolveElectronBinary(), url: pathToFileURL(indexHtml).href, width: W, height: H, fps: FPS, subframes: 1,
+      encoder: 'x264', ditherSeed: 1, chromiumArgs: chromiumArgsFor({}), workers: 1, tmpDir: dir,
+      segments: [{ index: 0, startFrame: 0, frames: 2, times: [0, 1 / FPS], outputPath: path.join(dir, 'seg-0000.mp4'), ffmpegArgs: [] }]
+    }), /"x264" encoder did not start on ".+", and this render was started without ffmpeg/);
   });
 
   it('supports async window.seek(t) returning a Promise', async () => {

@@ -275,6 +275,42 @@ export function resolveElectronBinary(): string {
   return bin;
 }
 
+/**
+ * Asks the right process what the GPU can do. Windows gives every .exe its own default GPU (Settings >
+ * Display > Graphics), and seek2mp4 renders and encodes on the one Electron gets. With two GPUs this
+ * process can get the other one: on an Intel + NVIDIA laptop with the preference set for electron.exe
+ * only, node.exe planned QuickSync for an engine that ran on NVIDIA (issue #4). So with two or more
+ * GPUs Electron answers; with one GPU both get the same, and the extra process is saved.
+ * `fingerprint` is getGpuFingerprint(), which has one "dxgi:" line per hardware GPU.
+ */
+export function probeGpuCaps<T>(fingerprint: string, inThisProcess: () => T, inElectron: () => T | null): T {
+  const gpus = fingerprint.split('\n').filter((line) => line.startsWith('dxgi:')).length;
+  return (gpus > 1 ? inElectron() : null) ?? inThisProcess();
+}
+
+/**
+ * The native addon's raw getGpuCapabilities() from inside seek2mp4's own Electron, or null when that
+ * fails or the runtime is not downloaded yet (resolveElectronBinary() would start the download).
+ */
+export function gpuCapsInElectron(addonPath = path.join(packageRoot(), 'native', 'seek2mp4_gpu.node')): any {
+  const prefix = '__SEEK2MP4_EVENT__ ';
+  try {
+    if (!electronRuntimeStatus().installed) return null;
+    const out = execFileSync(resolveElectronBinary(), [path.join(electronDir(), 'gpu-caps.cjs'), addonPath], {
+      // Plain Node.js mode reads NODE_OPTIONS: keep a debugger's --require out of the probe.
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '' },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 15000
+    });
+    const line = out.split(/\r?\n/).find((l) => l.startsWith(prefix));
+    return line ? JSON.parse(line.slice(prefix.length)) : null;
+  } catch {
+    return null;
+  }
+}
+
 function findInPath(cmd: string): string | null {
   const envPath = process.env.PATH || '';
   const dirs = envPath.split(path.delimiter).filter(Boolean);

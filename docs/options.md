@@ -74,7 +74,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_CACHE_DIR=<dir>\|off` | Chromium cache location, or disable it ([pages](pages.md#fonts-and-caching-between-renders)) |
 | `SEEK2MP4_SETUP_STATE=<path>` | Where `setup` stores its result (default `%LOCALAPPDATA%\seek2mp4\setup-<id>.json`, one per install folder) |
 | `SEEK2MP4_SKIP_SETUP_CHECK=1` | Let `render` start without a passed setup |
-| `SEEK2MP4_GPU_CAPS_CACHE=0` | Disable reusing cached GPU capabilities from the setup state file (forces a live ~230 ms D3D11/NVENC/NVML probe in `checkSetup()` and `getGpuCapabilities()`) |
+| `SEEK2MP4_GPU_CAPS_CACHE=0` | Disable reusing cached GPU capabilities from the setup state file (forces a live ~230 ms D3D11/NVENC/NVML probe in `checkSetup()` and `getGpuCapabilities()`; with two GPUs it runs in Electron, plus that process's start) |
 | `SEEK2MP4_DURATION_WORKER_CAP=0` | Disable the one-shot short-clip default worker cap (duration × subframes `<= 4 s → 1`, `<= 8 s → 2`) and always use the full hardware default |
 | `SEEK2MP4_DETACH_EXIT=0` | Make the one-shot CLI await full Electron OS teardown before exiting instead of returning right after the output MP4 is written and closed |
 | `SEEK2MP4_ASYNC_INIT=0` | Run native D3D11/NVENC `addon.init()` synchronously on Electron's main thread instead of overlapping `loadURL` via N-API async work |
