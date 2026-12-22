@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -29,8 +30,25 @@ export interface SegmentWriter {
   push(index: number, seg: AvccSegment): void;
   /** Writes the header. Call once, after every segment was pushed. */
   finish(): { outputBytes: number; muxMs: number };
-  /** Removes the unfinished output file. */
+  /** Removes the unfinished file; an existing file at `outputPath` stays as it was. */
   abort(): void;
+}
+
+/**
+ * Where the MP4 is written while it renders, and where it goes when done. A regular file (or a new one)
+ * is written next to its final place under a temporary name and renamed over it at the end: in the
+ * same folder the rename moves no data, and a failed render leaves the previous file untouched. A
+ * symbolic link is followed, so the file it points to is replaced, not the link. Anything else, such
+ * as /dev/null, is written in place as before.
+ */
+function resolveWriteTarget(outputPath: string): { writePath: string; finalPath: string | null; mode?: number } {
+  let st: fs.Stats | null = null;
+  try { st = fs.statSync(outputPath); } catch {}
+  if (st && !st.isFile()) return { writePath: outputPath, finalPath: null };
+  const finalPath = st ? fs.realpathSync(outputPath) : path.resolve(outputPath);
+  const dir = path.dirname(finalPath);
+  const name = `.${path.basename(finalPath).slice(0, 180)}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.part`;
+  return { writePath: path.join(dir, name), finalPath, ...(st ? { mode: st.mode & 0o7777 } : {}) };
 }
 
 function writeFully(fd: number, buf: Buffer, position: number): void {
@@ -59,6 +77,7 @@ export function createSegmentWriter(opts: SegmentWriterOptions): SegmentWriter {
   });
 
   let fd: number | null = null;
+  let target: ReturnType<typeof resolveWriteTarget> | null = null;
   let cursor = reserveBytes;
   let next = 0;
   let framesWritten = 0;
@@ -93,9 +112,10 @@ export function createSegmentWriter(opts: SegmentWriterOptions): SegmentWriter {
 
   const write = (seg: AvccSegment, mdat: Buffer) => {
     if (fd === null) {
-      // Opened only now, so a render that fails before its first segment leaves an existing file alone.
+      // Opened only now, so a render that fails before its first segment creates nothing.
       fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-      fd = fs.openSync(outputPath, 'w');
+      target = resolveWriteTarget(outputPath);
+      fd = fs.openSync(target.writePath, target.finalPath ? 'wx' : 'w');
     }
     if (metas.length > 0 && !(metas[0].sps.equals(seg.sps) && metas[0].pps.equals(seg.pps))) {
       throw new Error('the encoder changed its H.264 parameters between segments; set SEEK2MP4_MUX=ffmpeg to join them with ffmpeg');
@@ -140,24 +160,29 @@ export function createSegmentWriter(opts: SegmentWriterOptions): SegmentWriter {
     },
     finish() {
       const t0 = performance.now();
-      if (next !== segmentFrames.length || fd === null) throw new Error(`Missing encoded segment ${next} of ${segmentFrames.length}`);
-      fs.closeSync(fd);
+      if (next !== segmentFrames.length || fd === null || target === null) throw new Error(`Missing encoded segment ${next} of ${segmentFrames.length}`);
+      const closing = fd;
+      fd = null;
+      fs.closeSync(closing);
       const { totalBytes } = patchFaststartHeader({
-        outputPath, reserveBytes, width: opts.width, height: opts.height, fps,
+        outputPath: target.writePath, reserveBytes, width: opts.width, height: opts.height, fps,
         segments: metas, videoOffsets,
         ...(audio ? { audioTrack: audio, audioChunks } : {})
       });
-      fd = null;
+      if (target.finalPath) {
+        if (target.mode !== undefined) fs.chmodSync(target.writePath, target.mode);
+        fs.renameSync(target.writePath, target.finalPath);
+      }
+      target = null;
       return { outputBytes: totalBytes, muxMs: Math.round(muxMs + performance.now() - t0) };
     },
     abort() {
       waiting.clear();
-      if (fd === null) return;
-      let isFile = false;
-      try { isFile = fs.fstatSync(fd).isFile(); } catch {}
-      try { fs.closeSync(fd); } catch {}
+      if (fd !== null) { try { fs.closeSync(fd); } catch {} }
       fd = null;
-      if (isFile) { try { fs.unlinkSync(outputPath); } catch {} }
+      // Only the temporary file goes; a non-regular target (written in place) is left as it is.
+      if (target?.finalPath) { try { fs.unlinkSync(target.writePath); } catch {} }
+      target = null;
     }
   };
 }

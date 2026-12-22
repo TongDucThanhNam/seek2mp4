@@ -457,8 +457,33 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
     const w2 = writerFor(dir, 'x.mp4', { segmentFrames: [15, 15] });
     w2.push(0, seg);
     w2.abort();
-    assert.equal(fs.existsSync(out), false, 'an unfinished file must not look like a video');
+    assert.equal(fs.readFileSync(out, 'utf8'), 'old', 'a render that fails after its first segment keeps the previous file');
+    assert.deepEqual(fs.readdirSync(dir), ['x.mp4'], 'and leaves no unfinished file behind');
+    fs.unlinkSync(out);
+    const w3 = writerFor(dir, 'x.mp4', { segmentFrames: [15, 15] });
+    w3.push(0, seg);
+    w3.abort();
+    assert.deepEqual(fs.readdirSync(dir), [], 'an unfinished file must not look like a video');
     assert.throws(() => parseFragmentedMp4(encode(15, 0).subarray(0, 3000)), /encoder output/);
+  }));
+
+  it('replaces an existing file only when the render finishes, through a symbolic link too', { skip: process.platform === 'win32' ? 'symbolic links need extra rights on Windows' : false }, () => withDir((dir) => {
+    const segs = [toSegment(encode(20, 0)), toSegment(encode(15, 1))];
+    const real = path.join(dir, 'real.mp4');
+    const link = path.join(dir, 'link.mp4');
+    fs.writeFileSync(real, 'old');
+    fs.chmodSync(real, 0o640);
+    fs.symlinkSync('real.mp4', link);
+    const w = writerFor(dir, 'link.mp4');
+    w.push(0, segs[0]);
+    assert.equal(fs.readFileSync(real, 'utf8'), 'old', 'the previous file stays readable while rendering');
+    w.push(1, segs[1]);
+    const res = w.finish();
+    assert.ok(fs.lstatSync(link).isSymbolicLink(), 'the link is kept');
+    assert.equal(fs.statSync(real).size, res.outputBytes);
+    assert.equal(fs.statSync(real).mode & 0o777, 0o640, 'the previous file mode is kept');
+    assert.deepEqual(decoded(link).length, 35);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['link.mp4', 'real.mp4']);
   }));
 
   it('renders the same picture and sound as SEEK2MP4_MUX=ffmpeg, without segment files', { skip: process.platform !== 'linux' ? 'Linux only' : false }, async () => {
