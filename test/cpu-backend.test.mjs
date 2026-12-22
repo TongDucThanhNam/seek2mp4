@@ -7,12 +7,14 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { computeDefaultWorkers, cpuCanonicalSegmentSeconds } from '../dist/index.js';
+import { buildFfmpegArgs, computeDefaultWorkers, cpuCanonicalSegmentSeconds, render, shouldStreamFfmpegSegments } from '../dist/index.js';
+import { createSegmentWriter } from '../dist/stream-mux.js';
 import { CPU_BACKEND_ARGS, electronLaunchArgs, resolveBackend } from '../dist/env.js';
 
 const require = createRequire(import.meta.url);
 const cpuAcc = require('../electron/cpu-acc.cjs');
 const { findSharedRegions, isFrameMarker, shmCaptureSupported } = require('../electron/shm-frames.cjs');
+const { parseFragmentedMp4 } = require('../electron/frag-mp4.cjs');
 const { isAnimatedImage, hasAnimatedDataUrl } = require('../electron/animated-image.cjs');
 
 describe('resolveBackend', () => {
@@ -370,6 +372,119 @@ describe('shared-memory capture', () => {
       assert.ok(shared.out.equals(plain.out), `sub=${sub}`);
       // Every subframe is acked once, in order, and only the last one says the segment is done.
       assert.deepEqual(shared.acks, Array.from({ length: 3 * sub }, (_, i) => [i + 1, i === 3 * sub - 1]));
+    }
+  });
+});
+
+describe('single-write MP4 output (ffmpeg segments through memory)', () => {
+  const FFMPEG = process.env.SEEK2MP4_FFMPEG || 'ffmpeg';
+  const W = 128, H = 96, FPS = 30;
+  const run = (args, input) => {
+    const r = spawnSync(FFMPEG, ['-v', 'error', ...args], { input, maxBuffer: 1 << 28 });
+    assert.equal(r.status, 0, String(r.stderr));
+    assert.equal(String(r.stderr), '');
+    return r.stdout;
+  };
+  const decoded = (file) => run(['-i', file, '-map', '0:v', '-f', 'framemd5', '-']).toString().split('\n')
+    .filter((l) => l && !l.startsWith('#')).map((l) => l.split(',').pop().trim());
+  const withDir = (fn) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-stream-mux-'));
+    try { return fn(dir); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  };
+  // Two segments of a moving picture, encoded with the arguments a render uses.
+  const encode = (frames, seed) => {
+    const yuv = run(['-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS},hue=h=${seed * 90}`, '-frames:v', String(frames), '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-']);
+    const args = buildFfmpegArgs(FFMPEG, W, H, FPS, 'x264', 14, 16, 'pipe:1', 'balanced', 'cpu');
+    return run(args.slice(1), yuv);
+  };
+  const toSegment = (mp4) => {
+    const p = parseFragmentedMp4(mp4);
+    const list = (b) => Array.from({ length: b.length / 4 }, (_, i) => b.readUInt32LE(i * 4));
+    return { ...p, sampleSizes: list(p.sampleSizes), syncSamples: list(p.syncSamples), displayOrder: list(p.displayOrder) };
+  };
+  const writerFor = (dir, name, extra = {}) => createSegmentWriter({
+    outputPath: path.join(dir, name), width: W, height: H, fps: FPS, segmentFrames: [20, 15], reorders: true,
+    maxWaitingBytes: 1 << 20, spillDir: dir, ...extra
+  });
+
+  it('is on for Linux only, off with SEEK2MP4_MUX=ffmpeg and for segments too long for one buffer', () => {
+    assert.equal(shouldStreamFfmpegSegments(2, 3840, 2160, 60, {}, 'linux'), true);
+    assert.equal(shouldStreamFfmpegSegments(2, 3840, 2160, 60, { SEEK2MP4_MUX: 'ffmpeg' }, 'linux'), false);
+    assert.equal(shouldStreamFfmpegSegments(60, 3840, 2160, 60, {}, 'linux'), false);
+    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'darwin'), false);
+    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'win32'), false);
+  });
+
+  it('keeps every frame, its order and its time, whichever segment finishes first', () => withDir((dir) => {
+    const raw = [encode(20, 0), encode(15, 1)];
+    const segs = raw.map(toSegment);
+    assert.ok(segs.some((s) => s.displayOrder.some((d, i) => d !== i)), 'the encoder must reorder frames, or this proves nothing');
+    const want = raw.flatMap((mp4, i) => { const f = path.join(dir, `s${i}.mp4`); fs.writeFileSync(f, mp4); return decoded(f); });
+
+    const inOrder = writerFor(dir, 'a.mp4');
+    segs.forEach((s, i) => inOrder.push(i, s));
+    const res = inOrder.finish();
+    const a = fs.readFileSync(path.join(dir, 'a.mp4'));
+    assert.equal(a.length, res.outputBytes);
+    assert.ok(a.indexOf('moov') < a.indexOf('mdat'), 'faststart');
+    assert.deepEqual(decoded(path.join(dir, 'a.mp4')), want);
+    // Frames are shown at 0, 1, 2, ... without a gap at the segment boundary.
+    const times = run(['-i', path.join(dir, 'a.mp4'), '-map', '0:v', '-f', 'framemd5', '-']).toString().split('\n')
+      .filter((l) => l && !l.startsWith('#')).map((l) => Number(l.split(',')[2]));
+    assert.deepEqual(times, Array.from({ length: 35 }, (_, i) => i));
+
+    for (const [name, extra] of [['memory.mp4', {}], ['spill.mp4', { maxWaitingBytes: 0 }]]) {
+      const reversed = writerFor(dir, name, extra);
+      reversed.push(1, segs[1]);
+      assert.equal(fs.existsSync(path.join(dir, 'segment-1.avcc')), name === 'spill.mp4');
+      reversed.push(0, segs[0]);
+      reversed.finish();
+      assert.ok(fs.readFileSync(path.join(dir, name)).equals(a), name);
+      assert.equal(fs.existsSync(path.join(dir, 'segment-1.avcc')), false);
+    }
+  }));
+
+  it('refuses lost frames and missing segments, and leaves files alone until it has something to write', () => withDir((dir) => {
+    const seg = toSegment(encode(15, 0));
+    const out = path.join(dir, 'x.mp4');
+    fs.writeFileSync(out, 'old');
+    const w = writerFor(dir, 'x.mp4');
+    assert.throws(() => w.push(0, seg), /returned 15 frames, expected 20/);
+    w.push(1, seg);
+    assert.throws(() => w.finish(), /Missing encoded segment 0/);
+    w.abort();
+    assert.equal(fs.readFileSync(out, 'utf8'), 'old');
+    const w2 = writerFor(dir, 'x.mp4', { segmentFrames: [15, 15] });
+    w2.push(0, seg);
+    w2.abort();
+    assert.equal(fs.existsSync(out), false, 'an unfinished file must not look like a video');
+    assert.throws(() => parseFragmentedMp4(encode(15, 0).subarray(0, 3000)), /encoder output/);
+  }));
+
+  it('renders the same picture and sound as SEEK2MP4_MUX=ffmpeg, without segment files', { skip: process.platform !== 'linux' ? 'Linux only' : false }, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-stream-mux-'));
+    const prev = process.env.SEEK2MP4_MUX;
+    try {
+      const entry = path.join(dir, 'page.html');
+      fs.writeFileSync(entry, `<body style="margin:0;background:#123"><div id="a" style="position:absolute;width:60px;height:60px;background:#fc0"></div>
+        <script>window.seek = (t) => { a.style.transform = 'translate(' + t * 90 + 'px,' + t * 40 + 'px) rotate(' + t * 200 + 'deg)'; };</script>`);
+      const audio = path.join(import.meta.dirname, '../examples/motion-reel/soundtrack.m4a');
+      const job = { entry, width: 320, height: 240, fps: FPS, duration: 2, segmentSeconds: 0.5, encoder: 'x264', audio };
+      const out = (name) => path.join(dir, name);
+      delete process.env.SEEK2MP4_MUX;
+      const direct = await render({ ...job, output: out('w1.mp4'), workers: 1 });
+      await render({ ...job, output: out('w3.mp4'), workers: 3 });
+      process.env.SEEK2MP4_MUX = 'ffmpeg';
+      const joined = await render({ ...job, output: out('ff.mp4'), workers: 3 });
+      assert.equal(direct.muxer, 'direct-stream');
+      assert.equal(joined.muxer, 'ffmpeg');
+      assert.ok(fs.readFileSync(out('w1.mp4')).equals(fs.readFileSync(out('w3.mp4'))), 'bytes must not depend on the worker count');
+      assert.deepEqual(decoded(out('w1.mp4')), decoded(out('ff.mp4')));
+      const sound = (f) => run(['-i', f, '-map', '0:a', '-f', 'md5', '-']).toString();
+      assert.equal(sound(out('w1.mp4')), sound(out('ff.mp4')));
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_MUX; else process.env.SEEK2MP4_MUX = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

@@ -166,10 +166,24 @@ window.seek(t) / virtual time
   → marker check: stale frames dropped, out-of-order frames rewound
   → subframes: Uint16 RGB sums (WASM i16x8 adds)
   → pack: rounding divide, PCG3D dither, BT.709 TV-range YUV420p in Q16 fixed point (WASM SIMD)
-  → the same YUV ring, ffmpeg pipe and MP4 muxer as the GPU path's ffmpeg route
+  → the same YUV ring and ffmpeg pipe as the GPU path's ffmpeg route
+  → Linux: encoded segments come back in memory and go straight into the output file (below)
+    macOS: ffmpeg writes segment files and joins them
 ```
 
 The CPU accumulator (`electron/cpu-acc.cjs`) implements the native addon's interface, so the rest of the pipeline (segments, workers, streaming, audio, the daemon) is shared. The WASM module is built from `native/cpu-pack/pack.c` with `npm run build:cpu-wasm` (needs clang with the wasm32 target); at load time it is checked byte-for-byte against the JavaScript kernels and is not used if they differ.
+
+## The video is written once (Linux)
+
+Joining segment files with ffmpeg writes the video to disk four times: every segment and the output are each written, then rewritten by `+faststart` to move the index to the front. On Linux seek2mp4 writes it once, as Direct NVENC does on Windows:
+
+- ffmpeg writes each segment to a pipe as fragmented MP4 (`electron/frag-mp4.cjs` reads it). Unlike raw H.264, the fragments say when each frame is shown, which libx264's B-frames need.
+- The worker hands the finished segment to the parent process over loopback, and `src/stream-mux.ts` appends it to the output file, after a reserved header that is filled in at the end. Audio is stored between the segments.
+- Segments are written in order, so the bytes do not depend on the worker count. One that finishes early waits in memory; past `SEEK2MP4_MUX_RAM_MB` (512) it waits in a temporary file and is written twice.
+
+The encoded frames and their times are the same as with segment files; only the container differs. The output file appears while the render is running and is removed if the render fails. It is opened when the first segment is ready, so a render that fails before that leaves an existing file alone. What reaches the disk depends on how long the render takes. Linux keeps new file data in memory for about 30 s first, so the segment files of a short render are deleted before they are ever stored: there, only the joining time is saved (`dom-motion` 6 s: 120 ms to 2 ms, whole render 3.22 s to 3.02 s, median of 5). In a 94 s render of a 2.4 GB file (70 s of moving noise, 1080x1920@60) the disk received 7.27 GB before and 2.43 GB now; the render time was the same.
+
+`SEEK2MP4_MUX=ffmpeg` goes back to segment files. So do segments too long for one buffer (about 8 s of 4K at 60 fps), which only happens with a long `--segment-seconds`.
 
 ## Shared-memory capture (Linux x64)
 

@@ -162,19 +162,21 @@ const uploadAvccSegment = (binPort, tokenHex, segIndex, avcc) => new Promise((re
   sock.on('close', () => { if (!settled) done(new Error('Binary AVCC upload socket closed before ACK')); });
   sock.on('connect', () => {
     const tokenBuf = Buffer.from(String(tokenHex || ''), 'ascii');
-    const hdr = Buffer.allocUnsafe(24);
+    const hdr = Buffer.allocUnsafe(28);
     hdr.writeUInt32LE(segIndex >>> 0, 0);
     hdr.writeUInt32LE((avcc.sps ? avcc.sps.length : 0) >>> 0, 4);
     hdr.writeUInt32LE((avcc.pps ? avcc.pps.length : 0) >>> 0, 8);
     hdr.writeUInt32LE((avcc.sampleSizes ? avcc.sampleSizes.length : 0) >>> 0, 12);
     hdr.writeUInt32LE((avcc.syncSamples ? avcc.syncSamples.length : 0) >>> 0, 16);
-    hdr.writeUInt32LE((avcc.mdat ? avcc.mdat.length : 0) >>> 0, 20);
+    hdr.writeUInt32LE((avcc.displayOrder ? avcc.displayOrder.length : 0) >>> 0, 20);
+    hdr.writeUInt32LE((avcc.mdat ? avcc.mdat.length : 0) >>> 0, 24);
     sock.write(tokenBuf);
     sock.write(hdr);
     if (avcc.sps && avcc.sps.length) sock.write(avcc.sps);
     if (avcc.pps && avcc.pps.length) sock.write(avcc.pps);
     if (avcc.sampleSizes && avcc.sampleSizes.length) sock.write(avcc.sampleSizes);
     if (avcc.syncSamples && avcc.syncSamples.length) sock.write(avcc.syncSamples);
+    if (avcc.displayOrder && avcc.displayOrder.length) sock.write(avcc.displayOrder);
     if (avcc.mdat && avcc.mdat.length) sock.write(avcc.mdat);
   });
 });

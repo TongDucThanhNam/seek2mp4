@@ -21,6 +21,7 @@ Fallbacks: non-NVIDIA GPUs, `--encoder x264` and `SEEK2MP4_BACKEND=webgl` use pl
 - Worker 0's `nvThread` writes 4-byte AVCC frames into double-buffered 512 KB slabs. A dedicated `nvIoThread` flushes them with `WriteFile` after a reserved header region, so NVENC never waits on disk.
 - Tail workers stream AVCC into `SEC_RESERVE` named shared memory (`Local\seek2mp4-shm-...`). Nothing is copied when a segment finishes; only about 750 bytes of JSON metadata go back to Node. Past `SEEK2MP4_MUX_RAM_MB` (512) a segment spills to an `.avcc` file.
 - At the end, native `appendShmToFile()` and `patchFaststartHeader()` finish the MP4 in 1–2 ms (`w=1`) or 10–15 ms (`w=2`, 45 MB). The video is written once and the output is byte-identical across worker counts.
+- On Linux, where ffmpeg encodes, `src/stream-mux.ts` does the same in Node: segments arrive in memory and are written once, in order ([cpu-backend.md](cpu-backend.md#the-video-is-written-once-linux)).
 - `SEEK2MP4_MUX=memory` (Node muxer over loopback) and `SEEK2MP4_MUX=ffmpeg` (ffmpeg remux) remain as fallbacks.
 
 ## Native audio pass-through

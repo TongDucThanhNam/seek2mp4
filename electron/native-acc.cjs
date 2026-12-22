@@ -2,6 +2,7 @@
 const { spawn } = require('node:child_process');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { parseFragmentedMp4 } = require('./frag-mp4.cjs');
 
 // Native D3D11 + HLSL Compute + Direct NVENC accumulator wrapper running directly inside worker.cjs.
 // Zero-copy path (encoder === 'nvenc' on NVIDIA): OpenSharedResource1 -> HLSL NV12 Compute
@@ -392,10 +393,17 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     const errBox = { text: '' };
     ffErr = '';
     ffClosed = false;
+    // With 'pipe:1' as output the segment stays in memory and goes to the parent, which writes the
+    // final file (src/stream-mux.ts); otherwise ffmpeg writes a segment file.
+    const toMemory = ffmpegArgs[ffmpegArgs.length - 1] === 'pipe:1';
     const proc = spawn(ffmpegArgs[0], ffmpegArgs.slice(1), {
-      stdio: ['pipe', 'ignore', 'pipe'],
+      stdio: ['pipe', toMemory ? 'pipe' : 'ignore', 'pipe'],
       windowsHide: true
     });
+    if (toMemory) {
+      proc.__outChunks = [];
+      proc.stdout.on('data', (chunk) => proc.__outChunks.push(chunk));
+    }
     proc.__errBox = errBox;
     proc.__segEpoch = segEpoch;
     proc.__segIndex = segIndex;
@@ -701,15 +709,28 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       const drainMs = performance.now() - t0;
       drainingFfs.delete(entry);
       checkBacklog();
+      let avccSegment = null;
+      let { code, err } = exited;
+      if (proc && proc.__outChunks) {
+        try {
+          if (code === 0) avccSegment = parseFragmentedMp4(Buffer.concat(proc.__outChunks));
+        } catch (e) {
+          code = -1;
+          err = (err || '') + '\n' + e.message;
+        }
+        proc.__outChunks = null;
+      }
       if (onDrainDone) {
         onDrainDone({
           segIndex,
           segEpoch: stampEpoch,
-          code: exited.code,
+          code,
           sig: exited.sig,
-          err: String(exited.err || '').slice(-2000),
+          err: String(err || '').slice(-2000),
           drainMs,
-          rawH264: false
+          rawH264: false,
+          inMemoryAvcc: Boolean(avccSegment),
+          avccSegment
         });
       }
       if (pendingFfmpegArgs && !ff && !fatalError && drainingFfs.size <= overlapLimit) {

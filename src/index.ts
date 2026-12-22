@@ -59,6 +59,7 @@ import {
   type SegmentJob,
   type SegmentStats
 } from './pool.js';
+import { createSegmentWriter, type SegmentWriter } from './stream-mux.js';
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'fx-bridge' | 'virtual-time';
@@ -999,10 +1000,14 @@ export function buildFfmpegArgs(
     codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '3', '-x264-params', x264Params];
   }
 
+  // A pipe cannot be rewound to write the index first, so the segment is sent as fragments.
+  const containerArgs = outputPath === 'pipe:1'
+    ? ['-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4']
+    : ['-movflags', '+faststart'];
   return [
     ...inputArgs, ...codecArgs,
     '-pix_fmt', outPixFmt, '-colorspace', 'bt709', '-color_primaries', 'bt709',
-    '-color_trc', 'bt709', '-color_range', 'tv', '-movflags', '+faststart', outputPath
+    '-color_trc', 'bt709', '-color_range', 'tv', ...containerArgs, outputPath
   ];
 }
 
@@ -1349,6 +1354,34 @@ function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: num
   return estMb <= ramLimitMb;
 }
 
+/**
+ * Whether ffmpeg hands its segments over in memory and seek2mp4 writes the MP4 itself, once, while
+ * rendering (src/stream-mux.ts). Joining segment files with ffmpeg writes the video four times: each
+ * segment and the output, and `+faststart` rewrites both. Linux only for now; SEEK2MP4_MUX=ffmpeg
+ * keeps the files. A segment travels as one buffer, so very long ones (over 2 GB at 4 bits per
+ * pixel, about 8 s of 4K at 60 fps) stay on files.
+ */
+export function shouldStreamFfmpegSegments(
+  segmentSeconds: number, width: number, height: number, fps: number,
+  env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform
+): boolean {
+  if (platform !== 'linux' || String(env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
+  return segmentSeconds * fps * width * height / 2 < 2 ** 31;
+}
+
+function createJobSegmentWriter(
+  segments: SegmentJob[],
+  job: { outputPath: string; width: number; height: number; fps: number; encoder: ResolvedEncoder; tmpDir: string; audioTrack?: ExtractedAudioTrack | null }
+): SegmentWriter {
+  return createSegmentWriter({
+    outputPath: job.outputPath, width: job.width, height: job.height, fps: job.fps,
+    segmentFrames: segments.map((s) => s.frames), audioTrack: job.audioTrack,
+    reorders: job.encoder === 'x264' || job.encoder === 'nvenc',
+    maxWaitingBytes: (Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512) * 1024 * 1024,
+    spillDir: job.tmpDir
+  });
+}
+
 function prepareDirectMp4File(outputPath: string, reserveBytes: number): void {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const fd = fs.openSync(outputPath, 'w');
@@ -1541,6 +1574,8 @@ function buildSegments(params: {
   ffmpegBin: string;
   tmpDir: string;
   useMemoryMux: boolean;
+  /** ffmpeg writes each segment to a pipe instead of a file (shouldStreamFfmpegSegments). */
+  streamSegments?: boolean;
   /** The native engine encodes (Direct NVENC or Media Foundation); default: encoder === 'nvenc'. */
   directEncode?: boolean;
 }): { totalFrames: number; segments: SegmentJob[] } {
@@ -1579,7 +1614,8 @@ function buildSegments(params: {
       outputPath: segOut,
       ...(segH264 ? { rawH264Path: segH264 } : {}),
       ffmpegArgs: params.ffmpegBin
-        ? buildFfmpegArgs(params.ffmpegBin, params.width, params.height, params.fps, params.encoder, params.qp, params.crf, segOut, params.preset)
+        ? buildFfmpegArgs(params.ffmpegBin, params.width, params.height, params.fps, params.encoder, params.qp, params.crf,
+            params.streamSegments ? 'pipe:1' : segOut, params.preset)
         : []
     });
   }
@@ -1894,6 +1930,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       ?? (resolveBackend() === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
     const segmentSeconds = resolveSegmentSeconds(segmentSecondsOpt, options.duration, rc.requestedWorkers);
     const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
+    const streamSegments = shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
     let detached = false;
     try {
@@ -1902,7 +1939,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         autoWorkers: segmentSecondsOpt === 'auto' ? rc.requestedWorkers : undefined,
         blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
         width: options.width, height: options.height, encoder: rc.encoder,
-        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux,
+        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux, streamSegments,
         directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
       });
 
@@ -1928,6 +1965,13 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         };
       }
 
+      const writer = streamSegments
+        ? createJobSegmentWriter(segments, {
+            outputPath: outPath, width: options.width, height: options.height, fps: options.fps,
+            encoder: rc.encoder, tmpDir, audioTrack
+          })
+        : null;
+
       const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
       let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
       try {
@@ -1940,9 +1984,11 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
+          onAvccSegment: writer?.push,
           onProgress: options.onProgress, signal: options.signal
         });
       } catch (err) {
+        writer?.abort();
         if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
         if (attempt === 0 && rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
           invalidateGpuCapsCache();
@@ -1968,6 +2014,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
             width: options.width, height: options.height, fps: options.fps,
             outputPath: outPath, audioTrack
           });
+        } else if (writer) {
+          muxRes = { muxer: 'direct-stream', ...writer.finish() };
         } else {
           muxRes = await muxOutput({
             avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
@@ -1978,6 +2026,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           });
         }
       } catch (err) {
+        writer?.abort();
         muxErr = err;
       }
 
@@ -2220,6 +2269,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
       }
+      const streamSegments = format === 'mp4'
+        && shouldStreamFfmpegSegments(Math.min(segmentSeconds, job.duration), options.width, options.height, options.fps);
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
       const audioWarnings: string[] = [];
@@ -2231,13 +2282,14 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const outPath = path.resolve(job.output);
       let fmp4Fd: number | null = null;
       let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
+      let writer: SegmentWriter | null = null;
       try {
         const { totalFrames, segments } = buildSegments({
           duration: job.duration, fps: options.fps, segmentSeconds,
           autoWorkers: job.segmentSeconds === 'auto' && format !== 'fmp4' ? rc.requestedWorkers : undefined,
           blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
           width: options.width, height: options.height, encoder: rc.encoder,
-          preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux,
+          preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux, streamSegments,
           directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
         });
         const jobTag = crypto.randomBytes(6).toString('hex');
@@ -2269,9 +2321,16 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             maxShmBytes: ramLimitMb * 1024 * 1024, estBytesPerFrame
           };
         }
+        if (streamSegments) {
+          writer = createJobSegmentWriter(segments, {
+            outputPath: outPath, width: options.width, height: options.height, fps: options.fps,
+            encoder: rc.encoder, tmpDir: jobTmpDir, audioTrack
+          });
+        }
         const res = await pool.runJob({
           url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
+          onAvccSegment: writer?.push,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
         });
         let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number };
@@ -2285,6 +2344,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
               headEndOffset: res.headEndOffset, reserveBytes,
               width: options.width, height: options.height, fps: options.fps, outputPath: outPath, audioTrack
             });
+          } else if (writer) {
+            muxRes = { muxer: 'direct-stream', ...writer.finish() };
           } else {
             muxRes = await muxOutput({
               avccSegments: res.avccSegments, segments, segmentStats: res.stats,
@@ -2325,6 +2386,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           poolStats: computePoolTelemetry(res.stats, usedWorkers),
           ...(warnings.length > 0 ? { warnings } : {})
         };
+      } catch (err) {
+        writer?.abort();
+        throw err;
       } finally {
         fmp4Emitter?.dispose();
         try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}

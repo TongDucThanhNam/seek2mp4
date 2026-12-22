@@ -118,8 +118,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_NVOF_DIRECT_COMP=0` | Keep the intermediate `<video>` composite texture for `--nvof` |
 | `SEEK2MP4_DEV_LOCK=1` | Hold the per-engine device lock across OFA/NVENC calls (debugging) |
 | `SEEK2MP4_NATIVE_VIDEO=0\|1` | Native NVDEC decoding of `<video>` pages |
-| `SEEK2MP4_MUX=direct\|memory\|ffmpeg` | Muxer (default `direct`) |
-| `SEEK2MP4_MUX_RAM_MB=512` | Shared-memory budget before tail segments spill to disk |
+| `SEEK2MP4_MUX=direct\|memory\|ffmpeg` | Muxer (default `direct`). On Linux, `ffmpeg` goes back to segment files joined by ffmpeg, which writes the video four times instead of once |
+| `SEEK2MP4_MUX_RAM_MB=512` | Memory for finished segments that wait for an earlier one, before they spill to disk |
 | `SEEK2MP4_CMAF_SEGMENT_SHM=0` | One shared-memory block per CMAF chunk instead of per segment |
 | `SEEK2MP4_ASYNC_PAINT=0\|1` | Asynchronous paint submission |
 | `SEEK2MP4_PAINT_RATE=<hz>` | Offscreen paint cadence |
