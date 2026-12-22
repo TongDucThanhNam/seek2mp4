@@ -68,6 +68,10 @@ jobs:
         run: brew install ffmpeg
       - run: npm ci
       - run: npm run build
+      - name: Build macOS GPU capture addon from source
+        run: node scripts/build-mac-iosurface.mjs
+      - name: Build macOS Metal VideoToolbox addon from source
+        run: node scripts/build-mac-vt.mjs
       - name: seek2mp4 setup
         run: node dist/cli.js setup --json
       - name: Pinned libraries of the bench/ai-pages corpus (one test renders a-gsap.html)

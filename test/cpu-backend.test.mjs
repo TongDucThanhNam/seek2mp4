@@ -167,13 +167,13 @@ describe('encoder probe cache', async () => {
     const statePath = path.join(dir, 'state.json');
     const prev = { state: process.env.SEEK2MP4_SETUP_STATE, off: process.env.SEEK2MP4_ENCODER_PROBE_CACHE };
     const write = (key) => fs.writeFileSync(statePath, JSON.stringify({
-      v: 1, packageVersion: packageVersion(), encoderProbe: { key, nvenc: true, qsv: false, amf: true }
+      v: 1, packageVersion: packageVersion(), encoderProbe: { key, nvenc: true, qsv: false, amf: true, vt: true }
     }));
     try {
       process.env.SEEK2MP4_SETUP_STATE = statePath;
       delete process.env.SEEK2MP4_ENCODER_PROBE_CACHE;
       write(encoderProbeKey(bin));
-      assert.deepEqual(readCachedEncoderProbe(bin), { nvenc: true, qsv: false, amf: true });
+      assert.deepEqual(readCachedEncoderProbe(bin), { nvenc: true, qsv: false, amf: true, vt: true });
       write(encoderProbeKey(bin).replace(/"nvidiactl=\d"|"[^"]*"\]$/, '"other-driver"]'));
       assert.equal(readCachedEncoderProbe(bin), null, 'a different driver must re-probe');
       write(encoderProbeKey(bin));

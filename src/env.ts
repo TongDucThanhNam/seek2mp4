@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -66,10 +67,49 @@ export const CPU_BACKEND_METAL_WEBGL_ARGS = [
 ];
 
 /**
- * Chromium switches of the CPU backend when WebGL is not moved to an NVIDIA GPU: Metal WebGL on
- * macOS (SEEK2MP4_CPU_WEBGL=swiftshader forces SwiftShader), SwiftShader everywhere else.
+ * macOS GPU capture: Chromium rasterizes and composites on Metal and paints offscreen into an
+ * IOSurface (Electron's shared texture); electron/mac-iosurface.node reads it from unified memory.
+ * SEEK2MP4_MAC_GPU=0 goes back to software compositing. Setup can also persist a fallback when
+ * the self-test cannot read a shared texture on this machine.
+ */
+export const MAC_GPU_ARGS = [
+  ...CPU_RASTER_ARGS,
+  '--use-gl=angle',
+  '--use-angle=metal',
+  '--enable-gpu',
+  '--ignore-gpu-blocklist',
+  '--enable-gpu-rasterization',
+  '--disable-features=StatefulMemoryPressure'
+];
+
+function setupDisabledMacGpu(env: NodeJS.ProcessEnv): boolean {
+  try {
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const statePath = env.SEEK2MP4_SETUP_STATE || path.join(
+      env.LOCALAPPDATA || process.platform === 'win32'
+        ? path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'seek2mp4')
+        : path.join(env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'seek2mp4'),
+      `setup-${createHash('sha256').update(root.toLowerCase()).digest('hex').slice(0, 12)}.json`
+    );
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { macGpuCapture?: boolean };
+    return state.macGpuCapture === false;
+  } catch {
+    return false;
+  }
+}
+
+export function macGpuCapture(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
+  return platform === 'darwin' && env.SEEK2MP4_MAC_GPU !== '0' && env.SEEK2MP4_CPU_WEBGL !== 'swiftshader'
+    && !setupDisabledMacGpu(env)
+    && fs.existsSync(fileURLToPath(new URL('../electron/mac-iosurface.node', import.meta.url)));
+}
+
+/**
+ * Chromium switches of the CPU backend when WebGL is not moved to an NVIDIA GPU: GPU capture or
+ * Metal WebGL on macOS (SEEK2MP4_CPU_WEBGL=swiftshader forces SwiftShader), SwiftShader elsewhere.
  */
 export function cpuBackendArgs(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string[] {
+  if (macGpuCapture(platform, env)) return MAC_GPU_ARGS;
   return platform === 'darwin' && env.SEEK2MP4_CPU_WEBGL !== 'swiftshader' ? CPU_BACKEND_METAL_WEBGL_ARGS : CPU_BACKEND_ARGS;
 }
 

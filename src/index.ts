@@ -60,7 +60,7 @@ import {
   type SegmentStats
 } from './pool.js';
 
-export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'x264';
+export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'vt' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'fx-bridge' | 'virtual-time';
 
 /** Remotion bundle options (the entry is the bundle's index.html, e.g. from `npx remotion bundle`). */
@@ -114,7 +114,7 @@ function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | un
 }
 export type BlurMode = 'subframe' | 'optical-flow';
 export type NvencPreset = 'fast' | 'balanced' | 'quality';
-export type ResolvedEncoder = 'nvenc' | 'qsv' | 'amf' | 'x264';
+export type ResolvedEncoder = 'nvenc' | 'qsv' | 'amf' | 'vt' | 'x264';
 export type AudioOption = 'none' | 'auto' | (string & {});
 
 export interface AudioTrackSummary {
@@ -424,8 +424,8 @@ function validateOptions(opts: RenderOptions): void {
     throw new Error(`Invalid preset (${preset}): must be "fast", "balanced", or "quality".`);
   }
   const enc = opts.encoder ?? 'auto';
-  if (enc !== 'auto' && enc !== 'nvenc' && enc !== 'qsv' && enc !== 'amf' && enc !== 'x264') {
-    throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", "qsv", "amf", or "x264".`);
+  if (enc !== 'auto' && enc !== 'nvenc' && enc !== 'qsv' && enc !== 'amf' && enc !== 'vt' && enc !== 'x264') {
+    throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", "qsv", "amf", "vt", or "x264".`);
   }
   if (opts.audio !== undefined && (typeof opts.audio !== 'string' || !opts.audio.trim())) {
     throw new Error('Invalid audio option: expected "none", "auto", or a path to an audio/MP4 file.');
@@ -884,6 +884,25 @@ export function probeAmf(ffmpegBin: string): boolean {
   }
 }
 
+/** Apple VideoToolbox (h264_videotoolbox), hardware only: the media engine of Apple Silicon. */
+export function probeVt(ffmpegBin: string): boolean {
+  if (process.platform !== 'darwin') return false;
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30:d=0.04',
+        '-frames:v', '1', '-pix_fmt', 'yuv420p', '-c:v', 'h264_videotoolbox',
+        '-allow_sw', '0', '-q:v', '70', '-bf', '0', '-f', 'null', '-'
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 10000 }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface EncoderProbes {
   hasNativeNvenc: () => boolean;
   /** Encoder the native engine drives through Media Foundation (see nativeMfEncoder), if any. */
@@ -891,6 +910,7 @@ export interface EncoderProbes {
   probeNvenc: () => boolean;
   probeQsv: () => boolean;
   probeAmf: () => boolean;
+  probeVt?: () => boolean;
 }
 
 /**
@@ -929,6 +949,9 @@ export function resolveEncoderChoice(
       throw new Error('Encoder "amf" (h264_amf) is unavailable on this machine (requires AMD GPU with Adrenalin/AMF runtime).');
     }
     return { encoder: 'amf' };
+  }
+  if (choice === 'vt' && !probes.probeVt?.()) {
+    throw new Error('Encoder "vt" (h264_videotoolbox) is unavailable on this machine (requires macOS and an ffmpeg built with VideoToolbox).');
   }
   return { encoder: choice };
 }
@@ -975,6 +998,13 @@ export function buildFfmpegArgs(
       '-c:v', 'h264_amf', '-quality', amfQuality,
       '-rc', 'cqp', '-qp_i', String(qp), '-qp_p', String(qp), '-bf', '0'
     ];
+  } else if (encoder === 'vt') {
+    // Opt-in only (--encoder vt), never picked by auto: VideoToolbox MP4 bytes differ from run to
+    // run (decoded frames match), and on this Mac VM the media engine is slower than libx264.
+    // VideoToolbox has no constant QP; -q:v is its quality scale (1-100, higher is better).
+    // 100 - 2*qp: default qp 14 gives 72. allow_sw 0: never fall back to Apple's software encoder.
+    const q = Math.max(1, Math.min(100, 100 - 2 * qp));
+    codecArgs = ['-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-q:v', String(q), '-bf', '0', '-profile:v', 'high'];
   } else {
     // libx264 competes with page compositing for the same cores, and 'medium' (~19 ms per
     // 1080x1920 frame on 2 threads) was the slowest stage of the whole pipeline, on the CPU backend
@@ -1684,7 +1714,8 @@ function resolveRuntimeConfig(opts: {
     nativeMf: () => nativeMfEncoder(gpuCaps),
     probeNvenc: () => probeCache()?.nvenc ?? probeNvenc(ensureFfmpeg()),
     probeQsv: () => probeCache()?.qsv ?? probeQsv(ensureFfmpeg()),
-    probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg())
+    probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg()),
+    probeVt: () => process.platform === 'darwin' && (probeCache()?.vt ?? probeVt(ensureFfmpeg()))
   });
   if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
   const encoder: ResolvedEncoder = resolvedEnc.encoder;
