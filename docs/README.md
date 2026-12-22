@@ -14,7 +14,7 @@ Start with the [project README](../README.md). Each page below goes one level de
 | [api.md](api.md) | Render from Node.js: `render()`, warm `createRenderer()`, live `renderStream()` |
 | [features.md](features.md) | Understand motion blur (subframes, atlas, `--nvof`), audio, live streaming, the daemon, encoders, and current limitations |
 | [benchmarks.md](benchmarks.md) | Benchmark your machine and compare with reference numbers |
-| [cpu-backend.md](cpu-backend.md) | Render on Linux, macOS, a container or Colab: install, speed, and what differs from the Windows GPU path |
+| [cpu-backend.md](cpu-backend.md) | Render on Linux, macOS, a container or Colab: install, speed, what failed on the Mac VM, and what differs from the Windows GPU path |
 
 ## Working on seek2mp4
 

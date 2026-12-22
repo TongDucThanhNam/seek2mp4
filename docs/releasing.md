@@ -57,4 +57,4 @@ GitHub's runners have no GPU. These are checked by hand before a release that to
 
 - The Windows GPU path (D3D11 capture, NVENC, NVOF): `npm test` on Windows with an NVIDIA GPU.
 - Colab: `scripts/colab-bench.py` on a CPU and a T4 runtime ([cpu-backend.md](cpu-backend.md#colab-what-to-expect)).
-- macOS: CI runs the suite on GitHub's arm64 runners, which are virtual machines. A physical Mac and Intel Macs are not tested.
+- macOS: CI runs the suite on GitHub's arm64 runners, which are virtual machines. A physical Mac and Intel Macs are not tested. The Mac VM numbers and the options that failed there are in [cpu-backend.md](cpu-backend.md#macos) and research round 62.

@@ -26,7 +26,7 @@
 
 - **Faster than a screenshot loop.** A screenshot loop encodes every frame to JPEG or PNG, ships it out of the browser and decodes it again for ffmpeg. seek2mp4 hands the frame straight to the encoder; on Windows with an NVIDIA GPU it goes from Chromium's D3D11 texture to NVENC without leaving the GPU. Against Playwright screenshots into ffmpeg on the same machine: 4.2x on an RTX 5060, 12x with 8-subframe motion blur, 23x with `--nvof`, and 1.5–2.7x on a CPU-only Linux VM or Colab ([benchmarks](#benchmarks)).
 - **Real motion blur, the part you can see.** `--subframes 8` renders 8 instants inside each frame's shutter and averages them, the way a camera shutter integrates motion: a fast object leaves a streak instead of jumping from frame to frame. `--nvof` gets close to that from one capture per frame with NVIDIA's Optical Flow Accelerator (48 dB PSNR against real 8-subframe blur) and is the fastest mode.
-- **Uses the hardware you have.** Windows with an NVIDIA GPU: zero-copy capture, Direct NVENC and the Optical Flow Accelerator. Windows with an Intel GPU: zero-copy capture and Direct QuickSync. Linux with an NVIDIA GPU (Colab T4/L4): NVENC through ffmpeg and WebGL on the GPU. Everywhere else, including Docker, CI, Colab CPU and macOS on Apple Silicon: a portable CPU path with WebAssembly SIMD. Same commands, same output format.
+- **Uses the hardware you have.** Windows with an NVIDIA GPU: zero-copy capture, Direct NVENC and the Optical Flow Accelerator. Windows with an Intel GPU: zero-copy capture and Direct QuickSync. Linux with an NVIDIA GPU (Colab T4/L4): NVENC through ffmpeg and WebGL on the GPU. macOS on Apple Silicon composites on Metal and reads each frame from an IOSurface; YUV conversion and libx264 still run on the CPU, and `--encoder vt` is opt-in. Docker, CI, Colab CPU and Linux without a usable GPU path use a portable CPU path with WebAssembly SIMD. Same commands, same output format.
 - **Frame-accurate, then as fast as possible.** The page runs on a virtual clock, so frame N always shows the instant N / fps: a busy machine never drops or repeats a frame, and the timeline can be cut into segments that workers render in parallel. Exact pixels are kept where they cost nothing (light DOM, WebGL and `<video>` pages give the same bytes across runs and worker counts) and traded for speed where the difference is below what the eye can see: `--nvof` approximates real blur, heavy DOM pages may differ by one grey level at edges, `--graphite` gives up repeatability for faster raster ([what that covers](docs/pages.md#determinism)).
 - **Works with the pages you already have.** `window.seek(t)` gives the most control, but GSAP, Three.js, Lottie, PixiJS, CSS animations, `<video>`, Remotion bundles and player pages with a ▶ button render without changes.
 - **Made for AI agents.** `setup --json` explains every check and proposes fixes without applying them, and `seek2mp4 skill` prints a usage guide that coding agents can follow.
@@ -53,9 +53,9 @@ Nothing matches? The render fails with the signals it found instead of writing a
 | Windows 10/11, AMD GPU | GPU capture, encode through ffmpeg (AMF, else libx264); `SEEK2MP4_MF=1` tries the direct path | Not measured yet |
 | Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
-| macOS on Apple Silicon | CPU capture, WebGL on Metal, ffmpeg libx264 | Not measured yet. The full test suite passes on GitHub's macOS arm64 runners (a virtual machine); not yet tried on a physical Mac |
+| macOS on Apple Silicon | Metal compositing and IOSurface capture; YUV and libx264 on the CPU. `--encoder vt` is opt-in and needs a hardware VideoToolbox encoder | Measured on one cloud VM, Apple M5 Pro (Virtual), macOS 26.6.2: `dom-motion` 6 s 1080x1920@60 took 1.84 s, against 48.55 s for Playwright with one browser and PNG screenshots. Not a physical Mac. `--encoder vt` failed on that VM with OSStatus -12903. Details and rejected options: [cpu-backend](docs/cpu-backend.md#macos) and [research round 62](docs/PERFORMANCE-RESEARCH.md) |
 
-The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file. Intel Macs have not been tested.
+The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file. Intel Macs have not been tested. A physical Apple Silicon Mac has not been measured in this repository; one external comment on PR #5 reported `--encoder vt` working on an M4 Max.
 
 ## Quick start
 
@@ -72,7 +72,7 @@ writes (--dir <folder> picks another agent's skills folder). If Node.js 22.12+ i
 before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
 ```
 
-`setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off, and `render` will not start until setup has passed. On Linux and macOS, `setup` reports the CPU backend as a warning, which is expected; if Chromium's system libraries are missing it prints the exact `apt-get` command. Details: [installation](docs/installation.md).
+`setup` downloads the Electron runtime, checks the machine and renders a self-test. Changes to the machine are only suggested, each with its trade-off, and `render` will not start until setup has passed. On Linux, `setup` reports the CPU backend as a warning, which is expected. On macOS it reports Metal capture when the IOSurface addon loaded. If Chromium's system libraries are missing it prints the exact `apt-get` command. Details: [installation](docs/installation.md).
 
 ### Install by hand
 
@@ -115,7 +115,7 @@ A notebook cell, about 30–60 s. The runtime already has Node.js 22 and ffmpeg,
 <details>
 <summary><strong>macOS (Apple Silicon)</strong></summary>
 
-Checked on GitHub's macOS arm64 runners only (see [where it runs](#where-it-runs)).
+Checked on GitHub's macOS arm64 runners, and measured on one Apple Silicon cloud VM (see [where it runs](#where-it-runs)). A physical Mac is still unmeasured in this repository.
 
 ```bash
 brew install ffmpeg        # and Node.js 22.12+ if you don't have it: brew install node
@@ -249,7 +249,7 @@ Yes. Point seek2mp4 at the `index.html` of a Remotion bundle (`npx remotion bund
 | [Options](docs/options.md) | Every option, CLI command and environment variable, and which to pick |
 | [API](docs/api.md) | `render()`, `createRenderer()`, `renderStream()` |
 | [Features](docs/features.md) | Motion blur, atlas, `--nvof`, audio, streaming, daemon, limitations |
-| [CPU backend](docs/cpu-backend.md) | Linux, macOS, cloud and Colab: install, speed, differences from the GPU path |
+| [CPU backend](docs/cpu-backend.md) | Linux, macOS, cloud and Colab: install, speed, Mac measurements and rejected options, differences from the GPU path |
 | [Benchmarks](docs/benchmarks.md) | Current numbers, history, comparison with Playwright |
 | [Architecture](docs/architecture.md) and [internals](docs/internals.md) | How the pipeline works |
 | [Releasing](docs/releasing.md) | How versions reach npm: the release workflow and its checks |

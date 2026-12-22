@@ -2,6 +2,15 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## Unreleased
+
+macOS Metal capture, and the measurements that did not ship.
+
+- **macOS composites on Metal and reads each frame from its IOSurface.** YUV conversion and libx264 still run on the CPU, so `auto` is not zero-copy. `SEEK2MP4_MAC_GPU=0` goes back to software compositing; that path was faster on one short clip and wrote different bytes, so it is not the default.
+- **`--encoder vt` is opt-in.** It needs a hardware VideoToolbox encoder and never replaces libx264 in `auto`. On the cloud VM used for this work, the hardware probe returned OSStatus -12903 and `--encoder vt` wrote no file.
+- **A macOS VM that cannot decode H.264 in hardware no longer waits about 15 s on the first local H.264 page.** `setup` records the result. A one-shot render adds `--disable-accelerated-video-decode` only for a local page whose videos are all H.264. The same switch made HEVC pages fail, and it changed `canPlayType` for HEVC from `probably` to an empty string, so HEVC, remote sources, script-chosen sources, `--daemon` and `createRenderer()` keep the old path. Run `setup` again after upgrading.
+- Measured on that VM, not on a physical Mac: `dom-motion` 6 s 1080x1920@60 took 1.84 s, against 48.55 s for Playwright with one browser and PNG screenshots. Rejected options, including software decode, `--preset fast`, and half-precision blur, are in research round 62 of `docs/PERFORMANCE-RESEARCH.md`.
+
 ## 0.2.9 - 2026-12-21
 
 AMD and Intel GPUs on Windows machines with leftover NVIDIA driver files.

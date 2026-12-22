@@ -7,6 +7,7 @@
 - [Current numbers (RTX 5060 desktop)](#current-numbers-rtx-5060-desktop)
 - [Current numbers: Windows with an Intel iGPU (no NVIDIA)](#current-numbers-windows-with-an-intel-igpu-no-nvidia)
 - [Current numbers: Linux and Colab (CPU backend)](#current-numbers-linux-and-colab-cpu-backend)
+- [Current numbers: macOS cloud VM](#current-numbers-macos-cloud-vm)
 - [History by version](#history-by-version)
 - [Reference GPU (RTX 5060, older version)](#reference-gpu-rtx-5060-older-version)
 - [Tuning workers for long renders](#tuning-workers-for-long-renders)
@@ -273,7 +274,7 @@ RTX 5060 desktop, Playwright 1.66 (Chromium 161), `examples/dom-motion.html` at 
 
 ### On a machine without a GPU (portable CPU backend)
 
-On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#speed). 1080x1920@60 `dom-motion`, the same Playwright script, libx264 for both (on the T4, `h264_nvenc` for both), wall time including start-up:
+On Linux and other cloud machines without the Mac Metal path, seek2mp4 uses the [CPU backend](cpu-backend.md#speed). 1080x1920@60 `dom-motion`, the same Playwright script, libx264 for both (on the T4, `h264_nvenc` for both), wall time including start-up:
 
 | Machine | Clip | Playwright + ffmpeg | seek2mp4 | Speed-up |
 | --- | --- | --- | --- | --- |
@@ -289,6 +290,18 @@ On Linux/macOS/cloud machines seek2mp4 uses the [CPU backend](cpu-backend.md#spe
 | | `webgl.html` 4 s | 269 s | 18–19 s | 14x |
 
 On the T4 the WebGL page runs on the GPU in seek2mp4, while Playwright's headless Chromium falls back to SwiftShader. Details and the per-frame cost breakdown are in [CPU backend: speed](cpu-backend.md#speed).
+
+## Current numbers: macOS cloud VM
+
+Measured on 22 December 2026 on one cloud VM, not a physical Mac: Apple M5 Pro (Virtual), macOS 26.6.2, 6 CPUs. Default `auto` path: Metal capture, CPU YUV, libx264. Wall time of the render line, one run unless noted. Failed options are listed in [cpu-backend: macOS](cpu-backend.md#macos) and [research round 62](PERFORMANCE-RESEARCH.md).
+
+| Clip | seek2mp4 | Playwright on the same VM |
+| --- | --- | --- |
+| `dom-motion` 6 s, 1080x1920 at 60 fps, 2 workers | 1.84 s | 48.55 s, one browser, PNG; 6.84 s, four browsers, JPEG |
+| `dom-motion` 3 s, 540x960 at 30 fps, 2 workers | 0.84 s | |
+| Local H.264 `<video>` page, 2 s, after setup recorded no hardware decode | 0.94–0.98 s, five runs | |
+
+`--encoder vt` wrote no file on this VM (OSStatus -12903). A 100x target against the one-browser PNG baseline would be 0.49 s for the 6 s clip; 1.84 s is about 26x, not 100x.
 
 ## Compared with Remotion and HyperFrames' own renderers
 

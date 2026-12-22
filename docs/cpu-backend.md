@@ -2,16 +2,19 @@
 
 [← Docs index](README.md)
 
+macOS is covered in [macOS](#macos): Chromium composites on Metal there, and the frame is still copied out before CPU YUV conversion and libx264.
+
 seek2mp4 picks its backend when it starts:
 
 | Machine | Backend | How frames travel |
 | --- | --- | --- |
 | Windows 10/11 with a hardware GPU | **GPU** (default) | Chromium texture → D3D11 shared texture → native motion blur → NVENC, never leaving the GPU |
-| Linux, macOS, containers, Colab, CI, or `SEEK2MP4_BACKEND=cpu` | **CPU** | Chromium software compositor → BGRA bitmap → WASM SIMD motion blur and YUV conversion → ffmpeg. WebGL runs on SwiftShader, on the GPU through Metal on macOS, or on an NVIDIA GPU on Linux when setup verified one |
+| Linux, containers, Colab, CI, or `SEEK2MP4_BACKEND=cpu` | **CPU** | Chromium software compositor → BGRA bitmap → WASM SIMD motion blur and YUV conversion → ffmpeg. WebGL runs on SwiftShader, or on an NVIDIA GPU on Linux when setup verified one |
+| macOS | **Metal capture** (default) | Chromium composites on Metal → IOSurface → copy into a Buffer → WASM SIMD motion blur and YUV conversion → ffmpeg libx264. `--encoder vt` skips that copy and encodes with VideoToolbox when a hardware encoder exists. `SEEK2MP4_MAC_GPU=0` goes back to software compositing |
 
-Tested on Linux x86_64 (Ubuntu 24.04, 4-core VM without a GPU) and on Google Colab. On macOS, CI runs the full test suite on GitHub's arm64 runners (virtual machines with Apple's paravirtual GPU), where it passes; seek2mp4 has not been tried on a physical Mac or an Intel Mac yet, and there are no macOS speed numbers.
+Tested on Linux x86_64 (Ubuntu 24.04, 4-core VM without a GPU) and on Google Colab. macOS numbers below are from one cloud VM, not a physical Mac or an Intel Mac. CI runs the full test suite on GitHub's macOS arm64 runners.
 
-On macOS, WebGL runs on Metal: SwiftShader cannot start there (ANGLE's Vulkan initialization fails and the GPU process exits, so WebGL pages came out blank in 0.2.2 and earlier). Chromium still composites in software, as on Linux. `SEEK2MP4_CPU_WEBGL=swiftshader` forces SwiftShader.
+On macOS, WebGL runs on Metal: SwiftShader cannot start there (ANGLE's Vulkan initialization fails and the GPU process exits, so WebGL pages came out blank in 0.2.2 and earlier). `SEEK2MP4_CPU_WEBGL=swiftshader` forces SwiftShader and also turns Metal capture off.
 
 You do not choose anything: `setup` and `render` work the same everywhere. `setup` reports the CPU backend as a warning, not a failure, so you know which path you are on:
 
@@ -72,6 +75,37 @@ Measured on the same 4-core VM, 1080x1920@60, `dom-motion`, 3 workers: the machi
 Tried and rejected, with the measurement: cropping the frame into strips under the allocator's 1 MB threshold (slower: `crop()` copies too), glibc malloc tunables (Chromium uses PartitionAlloc), copying only Chromium's dirty rectangle (`toBitmap()` still copies the full frame; at most 0.7 ms saved), and a compact dither table (the kernel is not memory-bound).
 
 **Optional, machine-wide: transparent huge pages.** The page faults above shrink by half when the kernel backs large allocations with 2 MB pages. On a machine dedicated to rendering, `echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled` made renders ~5% faster here (sys time 5.1 s -> 3.9 s, output unchanged). It affects every process on the machine (more memory use, occasional latency spikes), so seek2mp4 never changes it; `echo madvise | sudo tee ...` restores the usual default.
+
+## macOS
+
+Measured on 22 December 2026 on one cloud VM: Apple M5 Pro (Virtual), `VirtualMac2,1`, macOS 26.6.2 (25G83), 6 CPUs, 10 GiB, `kern.hv_vmm_present=1`. This is not a physical Mac. The research log, including the options that failed, is [round 62](PERFORMANCE-RESEARCH.md).
+
+Default path: Chromium composites on Metal, seek2mp4 copies the IOSurface into a Buffer, converts YUV on the CPU, and encodes with libx264. `--stats` still prints `GPU: CPU (Chromium software compositor, SwiftShader WebGL)` on this path, so that line does not say which capture path ran.
+
+| Clip | Result |
+| --- | --- |
+| `examples/dom-motion.html`, 6 s, 1080x1920 at 60 fps, 2 workers | 1.84 s. Playwright on the same VM, earlier the same day: 48.55 s with one browser and PNG screenshots, 6.84 s with four browsers and JPEG |
+| `examples/dom-motion.html`, 3 s, 540x960 at 30 fps, 2 workers | 0.84 s, hash `4b74302946a69085c71fc925f875964273a9395dd8289889dbf48950ea9a46d5` |
+| Local H.264 `<video>` page, 2 s, 540x960 at 30 fps, after `setup` recorded no hardware H.264 decode | 0.94–0.98 s. The same page took 15.50–17.84 s before that wait was skipped |
+| HEVC `<video>` page, same size | about 31–33 s. The decode-wait skip is not used, because `--disable-accelerated-video-decode` removes HEVC |
+
+`--encoder vt` needs a hardware VideoToolbox encoder. This VM returned OSStatus -12903, and the render wrote no file. `auto` stays on libx264.
+
+On a macOS VM, `setup` asks VideoToolbox whether H.264 decode is hardware. The first such query can take about 15 s. If the saved answer is no for the current macOS build, a one-shot `render` adds `--disable-accelerated-video-decode` only when every video on the page is a local H.264 file. HEVC, a remote source, a source chosen in script, `canPlayType`, `--daemon` and `createRenderer()` keep the old path. An older install has to run `setup` again.
+
+Tried on this VM and not kept:
+
+| Option | What happened |
+| --- | --- |
+| Put VideoToolbox in `auto` | No hardware encoder here, and VideoToolbox bytes would not match libx264 |
+| Accept Apple's software encoder when the hardware probe fails | A session opened, but the hardware query returned -12900. The 183.8 fps encode was not shown to be hardware |
+| `SEEK2MP4_VIDEO_DECODER=software` | The H.264 page still took 15.47 s, with the same hash. The wait happens before the decoder is chosen |
+| Always pass `--disable-accelerated-video-decode` | Local H.264 dropped to about 1 s. An HEVC page then failed with `DEMUXER_ERROR_NO_SUPPORTED_STREAMS`, and `canPlayType` for HEVC changed from `probably` to an empty string |
+| `SEEK2MP4_MAC_GPU=0` | The 3 s 540x960 clip took 0.47 s instead of 0.84 s, and the hash changed from `4b743029…` to `2aa03794…` |
+| `--preset fast` on that clip | 0.81 s against 0.84 s, file 1244.2 KB against 369.5 KB, different hash |
+| Half-precision blur instead of the Q16 packer | 4.42–6.05% of pixels differed |
+
+A physical Apple Silicon Mac is still unmeasured in this repository. One comment on [PR #5](https://github.com/TongDucThanhNam/seek2mp4/pull/5) reported that `--encoder vt` ran on an M4 Max; that comment was not remeasured here, and it did not check repeatability, `<video>`, WebGL or long clips.
 
 ## Colab: what to expect
 
@@ -146,7 +180,8 @@ Output is byte-identical across runs and across worker counts on the same machin
 | --- | --- |
 | `SEEK2MP4_BACKEND=cpu` | Use the CPU backend on Windows too (for comparisons, or a GPU driver that will not start). Other values (`native`, `webgl`) choose the accumulator of the GPU backend and are ignored elsewhere |
 | `SEEK2MP4_CPU_WASM=0` | Use the JavaScript kernels instead of WASM SIMD (about 3x slower YUV conversion; same bytes) |
-| `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | Linux with an NVIDIA driver: run WebGL on the GPU for every page, or never ([NVIDIA WebGL on Linux](#nvidia-webgl-on-linux)) |
+| `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | Linux with an NVIDIA driver: run WebGL on the GPU for every page, or never ([NVIDIA WebGL on Linux](#nvidia-webgl-on-linux)). On macOS, `swiftshader` also turns Metal capture off |
+| `SEEK2MP4_MAC_GPU=0` | macOS: software compositing and bitmap capture. Output bytes differ from the default Metal path |
 
 ## How it works
 
