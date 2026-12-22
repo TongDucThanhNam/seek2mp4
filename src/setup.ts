@@ -22,6 +22,7 @@ import {
   waitProcessGroupsExit
 } from './env.js';
 import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeAmf, probeNvenc, probeQsv, probeVt, type GpuCapabilities } from './index.js';
+import { probeMacH264Decode, type MacH264Decode } from './mac-video-decode.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -205,7 +206,7 @@ export interface SetupFix {
 }
 
 export interface SetupCheck {
-  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'encoder' | 'nvof' | 'ffmpeg' | 'self-test';
+  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'encoder' | 'nvof' | 'ffmpeg' | 'self-test' | 'video-decode';
   status: CheckStatus;
   summary: string;
   detail?: string;
@@ -238,6 +239,8 @@ interface SetupState {
   cpuWebglKey?: string;
   /** False when macOS GPU capture failed the self-test and setup fell back to software compositing. */
   macGpuCapture?: boolean;
+  /** Whether VideoToolbox decodes H.264 in hardware (macOS VMs only), for the macOS build it was asked on. */
+  macH264Decode?: MacH264Decode;
 }
 
 interface EncoderProbeCache {
@@ -653,6 +656,15 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
 
   const ok = !checks.some((c) => c.status === 'fail');
   if (ok) {
+    const macH264Decode = probeMacH264Decode();
+    if (macH264Decode) {
+      checks.push({
+        id: 'video-decode', status: 'ok',
+        summary: macH264Decode.hardware
+          ? 'Hardware H.264 decode works in this macOS VM'
+          : 'No hardware H.264 decode in this macOS VM: pages that play only local H.264 files skip Chromium\'s ~15 s wait for it'
+      });
+    }
     const state: SetupState = {
       v: 1,
       packageVersion: packageVersion(),
@@ -666,7 +678,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       ...(gpuKey && !process.env.SEEK2MP4_NVENC_ENGINES ? { gpuKey, gpuCaps: caps } : {}),
       ...(encoderProbe ? { encoderProbe } : {}),
       ...(cpuWebglKey ? { cpuWebglKey } : {}),
-      ...(process.platform === 'darwin' ? { macGpuCapture: !macGpuFallback && macGpuCapture() } : {})
+      ...(process.platform === 'darwin' ? { macGpuCapture: !macGpuFallback && macGpuCapture() } : {}),
+      ...(macH264Decode ? { macH264Decode } : {})
     };
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });

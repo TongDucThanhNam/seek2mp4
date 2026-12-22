@@ -37,6 +37,7 @@ import {
   resolveFfmpeg,
   shutterTimes
 } from './env.js';
+import { withMacVideoDecodeArgs } from './mac-video-decode.js';
 import {
   buildFmp4InitSegment,
   buildFmp4MediaSegment,
@@ -528,7 +529,7 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
     W: opts.width ?? 640,
     H: opts.height ?? 360,
     sub: 1,
-    chromiumArgs: backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS,
+    chromiumArgs: backend === 'cpu' ? withMacVideoDecodeArgs(cpuBackendArgs(), url) : GPU_RASTER_ARGS,
     userDataDir,
     parentPid: process.pid
   }));
@@ -2025,7 +2026,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: withMacVideoDecodeArgs(chromiumArgsFor(options), url), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
@@ -2225,6 +2226,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   });
   assertBackendSupports(options);
 
+  // No withMacVideoDecodeArgs here: later jobs can load other pages into the same Chromium.
   const initialUrl = options.entry ? resolveEntryUrl(options.entry, options.query) : '';
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
