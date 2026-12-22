@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
-import { electronDir, electronLaunchArgs, killProcessTree, resolveBackend, spawnGroupOptions, waitProcessGroupsExit } from './env.js';
+import { electronDir, electronLaunchArgs, killProcessTree, resolveBackend, spawnGroupOptions, virtualTimeSteps, waitProcessGroupsExit } from './env.js';
 import { defaultQpFor } from './qp.js';
 import type { AvccSegment } from './mp4-muxer.js';
 
@@ -705,7 +705,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
   const vtSchedEnabled = process.env.SEEK2MP4_VT_SCHED !== '0';
   const vtContigEnabled = vtSchedEnabled && process.env.SEEK2MP4_VT_CONTIG !== '0';
-  const poolStepFps = (Number(opts.fps) || 60) * Math.max(1, Number(opts.subframes) || 1);
+  const vtSteps = virtualTimeSteps(opts.subframes ?? 1, opts.shutter ?? 0.5);
+  const poolStepFps = (Number(opts.fps) || 60) * vtSteps;
   const segStartStep = (seg: SegmentJob): number => (
     seg.times.length > 0 ? Math.round(seg.times[0] * poolStepFps) : seg.startFrame
   );
@@ -1635,6 +1636,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     compositeTransforms: opts.compositeTransforms !== false,
     blurMode: opts.blurMode || 'subframe',
     shutter: opts.shutter ?? 0.5,
+    vtSteps,
     encoder: opts.encoder || 'nvenc',
     preset: opts.preset || 'balanced',
     qp: opts.qp ?? defaultQpFor(opts.encoder || 'nvenc'),

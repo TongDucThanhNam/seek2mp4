@@ -1170,7 +1170,7 @@ async function runWorkerSlot(slotId) {
       + `::view-transition-new(__seek2mp4_mk),::view-transition-new(__seek2mp4_mk2){animation:none!important;mix-blend-mode:normal!important}`;
     const adapterOpts = JSON.stringify({
       fps: Number(cfg.fps) || 60,
-      subframes: Math.max(1, Number(cfg.sub || cfg.subframes) || 1),
+      subframes: Math.max(1, Number(cfg.vtSteps || cfg.sub || cfg.subframes) || 1),
       mode: currentSeekMode || 'auto',
       width: W,
       height: H

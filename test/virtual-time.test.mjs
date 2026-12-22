@@ -257,3 +257,23 @@ requestAnimationFrame(tick);
   const r120 = buf[120 * 3], g120 = buf[120 * 3 + 1], b120 = buf[120 * 3 + 2];
   assert.ok(g120 > 200 && r120 < 50 && b120 < 50, `Expected green pass indicator at frame 120, got rgb(${r120},${g120},${b120})`);
 });
+
+test('virtual-time: every motion-blur subframe shows its own instant', async () => {
+  // The page lights one 20 px column per 1/960 s: 8 subframes at 60 fps and shutter 0.5 are 8 columns.
+  // Every frame then looks the same, hence allowStatic.
+  const entry = path.join(fixturesDir, 'shutter-samples.html');
+  const base = { entry, width: 320, height: 64, fps: 60, duration: 2, subframes: 8, shutter: 0.5, encoder: 'x264', crf: 1, allowStatic: true };
+  const out1 = path.join(tmpDir, 'shutter-w1.mp4');
+  const out2 = path.join(tmpDir, 'shutter-w2.mp4');
+  await render({ ...base, output: out1, workers: 1 });
+  await render({ ...base, output: out2, workers: 2 });
+  const px = execFileSync(ffmpegBin, [
+    '-v', 'error', '-i', out1, '-vf', 'format=gray,scale=16:1:flags=area', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'
+  ], { windowsHide: true });
+  assert.equal(px.length, 120 * 16);
+  for (let f = 0; f < 120; f++) {
+    const samples = Array.from(px.subarray(f * 16, f * 16 + 16), (v) => Math.round(v / 32));
+    assert.deepEqual(samples, [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], `frame ${f}`);
+  }
+  assert.equal(sha256(out1), sha256(out2), 'w=1 and w=2 must give the same bytes');
+});

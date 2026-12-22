@@ -175,6 +175,20 @@ export function shutterTimes(
   );
 }
 
+/**
+ * Virtual-time steps per output frame. The page clock moves on a fixed grid, and every shutterTimes()
+ * sample must have its own step: with one step per subframe, a shutter below 1 rounds several samples
+ * to the same step. Uses the coarsest grid that holds the samples exactly, up to 4 steps per subframe.
+ */
+export function virtualTimeSteps(subframes: number, shutter: number): number {
+  const sub = Math.max(1, Math.floor(Number(subframes)) || 1);
+  if (sub === 1) return 1;
+  for (let k = 1; k < 4; k++) {
+    if (Math.abs(k * shutter - Math.round(k * shutter)) < 1e-9) return sub * k;
+  }
+  return sub * 4;
+}
+
 export function electronDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(here, '..', 'electron');
