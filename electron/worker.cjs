@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
+const { createVtAddon } = require('./vt-acc.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
 const { resolvePaintRate, collectChromiumSwitches, IDLE_PUMP_PAINT_RATE } = require('./paint-rate.cjs');
 
@@ -34,7 +35,10 @@ if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=metal')) proces
 const macGpu = cpuBackend && process.platform === 'darwin'
   && (cfg.chromiumArgs || []).includes('--use-angle=metal')
   && !(cfg.chromiumArgs || []).includes('--disable-gpu-compositing');
-const macSurface = macGpu ? require('./mac-iosurface.node') : null;
+// --encoder vt skips that copy: the IOSurface goes to Metal and VideoToolbox (electron/vt-acc.cjs), on
+// the shared-texture path of the Windows engine.
+const macVt = macGpu && cfg.encoder === 'vt';
+const macSurface = macGpu && !macVt ? require('./mac-iosurface.node') : null;
 
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
@@ -732,7 +736,7 @@ async function runWorkerSlot(slotId) {
   ipcMain.on('seek2mp4-painted-req', onPaintedReq);
   ipcMain.on('seek2mp4-invalidate', onInvalidate);
 
-  if (cpuBackend) {
+  if (cpuBackend && !macVt) {
     // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
     // macOS GPU capture: bitmaps the accumulator is done with come back here (cpu-acc's __pool).
     const macPool = [];
@@ -775,7 +779,7 @@ async function runWorkerSlot(slotId) {
   }
 
   wc.on('paint', (e) => {
-    if (cpuBackend) return; // the CPU backend's handler above takes macOS GPU textures too
+    if (cpuBackend && !macVt) return; // the CPU backend's handler above takes macOS GPU textures too
     const tex = e.texture;
     if (!tex) return;
     if (slotClosing || globalClosing || !accReady || !capturing || (!nativeAcc && (!acc || acc.isDestroyed()))) {
@@ -793,7 +797,10 @@ async function runWorkerSlot(slotId) {
       return;
     }
     if (nativeAcc) {
-      const ntHandle = tex.textureInfo && tex.textureInfo.handle && tex.textureInfo.handle.ntHandle;
+      const handle = tex.textureInfo && tex.textureInfo.handle;
+      const ntHandle = macVt
+        ? (handle && handle.ioSurface && { ioSurface: handle.ioSurface, ...tex.textureInfo.visibleRect })
+        : (handle && handle.ntHandle);
       if (!ntHandle) {
         releaseCaptureToken(tokenId, 'missingNtHandle');
         return;
@@ -1203,8 +1210,9 @@ async function runWorkerSlot(slotId) {
     const blurMode = cfg.blurMode === 'optical-flow' ? 'optical-flow' : 'subframe';
     const shutter = typeof cfg.shutter === 'number' ? cfg.shutter : 0.5;
     if (cpuBackend && atlas) throw new Error('--atlas needs the Windows GPU backend (this machine uses the CPU backend).');
+    if (cfg.encoder === 'vt' && !macVt) throw new Error('--encoder vt needs macOS GPU capture, which is off for this render.');
     nativeAcc = await createNativeAccumulator({
-      addonOverride: cpuBackend ? createCpuAddon() : null,
+      addonOverride: macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null),
       W,
       H,
       sub,

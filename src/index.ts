@@ -28,6 +28,7 @@ import {
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
   killProcessTree,
+  macGpuCapture,
   spawnGroupOptions,
   waitProcessGroupsExit,
   resolveBackend,
@@ -799,8 +800,36 @@ export function nativeMfEncoder(gpuCaps?: GpuCapabilities): 'qsv' | 'amf' | null
   return getNativeDirectAddon() !== null ? kind : null;
 }
 
-/** Whether the native engine encodes this encoder itself (Direct NVENC or Media Foundation), without ffmpeg. */
+const vtReadySizes = new Set<string>();
+
+/**
+ * Whether the macOS engine (electron/mac-vt.node: IOSurface -> Metal -> VideoToolbox, no ffmpeg) can
+ * encode this size, and why not. It creates a VideoToolbox session that requires the media engine, so a
+ * VM without one is refused with the OSStatus; Apple's software encoder is never used. Only success is
+ * remembered: a busy encoder can free up.
+ */
+export function nativeVtStatus(width = 1080, height = 1920): { ok: boolean; reason: string } {
+  const no = (reason: string) => ({ ok: false, reason });
+  if (process.platform !== 'darwin') return no('it requires macOS on Apple Silicon');
+  const mux = String(process.env.SEEK2MP4_MUX || '').toLowerCase();
+  if (mux === 'ffmpeg' || mux === 'memory') return no(`it always writes the MP4 itself, but SEEK2MP4_MUX=${mux} is set`);
+  if (!macGpuCapture()) return no('macOS GPU capture is off (SEEK2MP4_MAC_GPU=0, SEEK2MP4_CPU_WEBGL=swiftshader, a failed setup self-test, or no electron/mac-iosurface.node)');
+  const size = `${width}x${height}`;
+  if (vtReadySizes.has(size)) return { ok: true, reason: '' };
+  let probe: { ok: boolean; hardware: boolean; status: number };
+  try {
+    probe = requireNode(path.join(electronDir(), 'mac-vt.node')).probeHardware(width, height);
+  } catch (err) {
+    return no(`electron/mac-vt.node did not load; node scripts/build-mac-vt.mjs builds it (${err instanceof Error ? err.message : String(err)})`);
+  }
+  if (!probe.ok) return no(`VideoToolbox has no hardware H.264 encoder for ${size} (OSStatus ${probe.status})`);
+  vtReadySizes.add(size);
+  return { ok: true, reason: '' };
+}
+
+/** Whether the native engine encodes this encoder itself (Direct NVENC, Media Foundation or VideoToolbox), without ffmpeg. */
 export function hasDirectEncoder(encoder: ResolvedEncoder, gpuCaps?: GpuCapabilities): boolean {
+  if (encoder === 'vt') return vtReadySizes.size > 0 || nativeVtStatus().ok;
   if (encoder === 'nvenc') return hasNativeNvencFast(gpuCaps);
   if (encoder === 'qsv' || encoder === 'amf') return nativeMfEncoder(gpuCaps) === encoder;
   return false;
@@ -951,7 +980,7 @@ export function resolveEncoderChoice(
     return { encoder: 'amf' };
   }
   if (choice === 'vt' && !probes.probeVt?.()) {
-    throw new Error('Encoder "vt" (h264_videotoolbox) is unavailable on this machine (requires macOS and an ffmpeg built with VideoToolbox).');
+    throw new Error('Encoder "vt" (h264_videotoolbox) is unavailable on this machine (requires macOS on Apple Silicon with a hardware H.264 encoder).');
   }
   return { encoder: choice };
 }
@@ -999,8 +1028,9 @@ export function buildFfmpegArgs(
       '-rc', 'cqp', '-qp_i', String(qp), '-qp_p', String(qp), '-bf', '0'
     ];
   } else if (encoder === 'vt') {
+    // render() does not come here: --encoder vt encodes and muxes natively (electron/vt-acc.cjs).
     // Opt-in only (--encoder vt), never picked by auto: VideoToolbox MP4 bytes differ from run to
-    // run (decoded frames match), and on this Mac VM the media engine is slower than libx264.
+    // run, and auto keeps libx264 so the default output stays byte-identical.
     // VideoToolbox has no constant QP; -q:v is its quality scale (1-100, higher is better).
     // 100 - 2*qp: default qp 14 gives 72. allow_sw 0: never fall back to Apple's software encoder.
     const q = Math.max(1, Math.min(100, 100 - 2 * qp));
@@ -1360,7 +1390,17 @@ function shouldUseDirectStream(encoder: ResolvedEncoder, gpuCaps?: GpuCapabiliti
   if (!hasDirectEncoder(encoder, gpuCaps)) return false;
   const ov = String(process.env.SEEK2MP4_MUX || '').toLowerCase();
   if (ov === 'ffmpeg' || ov === 'memory') return false;
-  return getNativeDirectAddon() !== null;
+  return encoder === 'vt' || getNativeDirectAddon() !== null;
+}
+
+/** Live fMP4 passes chunks through the Windows engine's shared memory; the macOS engine only writes files. */
+function canStreamFmp4(encoder: ResolvedEncoder, gpuCaps?: GpuCapabilities): boolean {
+  return encoder !== 'vt' && shouldUseDirectStream(encoder, gpuCaps);
+}
+
+/** Bytes that tail segments may keep in shared memory; the macOS engine has none and spills each to a file. */
+function maxTailShmBytes(encoder: ResolvedEncoder): number {
+  return encoder === 'vt' ? 0 : (Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512) * 1024 * 1024;
 }
 
 function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: number, totalFrames: number, gpuCaps?: GpuCapabilities): boolean {
@@ -1382,6 +1422,22 @@ function prepareDirectMp4File(outputPath: string, reserveBytes: number): void {
   }
 }
 
+/** appendFilesToFile of the Windows addon, for segment files that the macOS engine wrote. */
+function appendFilesToFile(dstPath: string, offset: number, srcPaths: string[]): number {
+  let total = 0;
+  const fd = fs.openSync(dstPath, 'r+');
+  try {
+    for (const src of srcPaths) {
+      const data = fs.readFileSync(src);
+      for (let off = 0; off < data.length;) off += fs.writeSync(fd, data, off, data.length - off, offset + total + off);
+      total += data.length;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return total;
+}
+
 function finalizeDirectMp4(params: {
   directSegments: Array<DirectSegmentRecord | undefined>;
   headLastSegIndex: number;
@@ -1395,12 +1451,16 @@ function finalizeDirectMp4(params: {
 }): { muxer: 'direct-stream'; muxMs: number; outputBytes: number } {
   const tMux = performance.now();
   const addon = getNativeDirectAddon();
-  if (!addon) throw new Error('Native direct streaming finalizer unavailable');
+  if (!addon && params.directSegments.some((s) => s?.outMode !== 1)) throw new Error('Native direct streaming finalizer unavailable');
   const segs: DirectSegmentRecord[] = [];
   for (let i = 0; i < params.directSegments.length; i++) {
     const s = params.directSegments[i];
     if (!s || s.sps.length === 0 || s.pps.length === 0 || s.sampleSizes.length === 0) {
       throw new Error(`Missing direct stream metadata for segment ${i}`);
+    }
+    // The MP4 has one avcC. Each VideoToolbox segment comes from its own session, so check that they agree.
+    if (!addon && i > 0 && !(s.sps.equals(segs[0].sps) && s.pps.equals(segs[0].pps))) {
+      throw new Error(`Segment ${i} has other H.264 parameter sets than segment 0`);
     }
     segs.push(s);
   }
@@ -1413,14 +1473,16 @@ function finalizeDirectMp4(params: {
         shmBatch.push({ name: segs[i].shmName || '', bytes: segs[i].mdatBytes });
         i++;
       }
-      cursor += addon.appendShmToFile(params.outputPath, cursor, shmBatch);
+      cursor += addon!.appendShmToFile(params.outputPath, cursor, shmBatch);
     } else {
       const fileBatch: string[] = [];
       while (i < segs.length && segs[i].outMode === 1) {
         if (segs[i].directPath) fileBatch.push(segs[i].directPath!);
         i++;
       }
-      cursor += addon.appendFilesToFile(params.outputPath, cursor, fileBatch);
+      cursor += addon
+        ? addon.appendFilesToFile(params.outputPath, cursor, fileBatch)
+        : appendFilesToFile(params.outputPath, cursor, fileBatch);
     }
   }
   let audioMdatOffset: bigint | undefined;
@@ -1715,7 +1777,11 @@ function resolveRuntimeConfig(opts: {
     probeNvenc: () => probeCache()?.nvenc ?? probeNvenc(ensureFfmpeg()),
     probeQsv: () => probeCache()?.qsv ?? probeQsv(ensureFfmpeg()),
     probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg()),
-    probeVt: () => process.platform === 'darwin' && (probeCache()?.vt ?? probeVt(ensureFfmpeg()))
+    probeVt: () => {
+      const vt = nativeVtStatus(opts.width, opts.height);
+      if (!vt.ok) throw new Error(`Encoder "vt" (Apple VideoToolbox) is unavailable: ${vt.reason}.`);
+      return true;
+    }
   });
   if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
   const encoder: ResolvedEncoder = resolvedEnc.encoder;
@@ -1943,12 +2009,11 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           audioSttsEntries: audioTrack?.sttsEntries.length
         });
         prepareDirectMp4File(outPath, reserveBytes);
-        const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
         const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
         directStream = {
           mode: 'direct-file', outputPath: outPath, reserveBytes,
           shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, spillDir: tmpDir,
-          maxShmBytes: ramLimitMb * 1024 * 1024, estBytesPerFrame
+          maxShmBytes: maxTailShmBytes(rc.encoder), estBytesPerFrame
         };
       }
 
@@ -1983,7 +2048,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number } | null = null;
       let muxErr: unknown = null;
       try {
-        if (directStream?.mode === 'direct-file' && poolResult.directSegments.every((s) => Boolean(s))) {
+        if (directStream?.mode === 'direct-file' && (rc.encoder === 'vt' || poolResult.directSegments.every((s) => Boolean(s)))) {
           muxRes = finalizeDirectMp4({
             directSegments: poolResult.directSegments,
             headLastSegIndex: poolResult.headLastSegIndex,
@@ -2065,7 +2130,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     }
     const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
     const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
-    if (!shouldUseDirectStream(rc.encoder, rc.gpuCaps)) {
+    if (!canStreamFmp4(rc.encoder, rc.gpuCaps)) {
       throw new Error('renderStream() requires the native D3D11 Direct NVENC engine (NVIDIA GPU without SEEK2MP4_MUX=ffmpeg / --encoder x264).' + streamBackendHint());
     }
     await ensureElectronRuntime();
@@ -2238,7 +2303,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format !== 'mp4' && format !== 'fmp4') throw new Error(`Invalid format (${String(format)}): must be "mp4" or "fmp4".`);
       const totalFramesEst = Math.max(1, Math.round(job.duration * options.fps));
       const useDirect = shouldUseDirectStream(rc.encoder, rc.gpuCaps);
-      if (format === 'fmp4' && !useDirect) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
+      if (format === 'fmp4' && !canStreamFmp4(rc.encoder, rc.gpuCaps)) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
       const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
       const ffmpegBin = useMemoryMux ? rc.ffmpegBin : (rc.ffmpegBin || resolveFfmpeg(options.ffmpegPath));
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
@@ -2285,12 +2350,11 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             audioSttsEntries: audioTrack?.sttsEntries.length
           });
           prepareDirectMp4File(outPath, reserveBytes);
-          const ramLimitMb = Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512;
           const estBytesPerFrame = Math.max(4096, Math.round((options.width * options.height) / (1920 * 1080) * 85 * 1024));
           directStream = {
             mode: 'direct-file', outputPath: outPath, reserveBytes,
             shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, spillDir: jobTmpDir,
-            maxShmBytes: ramLimitMb * 1024 * 1024, estBytesPerFrame
+            maxShmBytes: maxTailShmBytes(rc.encoder), estBytesPerFrame
           };
         }
         const res = await pool.runJob({
@@ -2303,7 +2367,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           if (directStream?.mode === 'fmp4-shm' && fmp4Emitter) {
             if (fmp4Fd !== null) { fs.closeSync(fmp4Fd); fmp4Fd = null; }
             muxRes = { muxer: 'fmp4-stream', muxMs: fmp4Emitter.muxMs, outputBytes: fmp4Emitter.totalBytes };
-          } else if (directStream?.mode === 'direct-file' && res.directSegments.every((s) => Boolean(s))) {
+          } else if (directStream?.mode === 'direct-file' && (rc.encoder === 'vt' || res.directSegments.every((s) => Boolean(s)))) {
             muxRes = finalizeDirectMp4({
               directSegments: res.directSegments, headLastSegIndex: res.headLastSegIndex,
               headEndOffset: res.headEndOffset, reserveBytes,
@@ -2363,7 +2427,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
         }
         const segmentSeconds = resolveSegmentSeconds(job.segmentSeconds, job.duration, rc.requestedWorkers, true);
-        if (!shouldUseDirectStream(rc.encoder, rc.gpuCaps)) {
+        if (!canStreamFmp4(rc.encoder, rc.gpuCaps)) {
           throw new Error('renderer.renderStream() requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
         }
         const jobUrl = job.entry ? resolveEntryUrl(job.entry, job.query ?? options.query) : activeUrl;

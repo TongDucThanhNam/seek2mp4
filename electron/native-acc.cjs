@@ -119,7 +119,8 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
   return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle, size };
 }
 
-// `addonOverride` swaps in another engine with the same API (electron/cpu-acc.cjs on the CPU backend).
+// `addonOverride` swaps in another engine with the same API: electron/cpu-acc.cjs on the CPU backend,
+// electron/vt-acc.cjs for --encoder vt on macOS.
 async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
   const addon = addonOverride || tryLoadNativeAddon();
   if (!addon) return null;
@@ -156,14 +157,14 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     return null;
   }
   if (addonOverride && (!initRes || !initRes.ok)) {
-    throw new Error('seek2mp4 CPU backend: ' + ((initRes && initRes.error) || 'engine init failed'));
+    throw new Error('seek2mp4 ' + (addonOverride.label || 'CPU backend') + ': ' + ((initRes && initRes.error) || 'engine init failed'));
   }
   if (!initRes || !initRes.ok) return null;
 
   const engineId = initRes.id;
   const yuvBytes = initRes.yuvBytes;
   const gpuRenderer = initRes.gpuRenderer;
-  // True for every encoder the engine drives itself (Direct NVENC or Media Foundation).
+  // True for every encoder the engine drives itself (Direct NVENC, Media Foundation or VideoToolbox).
   const nvencActive = Boolean(initRes.nvencActive);
   const directEncoder = String(initRes.directEncoder || (nvencActive ? 'nvenc' : ''));
   const nvofActive = Boolean(initRes.nvofActive);
@@ -654,7 +655,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         code: fRes && fRes.ok ? 0 : 1,
         signal: null,
         err: '',
-        fatalError,
+        // VideoToolbox: report the OSStatus here, or the worker only says "ffmpeg exited with code 1".
+        fatalError: fatalError || (directEncoder === 'vt' && !fRes.ok ? fRes.error : null),
         frames: st.frames,
         subframes: st.subframes,
         paints: st.subframes,
