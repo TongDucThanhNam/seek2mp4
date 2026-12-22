@@ -896,7 +896,7 @@ async function runWorkerSlot(slotId) {
       }
       return 1;
     })()`);
-    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto', width: W, height: H });
+    const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto', width: W, height: H, macGpu });
     const tryInstallAdapter = () => wc.executeJavaScript(`(async () => {
       let installed = true;
       for (const f of window.__atlasCells) {
@@ -1026,7 +1026,8 @@ async function runWorkerSlot(slotId) {
       subframes: Math.max(1, Number(cfg.sub || cfg.subframes) || 1),
       mode: currentSeekMode || 'auto',
       width: W,
-      height: H
+      height: H,
+      macGpu
     });
     const readyTimeoutMs = currentLoadTimeoutMs;
     const fontsTimeoutMs = Math.min(10000, currentLoadTimeoutMs);

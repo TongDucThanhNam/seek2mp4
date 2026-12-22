@@ -5,6 +5,11 @@
 
 const videoRedirectMod = require('./video-source-redirect.cjs');
 
+// macOS GPU capture only (worker.cjs passes macGpu): Chromium can drop the pixels of the overlay
+// canvas in a segment's compositor reset, and they stay missing until the next draw. So draw on
+// every seek there, even when the video frame has not changed.
+let redrawHeldFrames = false;
+
 function getVideoSrcUrl(v) {
   if (!v) return '';
   return v.currentSrc || v.src || (v.querySelector && v.querySelector('source') && v.querySelector('source').src) || '';
@@ -531,7 +536,7 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     const box = syncOverlayBox();
     if (!box || !vf || !ctx) return;
     const { w, h, fit } = box;
-    if (vf.timestamp === lastDrawnPtsUs && w === lastBoxW && h === lastBoxH) return;
+    if (!redrawHeldFrames && vf.timestamp === lastDrawnPtsUs && w === lastBoxW && h === lastBoxH) return;
     const rect = computeObjectFitRect(fit, vf.displayWidth || track.codedWidth, vf.displayHeight || track.codedHeight, w, h);
     const fullCover = rect.dx <= 0 && rect.dy <= 0 && (rect.dx + rect.dw) >= w && (rect.dy + rect.dh) >= h;
     if (!fullCover) ctx.clearRect(0, 0, w, h);
@@ -665,6 +670,8 @@ async function createWebCodecsVideoDriver(videoEl, track) {
             });
           }
         } else {
+          // The page drives this video and asked for the same time again: nothing else draws it.
+          if (redrawHeldFrames && userDrivesTime) drawFrame(currentFrame);
           queueMicrotask(() => {
             videoEl.dispatchEvent(new Event('timeupdate'));
             videoEl.dispatchEvent(new Event('seeked'));
@@ -1075,6 +1082,7 @@ async function createDynamicVideoManager(initialVideos, videoRedirect, opts = {}
 }
 
 async function installSeekAdapter(opts = {}) {
+  redrawHeldFrames = Boolean(opts.macGpu);
   const parsed = require('./page-hosts.cjs').parseSeekMode(opts.mode);
   const mode = parsed.mode;
   const fps = Number(opts.fps) || 60;

@@ -619,6 +619,27 @@ describe('seek2mp4 render integration', () => {
     assert.ok(gLate > 160 && rLate < 80, `expected green video frame at f=45, got R=${rLate} G=${gLate}`);
   });
 
+  // Two output frames per video frame: the first frames of each segment reuse the video frame the
+  // segment warm-up already drew. macOS GPU capture dropped the <video> on those frames.
+  it('keeps the <video> in the first frames of every segment when output fps is twice the clip fps', async () => {
+    const out1 = path.join(tmpDir, 'video-60-w1.mp4');
+    const out2 = path.join(tmpDir, 'video-60-w2.mp4');
+    const base = { entry: videoPageHtml, width: W, height: H, fps: 60, duration: 2, subframes: 1, segmentSeconds: 1 };
+    await render({ ...base, output: out1, workers: 1 });
+    await render({ ...base, output: out2, workers: 2 });
+    for (const out of [out1, out2]) {
+      const decoded = decodeRgbFrames(out, W, H);
+      assert.equal(decoded.count, 120);
+      for (const i of [0, 1, 2, 60, 61, 62]) {
+        const off = i * decoded.frameSize + ((H >> 2) * W + (W >> 1)) * 3;
+        const [r, g] = [decoded.buf[off], decoded.buf[off + 1]];
+        const ok = i < 60 ? r > 180 && g < 80 : g > 160 && r < 80;
+        assert.ok(ok, `${path.basename(out)} frame ${i}: expected ${i < 60 ? 'red' : 'green'} video, got R=${r} G=${g}`);
+      }
+    }
+    assert.equal(sha256File(out1), sha256File(out2), '<video> page must be byte-identical across workers=1 vs workers=2 at 60 fps');
+  });
+
   it('auto-adapts Remotion (remotion_setFrame) and Hyperframes (__hf.seek) pages', async () => {
     const outRem = path.join(tmpDir, 'remotion.mp4');
     const outHf = path.join(tmpDir, 'hyperframes.mp4');
