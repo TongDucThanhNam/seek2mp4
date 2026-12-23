@@ -39,7 +39,7 @@ export const CPU_BACKEND_ARGS = [
  * faster still but is not deterministic in offscreen mode there: a WebGL canvas was missing from
  * ~4% of frames; with software compositing every run gave the same bytes.
  */
-export const CPU_BACKEND_NVIDIA_WEBGL_ARGS = [
+export const CPU_BACKEND_GPU_WEBGL_ARGS = [
   ...CPU_RASTER_ARGS,
   '--use-gl=angle',
   '--use-angle=gl-egl',
@@ -48,6 +48,8 @@ export const CPU_BACKEND_NVIDIA_WEBGL_ARGS = [
   '--disable-gpu-compositing',
   '--disable-features=StatefulMemoryPressure'
 ];
+
+export const CPU_BACKEND_NVIDIA_WEBGL_ARGS = CPU_BACKEND_GPU_WEBGL_ARGS;
 
 /**
  * CPU backend on macOS: SwiftShader cannot start there (ANGLE's Vulkan loader fails, "Internal
@@ -96,21 +98,32 @@ export function cpuBackendArgs(platform: NodeJS.Platform = process.platform, env
 }
 
 const NVIDIA_EGL = 'libEGL_nvidia.so.0';
+const MESA_EGL = 'libEGL_mesa.so.0';
 // Where NVIDIA's user-space driver lives: Colab mounts it in /usr/lib64-nvidia, the NVIDIA container
 // runtime in /usr/local/nvidia/lib64, distribution packages in the multiarch directory.
 const NVIDIA_LIB_DIRS = [
   '/usr/lib64-nvidia', '/usr/local/nvidia/lib64', '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu',
   '/usr/lib64', '/usr/lib'
 ];
+const MESA_LIB_DIRS = [
+  '/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/lib/x86_64-linux-gnu', '/lib/aarch64-linux-gnu',
+  '/usr/lib64', '/usr/lib'
+];
 const GLVND_VENDOR_DIRS = ['/etc/glvnd/egl_vendor.d', '/usr/share/glvnd/egl_vendor.d'];
 
 export interface NvidiaWebglPlan {
-  /** Directory holding libEGL_nvidia.so.0. */
+  /** Directory holding the EGL driver library. */
   libDir: string;
   /** Identifies the driver build, so setup's verification is redone after a driver change. */
   key: string;
   /** Environment for the Electron processes (library path and glvnd vendor file when missing). */
   env: Record<string, string>;
+  /** EGL vendor on Linux ('nvidia' or 'mesa'). */
+  vendor?: 'nvidia' | 'mesa';
+}
+
+export interface LinuxGpuWebglPlan extends NvidiaWebglPlan {
+  vendor: 'nvidia' | 'mesa';
 }
 
 /**
@@ -118,8 +131,8 @@ export interface NvidiaWebglPlan {
  * library, or SEEK2MP4_CPU_WEBGL=swiftshader). Many images ship the driver without registering it
  * with glvnd (Colab lists only Mesa), so a vendor file is written to the temp folder when needed.
  */
-export function findNvidiaWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NvidiaWebglPlan | null {
-  if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader') return null;
+export function findNvidiaWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LinuxGpuWebglPlan | null {
+  if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader' || env.SEEK2MP4_CPU_WEBGL === 'mesa') return null;
   if (!fs.existsSync('/dev/nvidiactl')) return null;
   const dirs = [...String(env.LD_LIBRARY_PATH || '').split(':').filter(Boolean), ...NVIDIA_LIB_DIRS];
   const libDir = dirs.find((d) => fs.existsSync(path.join(d, NVIDIA_EGL)));
@@ -132,7 +145,7 @@ export function findNvidiaWebgl(env: NodeJS.ProcessEnv = process.env, platform: 
   } catch {
     return null;
   }
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = { SEEK2MP4_CPU_WEBGL_VENDOR: 'nvidia' };
   const ld = String(env.LD_LIBRARY_PATH || '');
   if (!ld.split(':').includes(libDir)) out.LD_LIBRARY_PATH = ld ? `${libDir}:${ld}` : libDir;
   const registered = GLVND_VENDOR_DIRS.some((d) => {
@@ -153,7 +166,105 @@ export function findNvidiaWebgl(env: NodeJS.ProcessEnv = process.env, platform: 
       return null;
     }
   }
-  return { libDir, key, env: out };
+  return { libDir, key, env: out, vendor: 'nvidia' };
+}
+
+/**
+ * Finds Mesa's EGL driver for Intel/AMD GPUs on the Linux CPU backend, or null when no accessible
+ * DRI render node or libEGL_mesa.so.0 exists (or SEEK2MP4_CPU_WEBGL disables it).
+ */
+export function findMesaWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LinuxGpuWebglPlan | null {
+  if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader' || env.SEEK2MP4_CPU_WEBGL === 'nvidia') return null;
+  if (!findVaapiDevice(env, platform)) return null;
+  const dirs = [...String(env.LD_LIBRARY_PATH || '').split(':').filter(Boolean), ...MESA_LIB_DIRS];
+  const libDir = dirs.find((d) => fs.existsSync(path.join(d, MESA_EGL)));
+  if (!libDir) return null;
+  let key: string;
+  try {
+    const real = fs.realpathSync(path.join(libDir, MESA_EGL));
+    const st = fs.statSync(real);
+    key = JSON.stringify(['mesa', real, st.size, Math.floor(st.mtimeMs)]);
+  } catch {
+    return null;
+  }
+  const out: Record<string, string> = { SEEK2MP4_CPU_WEBGL_VENDOR: 'mesa' };
+  let registeredMesaFile: string | null = null;
+  for (const d of GLVND_VENDOR_DIRS) {
+    try {
+      for (const f of fs.readdirSync(d)) {
+        const full = path.join(d, f);
+        if (/mesa/i.test(fs.readFileSync(full, 'utf8'))) {
+          registeredMesaFile = full;
+          break;
+        }
+      }
+      if (registeredMesaFile) break;
+    } catch {}
+  }
+  const forceMesa = env.SEEK2MP4_CPU_WEBGL === 'mesa';
+  if (!env.__EGL_VENDOR_LIBRARY_FILENAMES) {
+    if (forceMesa && registeredMesaFile) {
+      out.__EGL_VENDOR_LIBRARY_FILENAMES = registeredMesaFile;
+    } else if (!registeredMesaFile) {
+      try {
+        const dir = path.join(os.tmpdir(), 'seek2mp4-egl');
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, '50_mesa.json');
+        fs.writeFileSync(file, JSON.stringify({ file_format_version: '1.0.0', ICD: { library_path: MESA_EGL } }));
+        out.__EGL_VENDOR_LIBRARY_FILENAMES = file;
+      } catch {
+        return null;
+      }
+    }
+  }
+  return { libDir, key, env: out, vendor: 'mesa' };
+}
+
+/**
+ * The GPU driver for WebGL on the Linux CPU backend. NVIDIA is found by itself. Mesa only on request
+ * (SEEK2MP4_CPU_WEBGL=mesa or gpu): it also answers for virtual GPUs (virgl, D3D12 on WSL2), and
+ * nobody has shown yet that it gives the same bytes twice.
+ */
+export function findLinuxGpuWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LinuxGpuWebglPlan | null {
+  if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader') return null;
+  if (env.SEEK2MP4_CPU_WEBGL === 'mesa') return findMesaWebgl(env, platform);
+  if (env.SEEK2MP4_CPU_WEBGL === 'nvidia') return findNvidiaWebgl(env, platform);
+  if (env.SEEK2MP4_CPU_WEBGL === 'gpu') return findNvidiaWebgl(env, platform) ?? findMesaWebgl(env, platform);
+  return findNvidiaWebgl(env, platform);
+}
+
+export function findVaapiDevice(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (platform !== 'linux') return null;
+  const explicit = String(env.SEEK2MP4_VAAPI_DEVICE || '').trim();
+  if (explicit) {
+    try {
+      fs.accessSync(explicit, fs.constants.R_OK | fs.constants.W_OK);
+      return explicit;
+    } catch {
+      return null;
+    }
+  }
+  const primary = '/dev/dri/renderD128';
+  try {
+    fs.accessSync(primary, fs.constants.R_OK | fs.constants.W_OK);
+    return primary;
+  } catch {}
+  try {
+    const nodes = fs.readdirSync('/dev/dri')
+      .filter((n) => /^renderD\d+$/.test(n))
+      .sort();
+    for (const node of nodes) {
+      const full = path.join('/dev/dri', node);
+      try {
+        fs.accessSync(full, fs.constants.R_OK | fs.constants.W_OK);
+        return full;
+      } catch {}
+    }
+  } catch {}
+  return null;
 }
 
 /**
@@ -182,6 +293,17 @@ export function electronLaunchArgs(backend: Backend, platform: NodeJS.Platform =
   // Chromium refuses to run as root with its sandbox (Colab and most containers run as root), and
   // the SUID helper is rarely configured on pip/npm installs. Pages are the user's own content.
   return ['--no-sandbox', '--ozone-platform=headless'];
+}
+
+export function electronSpawnEnv(
+  extra?: Record<string, string>,
+  baseEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv, ...(extra || {}) };
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete env[key];
+  }
+  return env;
 }
 
 export function shutterTimes(

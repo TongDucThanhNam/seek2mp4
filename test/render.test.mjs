@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 import { chromiumArgsFor, createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
-import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, resolveBackend, resolveElectronBinary } from '../dist/env.js';
+import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, electronSpawnEnv, resolveBackend, resolveElectronBinary } from '../dist/env.js';
 import { runWorkerPool } from '../dist/pool.js';
 
 // The portable CPU backend (non-Windows, or SEEK2MP4_BACKEND=cpu) has no D3D11 atlas, no native
@@ -1981,7 +1981,7 @@ app.whenReady().then(async () => {
   }
 });
 `);
-    const r = spawnSync(electronPath, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', timeout: 100000, windowsHide: true });
+    const r = spawnSync(electronPath, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', env: electronSpawnEnv(), timeout: 100000, windowsHide: true });
     assert.equal(r.status, 0, `toBlob matrix harness failed: ${r.stderr}\n${r.stdout}`);
     const data = JSON.parse(fs.readFileSync(resultPath, 'utf8'));
     assert.ok(data.checked >= 200, `expected >= 200 checked combinations, got ${data.checked}`);
@@ -2223,7 +2223,7 @@ describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, W
         }
       });
     `);
-    const r = spawnSync(electronBin, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', timeout: 30000, windowsHide: true });
+    const r = spawnSync(electronBin, [...harnessElectronArgs(), harnessPath], { encoding: 'utf8', env: electronSpawnEnv(), timeout: 30000, windowsHide: true });
     assert.equal(r.status, 0, `convertToBlob matrix harness failed: ${r.stderr}`);
     const rep = JSON.parse(fs.readFileSync(outJson, 'utf8'));
     assert.deepEqual(rep.failures, [], `convertToBlob byte-parity failures: ${JSON.stringify(rep.failures)}`);

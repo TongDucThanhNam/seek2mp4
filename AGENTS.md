@@ -31,7 +31,7 @@ There are two paths:
 
 A question without a number is your next measurement. Stop when all six have one and the best idea left would gain less than the noise, cost quality or need a patched Chromium; then say which of these it is and show why. "It needs a patched Electron" was written twice here and was wrong both times (r61). End every speed report, a pull request text too, with what is still unexplained, the next suspect, the gain you expect and how to measure it. If you can't measure here, don't guess: give the command to run and the number to read.
 
-**Whatever the machine, old or new, open `docs/research/machines.md` first (~2.3k).** It has the reference times, so look there before you call a time normal or slow, and the steps for tuning a machine. Then treat every default as a guess tuned somewhere else: a ceiling measured elsewhere proves nothing, and each new machine exposed something the others hid. *Three rounds took a 2-core i3 from 2017 from 8.23 to 3.49 s (r56–r58). An RTX 5060 is fastest with 8 workers where the automatic count stops at 4 (r54).*
+**Whatever the machine, old or new, open `docs/research/machines.md` first (~2.5k).** It has the reference times, so look there before you call a time normal or slow, and the steps for tuning a machine. Then treat every default as a guess tuned somewhere else: a ceiling measured elsewhere proves nothing, and each new machine exposed something the others hid. *Three rounds took a 2-core i3 from 2017 from 8.23 to 3.49 s (r56–r58). An RTX 5060 is fastest with 8 workers where the automatic count stops at 4 (r54).*
 
 Outside speed work, don't go hunting. Finish the task, and mention in one line any waste you happened to see.
 
@@ -104,22 +104,23 @@ Keep the numbers honest:
 | `<video>` pages | Own demuxer with sequential decode, `VideoFrame` | | r02, r19, r42 |
 | Repeatable bytes | 240 Hz for canvas to canvas, x264 `sync-lookahead=0` | Cheap syncs on the shared texture; heavy DOM still differs invisibly | r12, r34, r55, r59, r60 |
 | Intel iGPU | Direct QuickSync, low-power encoder | 2 workers on 2 cores, tuning the ffmpeg path | r56–r58 |
-| Linux, macOS, Colab | Reading Chromium's shared memory, x264 `superfast` with mbtree back on | malloc tuning, huge pages, lockstep capture | r50–r53, r61 |
+| Linux, macOS, Colab | Reading Chromium's shared memory, x264 `superfast` with mbtree back on | malloc tuning, huge pages, lockstep capture | r50–r53, r61–r63 |
 | Baseline, Playwright | | "It's Chromium's limit" was wrong by 2–3x | r00, r08 |
 
 ## Index: performance research
 
 | | File | Open it to | Cost |
 | --- | --- | --- | --- |
-| 🟣 | `docs/PERFORMANCE-RESEARCH.md` | **Start here for speed work.** Every round in one line with its result; refuted ideas and open work per topic | ~6.9k |
-| 🔴 | `docs/research/machines.md` | Tune for a machine: reference numbers, steps, which default was tuned on which hardware | ~2.3k |
+| 🟣 | `docs/PERFORMANCE-RESEARCH.md` | **Start here for speed work.** Every round in one line with its result; refuted ideas and open work per topic | ~7.3k |
+| 🔴 | `docs/research/machines.md` | Tune for a machine: reference numbers, steps, which default was tuned on which hardware | ~2.5k |
+| 🔵 | `docs/research/macos.md` | Work on macOS: a frame's path, Apple's APIs, one command to measure a Mac | ~2.8k |
 | 🔴 | `docs/research/capture-invariants.md` | Touch capture or a Chromium switch | ~0.3k |
-| 🔴 | `docs/research/refuted.md` | See the evidence against an idea, by topic | ~7.2k |
+| 🔴 | `docs/research/refuted.md` | See the evidence against an idea, by topic | ~7.6k |
 | 🔴 | `docs/research/no-gain.md` | See which clean-ups on the hot path gained nothing, and why | ~1.2k |
 | 🔵 | `docs/research/method.md` | Learn the method: 13 reasoning patterns, layers and tools, 14 rules, two-step questions | ~3.9k |
-| 🔵 | `docs/research/tools.md` | Find a way to measure something | ~2.3k |
-| 🟣 | `docs/research/limits.md` | See which unit limits which workload | ~1.9k |
-| ⚖️ | `docs/research/open-work.md` | Pick work, with the gain expected from it | ~2.2k |
+| 🔵 | `docs/research/tools.md` | Find a way to measure something | ~2.9k |
+| 🟣 | `docs/research/limits.md` | See which unit limits which workload | ~2.2k |
+| ⚖️ | `docs/research/open-work.md` | Pick work, with the gain expected from it | ~3.0k |
 | 🔵 | `docs/research/checklists.md` | Run the standard benchmarks; check before and after | ~0.9k |
 | 🔵 | `docs/research/reference.md` | Look up A/B variables, the path of one frame, terms | ~2.4k |
 | 🟣 | `docs/research/results.md` | See before and after of the first rounds, and their commits | ~2.1k |
@@ -136,6 +137,7 @@ Keep the numbers honest:
 | `electron/virtual-time.cjs` | Virtual clock for pages without `window.seek` | 🔵 `docs/pages.md` "Pages without `window.seek` (virtual time)" ~1.5k · 🟣 r26, r30, r44, r47 |
 | `electron/media-seek.cjs`, `electron/video-source-redirect.cjs` | Seek adapters, `<video>` | 🟣 r02, r19, r42 |
 | `electron/composite-transforms.cjs` | Cached layers for moving elements | 🟣 r28, r30, r36 |
+| `electron/hyperframes.cjs`, `electron/hf-*.cjs`, `src/hyperframes-*.ts`, `electron/vendor/` (built by `scripts/build-hyperframes.mjs`) | HyperFrames adapter | 🔵 `docs/pages.md` "HyperFrames" ~1.5k |
 | `electron/paint-rate.cjs`, `electron/sdft-gate.cjs` | Paint cadence, large canvas text | 🟣 r13, r31, r34 |
 | `electron/idle-fast-path.cjs` | `toBlob`, `requestIdleCallback` | 🟣 r39 |
 | `src/index.ts`, `src/cli.ts` | Options, defaults, CLI | ⚖️ `docs/options.md` "Render options" ~2.3k |
@@ -150,8 +152,8 @@ Keep the numbers honest:
 | --- | --- | --- | --- |
 | 🔵 | `docs/architecture.md` | See which process and thread does what; accumulation and colour math | ~5.6k |
 | 🔵 | `docs/internals.md` | See each step of the NVIDIA pipeline and the variable that turns it off | ~1.9k |
-| 🔵 | `docs/cpu-backend.md` | Work on Linux, macOS or Colab; see where the CPU time goes | ~5.6k |
-| 🔵 | `docs/pages.md` | Learn the `window.seek(t)` contract, adapters, virtual time, determinism | ~6.2k |
+| 🔵 | `docs/cpu-backend.md` | Work on Linux, macOS or Colab; see where the CPU time goes | ~10.4k |
+| 🔵 | `docs/pages.md` | Learn the `window.seek(t)` contract, adapters, virtual time, determinism | ~9.4k |
 | 🔵 | `docs/api.md` | Render from Node.js | ~0.8k |
 | 🔵 | `docs/installation.md` | Install, run `setup`, run the tests | ~2.7k |
 | ⚖️ | `docs/options.md` | Look up an option, a command or an environment variable | ~6k |

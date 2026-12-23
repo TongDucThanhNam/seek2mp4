@@ -345,6 +345,9 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   // rAF callback, a rAF stays requested while a frame is unread, and that callback does not return
   // before the frame has been read (awaitRead). False again once the worker went back to 'paint'.
   let sharedFrames = Boolean(segCfg.sharedFrames);
+  // --hold-frames: window.seek(t) returning exactly false says "nothing changed since the last call",
+  // and the worker repeats its last frame. Off by default: pages return false by accident too.
+  const canReuseFrame = Boolean(segCfg.canReuseFrame);
   if (times.length === 0) {
     resolve({ producerMs: 0, rewinds: 0, seekAvgMs: 0 });
     return;
@@ -359,6 +362,15 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     lockstepFirstFrame: Boolean(segCfg.lockstepFirstFrame)
   });
   let busy = false;
+  let pendingReuse = null;
+  let awaitingReuseAck = false;
+  let reuseId = 0; // the frame awaitingReuseAck waits for; acks of earlier frames may still arrive
+  let awaitingFallbackRaf = false;
+  let lastWasReuse = false;
+  // After a rewind or a reset the page has already seen later times, so its "nothing changed" does not
+  // refer to the frame the worker holds: draw one frame first.
+  let mustPaint = true;
+  const isBusy = () => busy || awaitingReuseAck || awaitingFallbackRaf || Boolean(pendingReuse);
   // When an async window.seek Promise resolves outside a rAF turn in pipelined mode,
   // let the next BeginMainFrame paint that state before mutating the DOM for idx + 1.
   let skipNextRaf = false;
@@ -395,13 +407,14 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   // Demand-driven requestAnimationFrame: only register a rAF callback when the pipeline
   // can actually produce a new frame (or needs one BeginMainFrame to flush an async seek).
   // Eliminates idle 480-960 Hz BeginMainFrame -> DidNotProduceFrame IPC storms while waiting for ack.
-  const shouldRequestRaf = () => !finished && ((sharedFrames && ctrl.inFlight.length > 0)
-    || (!busy && nextIdx < targetCount
+  const shouldRequestRaf = () => !finished && ((sharedFrames && ctrl.inFlight.length > 0 && !awaitingReuseAck)
+    || (!isBusy() && nextIdx < targetCount
       && (skipNextRaf || ctrl.canPump({ busy: false, canPaint: true, inRaf: true }))));
 
   // Blocks until the worker has read every frame sent so far.
   const awaitRead = () => {
-    if (!sharedFrames || ctrl.inFlight.length === 0) return;
+    // A repeated frame is not drawn, so there is nothing to read (and nobody would answer).
+    if (!sharedFrames || ctrl.inFlight.length === 0 || awaitingReuseAck) return;
     const { id } = ctrl.inFlight[ctrl.inFlight.length - 1];
     if (!ipcRenderer.sendSync('seek2mp4-await-read', { id, epoch: ctrl.epoch })) {
       sharedFrames = false;
@@ -421,7 +434,17 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const schedulePump = () => {
-    if (finished) return;
+    if (finished || awaitingReuseAck || awaitingFallbackRaf || pendingReuse) return;
+    // Shared-memory frames may only be committed inside a rAF callback, so they skip this shortcut.
+    if (lastWasReuse && !sharedFrames && ctrl.inFlight.length === 0) {
+      if (pumpScheduled) return;
+      pumpScheduled = true;
+      queueMicrotask(() => {
+        pumpScheduled = false;
+        step(true);
+      });
+      return;
+    }
     if (sharedFrames || ctrl.canPipelineRaf()) {
       ensureRaf();
       return;
@@ -443,6 +466,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const commitPaint = (idx) => {
+    mustPaint = false;
     if (flushCompositeTransforms) flushCompositeTransforms();
     if (keepMarkerOnTop && keepMarkerOnTop(sharedFrames)) sharedFrames = false;
     setMarker(idx);
@@ -457,6 +481,32 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         maxInFlight: ctrl.effectiveInFlight()
       });
     }
+  };
+
+  const sendReuse = (idx) => {
+    const id = idx + 1;
+    ctrl.onSent({ id, frame: Math.floor(idx / sub), k: idx % sub }, true);
+    awaitingReuseAck = true;
+    reuseId = id;
+    lastWasReuse = true;
+    pokeCount = 0;
+    ipcRenderer.send('seek2mp4-reuse-frame', { id, epoch: ctrl.epoch });
+  };
+
+  const isHold = (idx, val) => val === false && canReuseFrame && !mustPaint && idx > 0;
+
+  const finishSeek = (idx, fromRaf, resVal) => {
+    if (isHold(idx, resVal)) {
+      if (ctrl.inFlight.length === 0) {
+        sendReuse(idx);
+      } else {
+        pendingReuse = { idx, fromRaf };
+      }
+      return;
+    }
+    lastWasReuse = false;
+    if (!fromRaf && ctrl.canPipelineRaf()) skipNextRaf = true;
+    commitPaint(idx);
   };
 
   const paintIdx = (idx, fromRaf) => {
@@ -497,12 +547,13 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       if (sameRafTurn && wasFirstAsync) {
         queueMicrotask(() => { sameRafTurn = false; });
       }
-      res.then(() => {
+      res.then((val) => {
         seekTotalMs += nativePerfNow() - a;
-        if (sharedFrames) {
+        if (sharedFrames && !isHold(idx, val)) {
           nativeRAF(() => {
             busy = false;
             if (finished || myEpoch !== ctrl.epoch) return;
+            lastWasReuse = false;
             commitPaint(idx);
             nextIdx = idx + 1;
             lastProgress = nativePerfNow();
@@ -513,8 +564,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         busy = false;
         if (finished || myEpoch !== ctrl.epoch) return;
         const stillSameRaf = sameRafTurn && (!turnToken || turnToken.active);
-        if (!stillSameRaf && ctrl.canPipelineRaf()) skipNextRaf = true;
-        commitPaint(idx);
+        finishSeek(idx, stillSameRaf, val);
         nextIdx = idx + 1;
         lastProgress = nativePerfNow();
         schedulePump();
@@ -530,8 +580,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     }
     if (turnToken) turnToken.active = false;
     seekTotalMs += nativePerfNow() - a;
-    if (!fromRaf && ctrl.canPipelineRaf()) skipNextRaf = true;
-    commitPaint(idx);
+    finishSeek(idx, fromRaf, res);
     return true;
   };
 
@@ -540,7 +589,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     postCommitPending = true;
     const run = () => {
       postCommitPending = false;
-      if (finished || busy || skipNextRaf || !ctrl.canPipelineRaf()) return;
+      if (finished || isBusy() || skipNextRaf || !ctrl.canPipelineRaf()) return;
       if (ctrl.canPump({ busy: false, canPaint: nextIdx < targetCount, inRaf: true })) {
         try {
           const sync = paintIdx(nextIdx, false);
@@ -600,6 +649,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     } else if (msg.type === 'ack') {
       const res = ctrl.onAck(msg);
       if (!res.accepted) return;
+      if (awaitingReuseAck && msg.id >= reuseId) awaitingReuseAck = false;
       if (msg.id > ackedIdx) {
         ackedIdx = msg.id;
         lastAck = now;
@@ -624,11 +674,42 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         });
         return;
       }
+      if (pendingReuse && ctrl.inFlight.length === 0) {
+        const pr = pendingReuse;
+        pendingReuse = null;
+        sendReuse(pr.idx);
+        return;
+      }
       schedulePump();
+    } else if (msg.type === 'reuse-fallback') {
+      if (msg.epoch !== ctrl.epoch) return;
+      ctrl.onAck(msg);
+      awaitingReuseAck = false;
+      lastWasReuse = false;
+      if (sharedFrames) {
+        const myEpoch = ctrl.epoch;
+        awaitingFallbackRaf = true;
+        nativeRAF(() => {
+          awaitingFallbackRaf = false;
+          if (finished || myEpoch !== ctrl.epoch) return;
+          commitPaint(msg.id - 1);
+          lastProgress = nativePerfNow();
+          schedulePump();
+        });
+      } else {
+        if (ctrl.canPipelineRaf()) skipNextRaf = true;
+        commitPaint(msg.id - 1);
+        schedulePump();
+      }
     } else if (msg.type === 'rewind') {
       const rw = ctrl.onRewind(msg, sub);
       nextIdx = rw.rewindId - 1;
       ackedIdx = rw.rewindId - 1;
+      pendingReuse = null;
+      awaitingReuseAck = false;
+      awaitingFallbackRaf = false;
+      lastWasReuse = false;
+      mustPaint = true;
       pokeCount = 0;
       skipNextRaf = false;
       lastAck = now;
@@ -669,7 +750,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         : 'seek2mp4 stream stalled waiting for subframe ' + (ackedIdx + 1) + '/' + times.length));
       return;
     }
-    if (!busy && ackedIdx < targetCount && (now - lastProgress) > 1500) {
+    if (!busy && !awaitingReuseAck && ackedIdx < targetCount && (now - lastProgress) > 1500) {
       pokeToggle = !pokeToggle;
       if (window.__mk2) {
         window.__mk2.style.background = pokeToggle ? 'rgb(255,255,255)' : 'rgb(0,0,0)';
@@ -679,6 +760,10 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       if (pokeCount >= 4) {
         nextIdx = ackedIdx;
         ctrl.inFlight.length = 0;
+        pendingReuse = null;
+        awaitingFallbackRaf = false;
+        lastWasReuse = false;
+        mustPaint = true;
         pokeCount = 0;
         skipNextRaf = false;
         ctrl.clearAwaiting();
@@ -699,12 +784,13 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         schedulePostCommitPump();
         return;
       }
-    } else if (ctrl.canPump({ busy, canPaint: nextIdx < targetCount, inRaf })) {
+    } else if (ctrl.canPump({ busy: isBusy(), canPaint: nextIdx < targetCount, inRaf })) {
       try {
         const sync = paintIdx(nextIdx, inRaf);
         if (sync) {
           nextIdx++;
           lastProgress = now;
+          if (canReuseFrame && !inRaf && !isBusy() && !lastWasReuse) ensureRaf();
         }
       } catch (err) {
         finished = true;
@@ -865,7 +951,7 @@ if (typeof window !== 'undefined') {
     if (activeSeekAdapter) return { installed: true, driver: activeSeekAdapter.driver };
     const res = await mediaSeek.installSeekAdapter(opts);
     if (res && res.installed) activeSeekAdapter = res;
-    return { installed: Boolean(res && res.installed), driver: res ? res.driver : null };
+    return { installed: Boolean(res && res.installed), driver: res ? res.driver : null, warnings: (res && res.warnings) || [] };
   };
   window.__seek2mp4PreparePage = (opts) => require('./page-prep.cjs').preparePage(window, opts);
   window.__seek2mp4CleanupAdapter = () => {

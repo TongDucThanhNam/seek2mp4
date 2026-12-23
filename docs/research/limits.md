@@ -46,6 +46,15 @@ Không khối nào chờ khối nào: cả CPU bận 88–93% suốt lượt ch�
 
 Trong code của dự án chỉ còn khoảng 2–3% gỡ được (`memcpy` qua addon native, xem mục 8). "Hết mức" ở đây là với cấu hình này: đổi preset x264 ở vòng 61 vẫn lấy được 13–40% CPU của khâu encode trong khi máy đã bận ~90% từ trước.
 
+## 7.6. macOS trên máy ảo Apple M6 (6 nhân; vòng 63)
+
+| Workload | Khối bị chặn | Mức đạt | Muốn nhanh hơn |
+| --- | --- | --- | --- |
+| `dom-motion` 12 s, 2 worker, x264 | CPU: x264 và Chromium tranh nhân | 317 fps: 42% trần x264 (746), 62% trần capture không nén (514) | Encoder phần cứng: tối đa 1,47× ở máy này |
+| `motion-dom`, `effects` | Nửa Chromium; nghi GPU ảo, không đọc được mức bận | 1 worker nhanh nhất | Đo trên Mac thật |
+
+Đây là máy ảo: không dùng làm trần của Mac thật. Xem [macos.md](macos.md).
+
 ## 1.2. Giới hạn theo workload trên RTX 3060 Laptop (vòng 14–16)
 
 > **Phạm vi (vòng 23):** các giới hạn dưới đây là giới hạn của **ống dẫn** (texture → shader → NVENC → MP4), đo trên trang mà Chromium gần như không phải vẽ: `motion-reel` cũ chỉ phát `reel.mp4`, `dom-motion` vẽ ~1,35 ms/frame. Chúng **không** phải trần của việc render HTML thật. Trên trang nặng, nửa Chromium (JS, style/layout, raster) mới là nút thắt, và nửa đó mới bắt đầu được đo từ vòng 21.

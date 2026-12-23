@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
-import { electronDir, electronLaunchArgs, killProcessTree, resolveBackend, spawnGroupOptions, virtualTimeSteps, waitProcessGroupsExit } from './env.js';
+import { electronDir, electronLaunchArgs, electronSpawnEnv, killProcessTree, resolveBackend, spawnGroupOptions, virtualTimeSteps, waitProcessGroupsExit, type Backend } from './env.js';
 import { defaultQpFor } from './qp.js';
 import type { AvccSegment } from './mp4-muxer.js';
 
@@ -66,6 +66,8 @@ export interface SegmentStats {
   idleBeforeMs: number;
   /** Per-frame capture durations in milliseconds (0-based frame index within this segment). */
   frameMs: number[];
+  /** Static hold frames reused without repainting (holdFrames, when window.seek returned false). */
+  reusedFrames?: number;
   /**
    * Still-frame check: CRC-32 shared by every frame of the segment, or crc null when frames differ;
    * null when unknown (direct NVENC: frames never reach JavaScript).
@@ -89,6 +91,9 @@ export interface PersistentPoolOptions {
   loadTimeout?: number;
   atlas?: boolean;
   compositeTransforms?: boolean;
+  backend?: Backend;
+  transparent?: boolean;
+  holdFrames?: boolean;
   blurMode?: 'subframe' | 'optical-flow';
   shutter?: number;
   encoder?: string;
@@ -584,8 +589,10 @@ export class StillOutputError extends Error {
 /**
  * A virtual-time render whose frames are all one image is a failure, not a video: a "player" page
  * whose rAF loop only moves time while playing, or a page that waits for input, renders its first
- * frame for the whole duration. Returns the error to fail with, or null. Only virtual time is
- * judged (an explicit window.seek that draws a still card is the page's choice), --allow-static
+ * frame for the whole duration. Returns the error to fail with, or null. Virtual time is
+ * judged (an explicit window.seek that draws a still card is the page's choice), and HyperFrames
+ * compositions whose first frame is empty: there a still video is a scene that never started.
+ * --allow-static
  * accepts the still output, and segments with an unknown state skip the check. With a direct encoder
  * (Direct NVENC, Media Foundation) the native engine hashes the frames on the GPU.
  */
@@ -596,14 +603,23 @@ export function stillVirtualTimeError(stats: Array<SegmentStats | undefined>, se
   }
   let frames = 0;
   let crc: number | null = null;
+  // The adapter found nothing drawn on the first frame. One still picture is a video HyperFrames makes too.
+  const hyperframes = stats[0]?.seekDriver === 'hyperframes (empty)';
   for (const st of stats) {
-    if (!st || !String(st.seekDriver || '').startsWith('virtual-time')) return null;
+    if (!st || !(hyperframes ? st.seekDriver === 'hyperframes (empty)' : String(st.seekDriver || '').startsWith('virtual-time'))) return null;
     if (!st.still || st.still.crc === null) return null;
     if (crc !== null && st.still.crc !== crc) return null;
     crc = st.still.crc;
     frames += st.still.frames;
   }
   if (frames < 2) return null;
+  if (hyperframes) {
+    return new StillOutputError(
+      `the HyperFrames composition drew nothing: all ${frames} frames are the same empty picture. `
+      + 'Check that every timeline is registered in window.__timelines and that data-start / data-duration cover the rendered time, '
+      + 'or pass --allow-static if an empty video is intended.'
+    );
+  }
   return new StillOutputError(
     `virtual time advanced but the page did not change: all ${frames} frames are identical. `
     + 'The page may be a player that waits for play() or for input: pass --click <selector> for its play control, '
@@ -667,7 +683,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const workerCount = Math.max(1, opts.workers);
   const ipcToken = crypto.randomBytes(16).toString('hex');
   const workerScript = path.join(electronDir(), 'worker.cjs');
-  const backend = resolveBackend();
+  const backend = opts.backend ?? resolveBackend();
   const launchArgs = [...electronLaunchArgs(backend), workerScript];
   const addonPath = path.resolve(electronDir(), '..', 'native', 'seek2mp4_gpu.node');
   const useSharedHost = shouldUseSharedHost({
@@ -1508,6 +1524,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             endMs: endRel,
             idleBeforeMs: timing ? timing.idleBeforeMs : 0,
             frameMs,
+            ...(num(ev.reusedFrames) > 0 ? { reusedFrames: num(ev.reusedFrames) } : {}),
             gpuRenderer: String(ev.gpuRenderer || ''),
             still: (ev.still && typeof ev.still.frames === 'number')
               ? { frames: ev.still.frames, crc: typeof ev.still.crc === 'number' ? ev.still.crc : null }
@@ -1655,6 +1672,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       : {}),
     atlas: Boolean(opts.atlas),
     compositeTransforms: opts.compositeTransforms !== false,
+    transparent: Boolean(opts.transparent),
+    holdFrames: Boolean(opts.holdFrames),
     blurMode: opts.blurMode || 'subframe',
     shutter: opts.shutter ?? 0.5,
     vtSteps,
@@ -1685,7 +1704,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     const cfgPath = path.join(tmpDir, 'cfg-host.json');
     fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, 0, workerIds)));
     const proc = spawn(opts.electronBin, launchArgs, {
-      env: { ...process.env, ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath },
+      env: electronSpawnEnv({ ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath }),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       ...spawnGroupOptions()
@@ -1714,7 +1733,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       const cfgPath = path.join(tmpDir, `cfg-${i}.json`);
       fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, i, [i])));
       const proc = spawn(opts.electronBin, launchArgs, {
-        env: { ...process.env, ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath },
+        env: electronSpawnEnv({ ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath }),
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         ...spawnGroupOptions()

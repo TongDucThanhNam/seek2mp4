@@ -32,7 +32,9 @@ const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 const cpuBackend = cfg.backend === 'cpu';
 // Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
 const shmCapture = cpuBackend && shmCaptureSupported();
-if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = '1';
+if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) {
+  process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = process.env.SEEK2MP4_CPU_WEBGL_VENDOR || '1';
+}
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=metal')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = 'metal';
 // macOS GPU capture (env.ts MAC_GPU_ARGS): Chromium composites on Metal and paints into an IOSurface,
 // which mac-iosurface.node copies into a pooled Buffer. Everything after that is the CPU pipeline.
@@ -50,7 +52,9 @@ const compositorSyncArgs = (cfg.probeEnvOnly || cfg.probePage)
   : [
       '--run-all-compositor-stages-before-draw',
       '--disable-new-content-rendering-timeout',
-      '--disable-partial-raster'
+      '--disable-partial-raster',
+      // Only adds drawElementImage() and its companions to <canvas>: hf-effects.cjs draws with them.
+      '--enable-features=CanvasDrawElement'
     ];
 const extraEnvChromiumArgs = String(process.env.SEEK2MP4_CHROMIUM_ARGS || '')
   .trim()
@@ -491,25 +495,31 @@ async function runWorkerSlot(slotId) {
   const atlas = resolveAtlas(W, H, sub, cfg.url);
   const winW = atlas ? atlas.cols * W : W;
   const winH = atlas ? atlas.rows * (H + 1) : H + 1;
-  src = new BrowserWindow({
-    show: false,
-    width: winW,
-    height: winH,
-    useContentSize: true,
-    enableLargerThanScreen: true,
-    webPreferences: {
-      partition: (cfg.persistentCache ? 'persist:' : '') + 'seek2mp4-slot-' + slotId,
-      offscreen: cpuBackend && !macGpu ? true : { useSharedTexture: true },
-      backgroundThrottling: false,
-      contextIsolation: false,
-      sandbox: false,
-      // Atlas cells are iframes; they need the preload for the media/Remotion seek adapters.
-      ...(atlas ? { nodeIntegrationInSubFrames: true } : {}),
-      preload: path.join(__dirname, 'preload.cjs')
-    }
-  });
-  src.setContentSize(winW, winH);
-  const wc = src.webContents;
+  const createSourceWindow = () => {
+    const w = new BrowserWindow({
+      show: false,
+      width: winW,
+      height: winH,
+      useContentSize: true,
+      enableLargerThanScreen: true,
+      ...(cfg.transparent ? { transparent: true, backgroundColor: '#00000000' } : {}),
+      webPreferences: {
+        partition: (cfg.persistentCache ? 'persist:' : '') + 'seek2mp4-slot-' + slotId,
+        offscreen: cpuBackend && !macGpu ? true : { useSharedTexture: true },
+        backgroundThrottling: false,
+        contextIsolation: false,
+        sandbox: false,
+        // Atlas cells are iframes; they need the preload for the media/Remotion seek adapters.
+        ...(atlas ? { nodeIntegrationInSubFrames: true } : {}),
+        preload: path.join(__dirname, 'preload.cjs')
+      }
+    });
+    w.setContentSize(winW, winH);
+    return w;
+  };
+  src = createSourceWindow();
+  let wc = src.webContents;
+  let srcWindowLoadedOnce = false;
   let pageUsesWebgl = false;
   let pageUsesCanvasToCanvas = false;
   let pageHasSdftText = false;
@@ -528,7 +538,9 @@ async function runWorkerSlot(slotId) {
     pageLoadWarningSet.add(msg);
     pageLoadWarnings.push(msg);
   };
-  const isIgnoredSubresourceUrl = (u) => !u || typeof u !== 'string' || /\/favicon\.ico(?:[?#]|$)/i.test(u);
+  // The page may ask for a web address before hyperframes.cjs points the element to the local copy.
+  const isCopied = (u) => { const { media } = require('./page-hosts.cjs').parseSeekMode(pageSeekModes.get(wc.id)); return Boolean(media && media[u]); };
+  const isIgnoredSubresourceUrl = (u) => !u || typeof u !== 'string' || isCopied(u) || /\/favicon\.ico(?:[?#]|$)/i.test(u);
   // Shared-memory capture is off for the rest of this slot once any page of it has loaded an animated
   // image (animated-image.cjs). For good, because a later page may get the image from Blink's cache.
   let sawAnimatedImage = false;
@@ -667,7 +679,7 @@ async function runWorkerSlot(slotId) {
       })()`).catch(() => {});
     }
   };
-  idlePumpHandlers.set(wc.id, (active, frameId) => {
+  const idlePumpHandler = (active, frameId) => {
     const key = typeof frameId === 'number' ? frameId : 0;
     const allow = idlePumpEnabled && preparingPage && !inSegment && !capturing && !slotClosing && !globalClosing;
     if (active) {
@@ -682,7 +694,8 @@ async function runWorkerSlot(slotId) {
     // the full paint rate and flushes VideoCaptureOracle once cleanly.
     idlePumpFrames.delete(key);
     return false;
-  });
+  };
+  idlePumpHandlers.set(wc.id, idlePumpHandler);
   const onWebglUsed = (ev) => {
     if (ev.sender !== wc) return;
     if (pageUsesWebgl) return;
@@ -746,30 +759,6 @@ async function runWorkerSlot(slotId) {
 
   let pendingPaintReq = null;
   let sendChain = Promise.resolve();
-
-  wc.on('render-process-gone', (_e, details) => {
-    if (!slotClosing && !globalClosing) triggerFatal('seek2mp4 source renderer crashed: ' + details.reason);
-  });
-  onNativeFatal = (err) => triggerFatal(err || 'seek2mp4 native D3D11 accumulator fatal error');
-
-  const onPaintedReq = (e, info) => {
-    if (e.sender !== wc) return;
-    if (info && typeof info.id === 'number') {
-      pendingPaintReq = {
-        id: info.id,
-        epoch: typeof info.epoch === 'number' ? info.epoch : 0,
-        canEarlyUnblock: Boolean(info.canEarlyUnblock),
-        maxInFlight: typeof info.maxInFlight === 'number' ? info.maxInFlight : effectiveMaxInFlight,
-        consumed: false
-      };
-    }
-  };
-  const onInvalidate = (e) => {
-    if (e.sender !== wc) return;
-    if (!slotClosing && !globalClosing && !wc.isDestroyed()) wc.invalidate();
-  };
-  ipcMain.on('seek2mp4-painted-req', onPaintedReq);
-  ipcMain.on('seek2mp4-invalidate', onInvalidate);
 
   // Shared-memory capture (CPU backend, Linux x64): see shm-frames.cjs.
   // (the marker needs 24 px of width)
@@ -913,11 +902,12 @@ async function runWorkerSlot(slotId) {
     shmPollTimer = setTimeout(poll, 1);
   };
 
+  let onCpuPaint = null;
   if (cpuBackend && !macVt) {
     // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
     // macOS GPU capture: bitmaps the accumulator is done with come back here (cpu-acc's __pool).
     const macPool = [];
-    wc.on('paint', (e, _dirty, image) => {
+    onCpuPaint = (e, _dirty, image) => {
       if (onShmProbePaint && image) onShmProbePaint(image);
       const tex = macGpu ? e.texture : null;
       if (slotClosing || globalClosing || !accReady || !capturing || !nativeAcc) {
@@ -944,7 +934,7 @@ async function runWorkerSlot(slotId) {
       totalTexCaptured++;
       totalTexReleased++;
       const res = nativeAcc.processPaint(bmp, () => {});
-      if (macGpu && !bmp.__held) macPool.push(bmp);
+      if (macGpu && !bmp.__held && !macPool.includes(bmp)) macPool.push(bmp); // cpu-acc may have returned it
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
           sendNativeAck(res);
@@ -953,10 +943,9 @@ async function runWorkerSlot(slotId) {
           wc.send('ctrl', { type: 'rewind', rewindId: res.rewindId, epoch: res.epoch });
         }
       }
-    });
+    };
   }
-
-  wc.on('paint', (e) => {
+  const onGpuPaint = (e) => {
     if (cpuBackend && !macVt) return; // the CPU backend's handler above takes macOS GPU textures too
     const tex = e.texture;
     if (!tex) return;
@@ -1037,7 +1026,62 @@ async function runWorkerSlot(slotId) {
         try { myImp.release(); } catch {}
       }
     });
-  });
+  };
+  let nativeVideoHandler = null;
+  const attachSourceWebContents = (targetWc) => {
+    targetWc.setFrameRate(curPaintRate);
+    idlePumpHandlers.set(targetWc.id, idlePumpHandler);
+    if (nativeVideoHandler) nativeVideoHandlers.set(targetWc.id, nativeVideoHandler);
+    targetWc.on('render-process-gone', (_e, details) => {
+      if (targetWc === wc && !slotClosing && !globalClosing) triggerFatal('seek2mp4 source renderer crashed: ' + details.reason);
+    });
+    if (onCpuPaint) targetWc.on('paint', onCpuPaint);
+    targetWc.on('paint', onGpuPaint);
+  };
+  attachSourceWebContents(wc);
+  onNativeFatal = (err) => triggerFatal(err || 'seek2mp4 native D3D11 accumulator fatal error');
+
+  const onPaintedReq = (e, info) => {
+    if (e.sender !== wc) return;
+    if (info && typeof info.id === 'number') {
+      pendingPaintReq = {
+        id: info.id,
+        epoch: typeof info.epoch === 'number' ? info.epoch : 0,
+        canEarlyUnblock: Boolean(info.canEarlyUnblock),
+        maxInFlight: typeof info.maxInFlight === 'number' ? info.maxInFlight : effectiveMaxInFlight,
+        consumed: false
+      };
+    }
+  };
+  const onInvalidate = (e) => {
+    if (e.sender !== wc) return;
+    if (!slotClosing && !globalClosing && !wc.isDestroyed()) wc.invalidate();
+  };
+  const onReuseFrame = (e, info) => {
+    if (e.sender !== wc) return;
+    if (!info || typeof info.id !== 'number') return;
+    if (slotClosing || globalClosing || !accReady || !capturing || !nativeAcc || typeof nativeAcc.repeatPaint !== 'function') {
+      if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
+        wc.send('ctrl', { type: 'reuse-fallback', id: info.id, epoch: info.epoch });
+      }
+      return;
+    }
+    const res = nativeAcc.repeatPaint(info.id, info.epoch);
+    if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
+      if (res && res.status === 'ok') {
+        if (shmPolling) {
+          shmRead = { id: res.id, epoch: res.epoch };
+          if (shmWaiter && res.id >= shmWaiter.id) releaseShmWaiter(true);
+        }
+        sendNativeAck(res);
+      } else if (!res || (res.status !== 'fatal' && res.status !== 'ignore')) {
+        wc.send('ctrl', { type: 'reuse-fallback', id: info.id, epoch: info.epoch });
+      }
+    }
+  };
+  ipcMain.on('seek2mp4-painted-req', onPaintedReq);
+  ipcMain.on('seek2mp4-invalidate', onInvalidate);
+  ipcMain.on('seek2mp4-reuse-frame', onReuseFrame);
 
   // Atlas: load electron/atlas.html, then give every cell what prepareSourcePage gives the page:
   // window.ready, the seek adapter, loaded fonts, the size CSS and the marker pixels. The host's
@@ -1077,14 +1121,16 @@ async function runWorkerSlot(slotId) {
     const adapterOpts = JSON.stringify({ fps: Number(cfg.fps) || 60, mode: targetSeekMode || 'auto', width: W, height: H, macGpu });
     const tryInstallAdapter = () => wc.executeJavaScript(`(async () => {
       let installed = true;
+      let warnings = [];
       for (const f of window.__atlasCells) {
         const w = f.contentWindow;
         const r = typeof w.__seek2mp4InstallAdapter === 'function'
           ? await w.__seek2mp4InstallAdapter(${adapterOpts})
           : { installed: typeof w.seek === 'function' };
         if (!r || !r.installed) installed = false;
+        else if (r.warnings) warnings = r.warnings;
       }
-      return { installed };
+      return { installed, warnings };
     })()`);
     let adapter = await tryInstallAdapter();
     const deadline = Date.now() + SEEK_GRACE_MS;
@@ -1095,6 +1141,7 @@ async function runWorkerSlot(slotId) {
     if (!adapter || !adapter.installed) {
       throw new Error(`window.seek(t) is not defined on ${targetUrl} (atlas mode, checked ${SEEK_GRACE_MS / 1000}s after the page loaded).`);
     }
+    for (const w of adapter.warnings || []) addPageLoadWarning(`seek2mp4: warning — ${w}`);
     const eagerImgs = process.env.SEEK2MP4_EAGER_IMAGES !== '0';
     await wc.executeJavaScript(`(async () => {
       const eager = ${eagerImgs ? 'true' : 'false'};
@@ -1170,6 +1217,21 @@ async function runWorkerSlot(slotId) {
     if (atlas) {
       await prepareAtlasPage(targetUrl, currentSeekMode);
     } else {
+    if (cfg.transparent && srcWindowLoadedOnce) {
+      // Chromium offscreen transparent windows lose their transparent clear surface across
+      // cross-document loadURL navigations (opaque on Linux headless, stale backbuffers on macOS).
+      stopShmCapture();
+      if (shmFrames) shmFrames.close();
+      const prevSrc = src;
+      const prevWcId = wc.id;
+      nativeVideoHandlers.delete(prevWcId);
+      pageSeekModes.delete(prevWcId);
+      idlePumpHandlers.delete(prevWcId);
+      src = createSourceWindow();
+      wc = src.webContents;
+      attachSourceWebContents(wc);
+      try { if (prevSrc && !prevSrc.isDestroyed()) prevSrc.destroy(); } catch {}
+    }
     pageSeekModes.set(wc.id, currentSeekMode);
     const eagerImgs = process.env.SEEK2MP4_EAGER_IMAGES !== '0';
     const eagerImagesJs = eagerImgs
@@ -1228,13 +1290,19 @@ async function runWorkerSlot(slotId) {
         if (__ftid !== null) __fct(__ftid);
       }
     }`;
+    srcWindowLoadedOnce = true;
     await loadUrlWithTimeout(targetUrl, currentLoadTimeoutMs);
     const cssPromise = wc.insertCSS(css);
     const parsedSeek = require('./page-hosts.cjs').parseSeekMode(currentSeekMode || 'auto');
     const fxWait = ['auto', 'fx-bridge'].includes(parsedSeek.mode);
     // --element / --click (and the automatic play click): applied once the driver is known, at
     // virtual time 0, before fonts settle and before the first frame.
-    const prepOpts = JSON.stringify({ element: parsedSeek.element, click: parsedSeek.click, mode: parsedSeek.mode });
+    const prepOpts = JSON.stringify({
+      element: parsedSeek.element,
+      click: parsedSeek.click,
+      mode: parsedSeek.mode,
+      transparent: Boolean(cfg.transparent)
+    });
     const prepJs = (driverExpr) => `(typeof window.__seek2mp4PreparePage === 'function'
       ? window.__seek2mp4PreparePage(Object.assign(${prepOpts}, { driver: ${driverExpr} })) : null)`;
     let adapter = await wc.executeJavaScript(`(async () => {
@@ -1334,6 +1402,7 @@ async function runWorkerSlot(slotId) {
     }
 
     currentSeekDriver = (adapter && adapter.driver) ? String(adapter.driver) : 'window.seek';
+    for (const w of adapter.warnings || []) addPageLoadWarning(`seek2mp4: warning — ${w}`);
 
     if (!adapter._finalized) {
       await Promise.all([
@@ -1371,7 +1440,7 @@ async function runWorkerSlot(slotId) {
   };
 
   let bootAccPromise = null;
-  nativeVideoHandlers.set(wc.id, async (req) => {
+  nativeVideoHandler = async (req) => {
     if (!req || typeof req !== 'object') return { ok: false };
     if (bootAccPromise) { try { await bootAccPromise; } catch { return { ok: false }; } }
     if (!nativeAcc || !nativeAcc.nvencActive || atlas) return { ok: false };
@@ -1379,7 +1448,8 @@ async function runWorkerSlot(slotId) {
     if (req.op === 'rect') return { ok: nativeAcc.updateNativeVideoRect(req) };
     if (req.op === 'close') { nativeAcc.closeNativeVideo(); return { ok: true }; }
     return { ok: false };
-  });
+  };
+  nativeVideoHandlers.set(wc.id, nativeVideoHandler);
 
   // Start page load FIRST, then yield one tick before initializing native D3D11/NVENC so
   // Chromium's network/renderer loadURL runs concurrently with D3D11/NVENC initialization.
@@ -1399,6 +1469,8 @@ async function runWorkerSlot(slotId) {
       H,
       sub,
       ditherSeed: cfg.ditherSeed,
+      transparent: Boolean(cfg.transparent),
+      holdFrames: Boolean(cfg.holdFrames),
       encoder: cfg.encoder || 'nvenc',
       fps: Number(cfg.fps) || 60,
       qp: Number.isFinite(Number(cfg.qp)) ? Number(cfg.qp) : 11,
@@ -2192,6 +2264,7 @@ async function runWorkerSlot(slotId) {
             sharedFrames: useShm,
             initialEpoch: segEpoch,
             nativeMode: Boolean(nativeAcc),
+            canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !macVt),
             lockstepFirstFrame: isVtSegment
           }) + ')'
         ),
@@ -2300,6 +2373,7 @@ async function runWorkerSlot(slotId) {
       runMs,
       accumMs: fin.accumMs,
       readMs: fin.readMs,
+      reusedFrames: Math.floor((fin.reusedSubframes || 0) / Math.max(1, sub)),
       still: fin.still === undefined ? null : fin.still,
       preDrainTotalMs: performance.now() - segStarted,
       seekAvgMs: streamStats?.seekAvgMs ?? 0,
@@ -2338,6 +2412,7 @@ async function runWorkerSlot(slotId) {
   ipcMain.removeListener('seek2mp4-invalidate', onInvalidate);
   ipcMain.removeListener('seek2mp4-needs-paint', onNeedsPaint);
   ipcMain.removeListener('seek2mp4-await-read', onAwaitRead);
+  ipcMain.removeListener('seek2mp4-reuse-frame', onReuseFrame);
   if (shmPollTimer) { clearTimeout(shmPollTimer); shmPollTimer = null; }
   releaseShmWaiter(false);
   if (shmFrames) shmFrames.close();
@@ -2411,7 +2486,7 @@ app.whenReady().then(async () => {
             cfg.cacheLockPath || '',
             lockToken
           ],
-          { detached: true, stdio: 'ignore', windowsHide: true }
+          { detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } }
         );
         cleaner.unref();
       } catch {}

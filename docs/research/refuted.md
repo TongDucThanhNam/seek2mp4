@@ -147,3 +147,6 @@
 | `--disable-threaded-compositing` chặn được GIF tự chạy | OSR không vẽ frame nào | [r61](rounds/r61.md) |
 | Cho trang chạy lockstep (đọc xong N mới tính N+1) là đủ | Reel canvas chậm đi: 7,71 s so với 6,53 s của `paint`. Phải tính N+1 trong lúc chờ đọc N: 6,21 s | [r61](rounds/r61.md) |
 | Giảm nhịp paint (360, 240, 180 Hz) hoặc thêm worker trên trang nhẹ giúp backend CPU | Nhịp paint: không đổi ngoài nhiễu. Quá 3 worker trên 4 vCPU: chậm ~15% | [r61](rounds/r61.md) |
+| Các lần chép frame qua CPU là thứ làm Mac chậm | Ba lần chép trong tiến trình chính cộng lại ~0,2 ms/frame, đổi màu ~0,8 ms; x264 ~5 ms | [r63](rounds/r63.md) |
+| Chỉ cần encoder phần cứng là Mac nhanh lên nhiều lần | Bỏ hẳn việc nén chỉ nhanh hơn 1,37–1,47× trên máy ảo M6; sau đó nghẽn ở Chromium và Electron. Mac thật chưa đo | [r63](rounds/r63.md) |
+| Thêm frame trong ống (6), nhịp paint 1440 Hz, hoặc hàng đợi YUV 192 MB giúp Mac nhanh hơn | Chậm hơn ~6%; không đổi ngoài nhiễu; chậm hơn 2–6% dù hết khựng ở frame 20 | [r63](rounds/r63.md) |

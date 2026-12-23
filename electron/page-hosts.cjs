@@ -3,19 +3,20 @@
 //
 // Remotion and HyperFrames pages do not define window.seek themselves: their own renderers prepare
 // the page first. Remotion's renderer defines render globals before the bundle runs (without them
-// the bundle boots the Studio UI); HyperFrames' CLI injects a runtime that creates
-// window.__timelines. This module sets those up, so the adapters in media-seek.cjs find the page
-// in the state those renderers expect.
+// the bundle boots the Studio UI); HyperFrames' CLI puts the scene files into the page and injects a
+// runtime that creates window.__timelines (hyperframes.cjs does both here). This module sets those
+// up, so the adapters in media-seek.cjs find the page in the state those renderers expect.
 
 const fs = require('fs');
 const { fileURLToPath } = require('url');
+const { primeHyperframes } = require('./hyperframes.cjs');
 
 // The seek mode travels as one string through the pool and daemon: "auto", "remotion", ... or
 // "remotion:{json}" when Remotion options (composition, props) are set.
 function parseSeekMode(raw) {
   const s = String(raw || 'auto');
   const i = s.indexOf(':');
-  if (i < 0) return { mode: s.toLowerCase(), remotion: null, allowStatic: false, element: null, click: null };
+  if (i < 0) return { mode: s.toLowerCase(), remotion: null, allowStatic: false, element: null, click: null, variables: null, fonts: null, media: null, audioProbe: false, effects: false, fps: null, served: null };
   let extra = null;
   try { extra = JSON.parse(s.slice(i + 1)); } catch {}
   const allowStatic = Boolean(extra && extra.allowStatic);
@@ -24,7 +25,13 @@ function parseSeekMode(raw) {
     : null;
   const element = extra && typeof extra.element === 'string' && extra.element ? extra.element : null;
   const click = extra && (extra.click === 'none' || Array.isArray(extra.click)) ? extra.click : null;
-  return { mode: s.slice(0, i).toLowerCase(), remotion, allowStatic, element, click };
+  // HyperFrames: values for the composition's variables, the stylesheet of the fonts it names, and the
+  // local copies of its media (web address -> file).
+  const variables = extra && extra.variables && typeof extra.variables === 'object' ? extra.variables : null;
+  const fonts = extra && typeof extra.fonts === 'string' ? extra.fonts : null;
+  const media = extra && extra.media && typeof extra.media === 'object' ? extra.media : null;
+  const audioProbe = Boolean(extra && extra.audioProbe); // electron/hf-audio.cjs reads volumes, not pictures
+  return { mode: s.slice(0, i).toLowerCase(), remotion, allowStatic, element, click, variables, fonts, media, audioProbe, effects: Boolean(extra && extra.effects), fps: (extra && Number(extra.fps)) || null, served: (extra && extra.served) || null };
 }
 
 function entryFilePath(href) {
@@ -112,16 +119,9 @@ function primeRemotion(win, opts) {
   win.__seek2mp4RemotionPrimed = true;
 }
 
-// HyperFrames compositions write their timelines into window.__timelines, which HyperFrames'
-// runtime normally creates. seek2mp4 drives the composition itself (media-seek.cjs), so it only
-// needs the registry to exist before the page script runs.
-function primeHyperframes(win) {
-  if (!win.__timelines) win.__timelines = {};
-}
-
 // Called by preload.cjs in every page (and atlas cell) before page scripts run.
 function primePageHost(win, seekModeWire) {
-  const { mode, remotion } = parseSeekMode(seekModeWire);
+  const { mode, remotion, variables, fonts, media, audioProbe, effects, fps, served } = parseSeekMode(seekModeWire);
   if (mode !== 'auto' && mode !== 'remotion' && mode !== 'hyperframes') return null;
   const href = String(win.location && win.location.href || '');
   const html = readEntryHtml(href);
@@ -129,8 +129,9 @@ function primePageHost(win, seekModeWire) {
     primeRemotion(win, remotion);
     return 'remotion';
   }
-  if (html && (mode === 'hyperframes' || looksLikeHyperframes(html))) {
-    primeHyperframes(win);
+  if (mode === 'hyperframes' || served || (html && looksLikeHyperframes(html))) {
+    // A served page cannot be read here, so src/index.ts says what kind it is.
+    primeHyperframes(win, html || (served === 'fragment' ? '<div>' : served && '<!doctype html>'), { variables, fonts, media, audioProbe, effects, fps });
     return 'hyperframes';
   }
   return null;

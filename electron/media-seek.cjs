@@ -15,6 +15,74 @@ function getVideoSrcUrl(v) {
   return v.currentSrc || v.src || (v.querySelector && v.querySelector('source') && v.querySelector('source').src) || '';
 }
 
+const COLOR_PRIMARIES = { 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020', 12: 'smpte432' };
+const COLOR_TRANSFER = { 1: 'bt709', 6: 'smpte170m', 8: 'linear', 13: 'iec61966-2-1', 14: 'bt709', 15: 'bt709', 16: 'pq', 18: 'hlg' };
+const COLOR_MATRIX = { 0: 'rgb', 1: 'bt709', 5: 'bt470bg', 6: 'smpte170m', 9: 'bt2020-ncl' };
+
+// The colour description in the SPS of an avcC box: { primaries, transfer, matrix, fullRange }, or null.
+function avcColor(avcC) {
+  if (!avcC || avcC.length < 9 || (avcC[5] & 31) === 0) return null;
+  const size = (avcC[6] << 8) | avcC[7];
+  const sps = [];
+  for (let i = 8, zeros = 0; i < Math.min(avcC.length, 8 + size); i++) {
+    if (zeros >= 2 && avcC[i] === 3) { zeros = 0; continue; } // emulation prevention
+    zeros = avcC[i] === 0 ? zeros + 1 : 0;
+    sps.push(avcC[i]);
+  }
+  let at = 8; // past the NAL header
+  const bits = (n) => { let v = 0; for (; n > 0; n--, at++) v = v * 2 + (((sps[at >> 3] || 0) >> (7 - (at & 7))) & 1); return v; };
+  const ue = () => { let z = 0; while (z < 32 && bits(1) === 0) z++; return 2 ** z - 1 + bits(z); };
+  const se = () => { const v = ue(); return v & 1 ? (v + 1) / 2 : -v / 2; };
+  const profile = bits(8);
+  bits(16);
+  ue();
+  if ([100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135].includes(profile)) {
+    const chroma = ue();
+    if (chroma === 3) bits(1);
+    ue(); ue(); bits(1);
+    if (bits(1)) {
+      for (let i = 0; i < (chroma === 3 ? 12 : 8); i++) {
+        if (!bits(1)) continue;
+        for (let j = 0, last = 8, next = 8; j < (i < 6 ? 16 : 64); j++) {
+          if (next !== 0) next = (last + se() + 256) % 256;
+          last = next === 0 ? last : next;
+        }
+      }
+    }
+  }
+  ue();
+  const poc = ue();
+  if (poc === 0) ue();
+  else if (poc === 1) { bits(1); se(); se(); for (let n = ue(); n > 0 && at < sps.length * 8; n--) se(); }
+  ue(); bits(1); ue(); ue();
+  if (!bits(1)) bits(1);
+  bits(1);
+  if (bits(1)) { ue(); ue(); ue(); ue(); }
+  if (!bits(1)) return null; // no VUI
+  if (bits(1) && bits(8) === 255) bits(32);
+  if (bits(1)) bits(1);
+  if (!bits(1)) return null;
+  bits(3);
+  const fullRange = bits(1) === 1;
+  if (at > sps.length * 8) return null;
+  return bits(1) ? { primaries: bits(8), transfer: bits(8), matrix: bits(8), fullRange } : { primaries: 2, transfer: 2, matrix: 2, fullRange };
+}
+
+// VideoDecoder treats every stream as limited-range BT.709, even one tagged otherwise, where a
+// <video> element reads the tags and takes an untagged picture below 720 lines for BT.601. This is
+// the colorSpace to configure it with, or null when BT.709 is right.
+function decoderColorSpace(track) {
+  const tags = track.color || { primaries: 2, transfer: 2, matrix: 2, fullRange: false };
+  const guess = track.codedHeight < 720 ? 'smpte170m' : 'bt709';
+  const matrix = COLOR_MATRIX[tags.matrix] || guess;
+  const sd = matrix === 'smpte170m' || matrix === 'bt470bg' ? matrix : 'bt709';
+  const space = {
+    matrix, primaries: COLOR_PRIMARIES[tags.primaries] || sd,
+    transfer: COLOR_TRANSFER[tags.transfer] || (sd === 'bt709' ? 'bt709' : 'smpte170m'), fullRange: tags.fullRange
+  };
+  return space.matrix === 'bt709' && space.primaries === 'bt709' && space.transfer === 'bt709' && !space.fullRange ? null : space;
+}
+
 function parseMp4VideoTrack(buf) {
   const u8 = buf instanceof Uint8Array
     ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
@@ -85,11 +153,16 @@ function parseMp4VideoTrack(buf) {
     let description = null;
     let codedWidth = 0;
     let codedHeight = 0;
+    let color = null;
     iterBoxes(stsd[0] + 8, stsd[1], (entryType, es, ee) => {
       if (codec || ee - es < 78) return;
       codedWidth = dv.getUint16(es + 24);
       codedHeight = dv.getUint16(es + 26);
       iterBoxes(es + 78, ee, (ct, cs, ce) => {
+        if (ct === 'colr' && ce - cs >= 10 && /^ncl[xc]$/.test(readType(cs))) {
+          color = { primaries: dv.getUint16(cs + 4), transfer: dv.getUint16(cs + 6), matrix: dv.getUint16(cs + 8), fullRange: ce - cs >= 11 && (u8[cs + 10] & 128) !== 0 };
+          return;
+        }
         if (codec) return;
         const hex = (b) => b.toString(16).padStart(2, '0');
         if (ct === 'avcC' && (entryType === 'avc1' || entryType === 'avc3') && ce - cs >= 4) {
@@ -261,6 +334,7 @@ function parseMp4VideoTrack(buf) {
     videoTrack = {
       codec,
       description,
+      color: color || (codec.startsWith('avc1') ? avcColor(description) : null),
       codedWidth,
       codedHeight,
       timescale,
@@ -324,14 +398,60 @@ async function readMediaBytes(urlStr) {
   }
 }
 
-async function createWebCodecsVideoDriver(videoEl, track) {
+const IN_PLACE_ATTR = 'data-seek2mp4-video-in-place';
+// What the picture of an in-place video copies from its <video> on every seek. Object-fit and
+// object-position apply to the canvas as they do to the video: both have the picture's own size.
+const IN_PLACE_STYLES = [
+  'width', 'height', 'box-sizing', 'padding', 'border', 'border-radius', 'background', 'box-shadow', 'object-fit', 'object-position',
+  'opacity', 'transform', 'transform-origin', 'translate', 'rotate', 'scale', 'filter', 'backdrop-filter', 'clip-path', 'mask', 'mix-blend-mode',
+  'z-index', 'image-rendering'
+];
+
+function createInPlaceCanvas(videoEl, track) {
+  if (!document.getElementById('seek2mp4-video-in-place')) {
+    const style = document.createElement('style');
+    style.id = 'seek2mp4-video-in-place';
+    // A rule, not an inline style: GSAP's autoAlpha writes style.visibility.
+    style.textContent = `video[${IN_PLACE_ATTR}]{visibility:hidden!important}`;
+    document.head.appendChild(style);
+  }
+  videoEl.setAttribute(IN_PLACE_ATTR, '');
+  const cv = document.createElement('canvas');
+  cv.width = track.codedWidth;
+  cv.height = track.codedHeight;
+  cv.style.cssText = 'position:absolute;pointer-events:none;margin:0;display:none';
+  videoEl.after(cv);
+  const place = () => {
+    const cs = getComputedStyle(videoEl);
+    if (!videoEl.isConnected || cs.display === 'none' || videoEl.style.visibility === 'hidden') {
+      cv.style.display = 'none';
+      return;
+    }
+    cv.style.display = 'block';
+    for (const name of IN_PLACE_STYLES) cv.style.setProperty(name, cs.getPropertyValue(name));
+    if (cs.position === 'absolute' || cs.position === 'fixed') {
+      cv.style.position = cs.position;
+      cv.style.margin = cs.margin;
+      cv.style.left = cs.left;
+      cv.style.top = cs.top;
+    } else {
+      cv.style.left = `${videoEl.offsetLeft}px`;
+      cv.style.top = `${videoEl.offsetTop}px`;
+    }
+  };
+  return { cv, place };
+}
+
+async function createWebCodecsVideoDriver(videoEl, track, { inPlace = false } = {}) {
   if (typeof VideoDecoder === 'undefined') return null;
   const hwMode = process.env.SEEK2MP4_VIDEO_DECODER === 'software' ? 'prefer-software' : 'prefer-hardware';
+  const colorSpace = decoderColorSpace(track);
   const baseCfg = {
     codec: track.codec,
     ...(track.description ? { description: track.description } : {}),
     codedWidth: track.codedWidth,
     codedHeight: track.codedHeight,
+    ...(colorSpace ? { colorSpace } : {}),
     hardwareAcceleration: hwMode
   };
   let sup = await VideoDecoder.isConfigSupported(baseCfg).catch(() => ({ supported: false }));
@@ -352,11 +472,12 @@ async function createWebCodecsVideoDriver(videoEl, track) {
   // (skipped for display:none / detached videos when source redirect is active).
   videoEl.pause();
   videoEl.removeAttribute('autoplay');
-  videoEl.style.visibility = 'hidden';
+  const placed = inPlace ? createInPlaceCanvas(videoEl, track) : null;
+  if (!placed) videoEl.style.visibility = 'hidden';
   try { videoEl.play = () => Promise.resolve(); } catch {}
 
-  let cv = null;
-  let ctx = null;
+  let cv = placed ? placed.cv : null;
+  let ctx = placed ? cv.getContext('2d', { alpha: true }) : null;
   const ensureOverlayCanvas = () => {
     if (cv) return cv;
     cv = document.createElement('canvas');
@@ -450,6 +571,7 @@ async function createWebCodecsVideoDriver(videoEl, track) {
 
   // Bounded buffer (<= 4 unclosed VideoFrames) so D3D11/NVDEC never exhausts its hardware surface pool.
   const MAX_IN_FLIGHT_DECODES = 8;
+  const firstPtsUs = track.samples.reduce((min, s) => Math.min(min, s.ptsUs), Infinity);
   let dec = null;
   let decErr = null;
   let decoded = [];
@@ -468,10 +590,14 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     for (const fn of list) fn();
   };
 
-  const resetDecoderAtSample = (sampleIdx) => {
+  const releaseFrames = () => {
     if (currentFrame) { try { currentFrame.close(); } catch {} currentFrame = null; }
     for (const vf of decoded) { try { vf.close(); } catch {} }
     decoded = [];
+  };
+
+  const resetDecoderAtSample = (sampleIdx) => {
+    releaseFrames();
     currentFrameEndUs = -1;
     lastDrawnPtsUs = -Infinity;
     decErr = null;
@@ -532,7 +658,19 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     }
   };
 
+  const drawInPlace = (vf) => {
+    placed.place();
+    if (!vf || vf.timestamp === lastDrawnPtsUs) return;
+    const w = vf.displayWidth || track.codedWidth;
+    const h = vf.displayHeight || track.codedHeight;
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    ctx.clearRect(0, 0, w, h);
+    ctx.drawImage(vf, 0, 0, w, h);
+    lastDrawnPtsUs = vf.timestamp;
+  };
+
   const drawFrame = (vf) => {
+    if (placed) { drawInPlace(vf); return; }
     const box = syncOverlayBox();
     if (!box || !vf || !ctx) return;
     const { w, h, fit } = box;
@@ -606,7 +744,7 @@ async function createWebCodecsVideoDriver(videoEl, track) {
       });
     }
   };
-  window.__seek2mp4SyncNativeVideoRect = syncRect;
+  if (!placed) window.__seek2mp4SyncNativeVideoRect = syncRect;
 
   const seekToInternal = (tSec, fromUserSet = false) => {
     if (!fromUserSet) {
@@ -615,7 +753,9 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     }
     const clamped = clampVideoTime(tSec);
     virtualTime = clamped;
-    const targetUs = Math.round(clamped * 1e6);
+    // Screen recordings and B-frame streams may start a little after 0: until then, their first
+    // frame shows. Waiting for an earlier one would never end.
+    const targetUs = Math.max(firstPtsUs, Math.round(clamped * 1e6));
 
     if (currentFrame && targetUs >= currentFrame.timestamp - 1500 && targetUs < currentFrameEndUs - 1500) {
       finishSeekSync(!fromUserSet);
@@ -704,9 +844,7 @@ async function createWebCodecsVideoDriver(videoEl, track) {
     if (videoRedirect) {
       videoRedirect.unregisterVideoSource(videoEl);
     }
-    if (currentFrame) { try { currentFrame.close(); } catch {} currentFrame = null; }
-    for (const vf of decoded) { try { vf.close(); } catch {} }
-    decoded = [];
+    releaseFrames();
     if (dec) { try { dec.close(); } catch {} dec = null; }
     try { if (resizeObs) resizeObs.disconnect(); } catch {}
     try { if (mutObs) mutObs.disconnect(); } catch {}
@@ -723,7 +861,14 @@ async function createWebCodecsVideoDriver(videoEl, track) {
 
   // Prime first frame so layout & decoder are validated up front.
   await seekTo(0);
-  return { kind: 'webcodecs', seekTo, destroy };
+  // Off screen, an in-place video keeps no decoder: a film may have dozens of clips.
+  const setShown = (shown) => {
+    if (shown) return;
+    if (placed) cv.style.display = 'none';
+    releaseFrames();
+    if (dec) { try { dec.close(); } catch {} dec = null; }
+  };
+  return { kind: 'webcodecs', seekTo, destroy, setShown, durationSec: track.durationSec };
 }
 
 function fileUrlToWinPath(urlStr) {
@@ -844,6 +989,8 @@ async function createNativeVideoDriver(videoEl) {
   });
 
   const seekTo = async (tSec) => {
+    // No file, or one Chromium cannot open: 'seeked' would never come.
+    if (videoEl.error || videoEl.readyState === 0) return;
     const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : Infinity;
     const clamped = Math.max(0, Math.min(dur - 1e-4, Number(tSec) || 0));
     if (Math.abs(videoEl.currentTime - clamped) > 1e-5) {
@@ -944,35 +1091,23 @@ function installRemotionAdapter(opts, remotionOpts) {
   return window.__seek2mp4RemotionInstall;
 }
 
-// A HyperFrames composition without HyperFrames' runtime (window.__hf): seek every GSAP timeline
-// in window.__timelines and show each .clip only inside its window. data-start / data-duration
-// are seconds, relative to the nearest ancestor that has a data-start (nested compositions).
-function hyperframesCompositionSeek() {
-  const reg = window.__timelines;
-  if (!reg || typeof reg !== 'object') return null;
-  const timelines = () => Object.keys(reg).map((k) => reg[k])
-    .filter((tl) => tl && (typeof tl.totalTime === 'function' || typeof tl.seek === 'function'));
-  if (timelines().length === 0) return null;
-  for (const tl of timelines()) { try { tl.pause(); } catch {} }
-  const clipWindow = (el) => {
-    let start = Number(el.getAttribute('data-start')) || 0;
-    for (let p = el.parentElement; p; p = p.parentElement) {
-      if (p.hasAttribute('data-start')) start += Number(p.getAttribute('data-start')) || 0;
-    }
-    const d = el.getAttribute('data-duration');
-    return { start, end: d === null || d === '' ? Infinity : start + (Number(d) || 0) };
-  };
-  return (t) => {
-    const time = Number(t) || 0;
-    for (const tl of timelines()) {
-      if (typeof tl.totalTime === 'function') tl.totalTime(time, false);
-      else tl.seek(time, false);
-    }
-    for (const el of document.querySelectorAll('.clip[data-start]')) {
-      const w = clipWindow(el);
-      el.style.visibility = time >= w.start && time < w.end ? '' : 'hidden';
-    }
-  };
+// The <video> of a HyperFrames composition: text and other clips may lie over it and GSAP moves it,
+// so the decoded picture is drawn in the video's own place, not in an overlay above the page.
+// localFiles: the copies src/hyperframes-project.ts made of media on the web, which most servers do
+// not let a page read.
+async function createHyperframesVideoDriver(videoEl, localFiles = {}) {
+  let srcUrl = getVideoSrcUrl(videoEl);
+  if (!srcUrl) return { kind: 'none', seekTo: () => {}, destroy: () => {}, failed: 'it has no src' };
+  const local = localFiles[srcUrl];
+  if (local) {
+    srcUrl = require('node:url').pathToFileURL(local).href;
+    if (window.location.protocol === 'file:') videoEl.src = srcUrl;
+  }
+  const bytes = await readMediaBytes(srcUrl);
+  const track = bytes ? parseMp4VideoTrack(bytes) : null;
+  const driver = (track && await createWebCodecsVideoDriver(videoEl, track, { inPlace: true })) || await createNativeVideoDriver(videoEl);
+  if (driver.kind === 'native-video' && (videoEl.error || videoEl.readyState === 0)) driver.failed = `${srcUrl} could not be loaded`;
+  return driver;
 }
 
 async function createVideoDrivers(videos, opts = {}) {
@@ -1098,12 +1233,17 @@ async function installSeekAdapter(opts = {}) {
   // page whose own clock only moves while playing, so virtual time would render a still video.
   // Its seek becomes window.seek, and step 1 adds the usual <video> handling. Not ready yet: report
   // not installed so the worker retries (the worker also waits for ready before this runs).
+  // Only an explicit page window.seek(t) with no managed <video> elements opts into hold-frame
+  // reuse by returning false. Managed video wrappers and third-party adapters normalize returns to
+  // undefined so returning false never freezes a background video or triggers accidental skips.
+  const swallowReturn = (r) => (r && typeof r.then === 'function' ? r.then(() => undefined) : undefined);
+
   let fxBridge = false;
   if ((mode === 'auto' || mode === 'fx-bridge') && typeof window.seek !== 'function') {
     const fx = window.__fx;
     if (fx && fx.bridge === 1) {
       if (fx.ready === true && typeof fx.seek === 'function') {
-        window.seek = (t) => window.__fx.seek(t);
+        window.seek = (t) => swallowReturn(window.__fx.seek(t));
         fxBridge = true;
       } else if (fx.ready !== true) {
         return { installed: false, driver: null, destroy: () => {} };
@@ -1115,8 +1255,11 @@ async function installSeekAdapter(opts = {}) {
   }
   const explicitDriver = (name) => (fxBridge ? name.replace(/^window\.seek/, 'fx-bridge') : name);
 
-  // 1. Explicit window.seek(t) always wins in 'auto' or 'custom' mode.
-  if (typeof window.seek === 'function') {
+  // 1. Explicit window.seek(t) always wins in 'auto' or 'custom' mode. In a HyperFrames project with
+  // scene files it runs after the composition's own seek (step 3), which has to load the scenes.
+  const hyperframes = mode === 'auto' || mode === 'hyperframes' ? require('./hyperframes.cjs') : null;
+  if (typeof window.seek === 'function' && !(hyperframes && hyperframes.hasScenes(window))) {
+    if (hyperframes) hyperframes.releasePage(window);
     if (vt) vt.disarm();
     if (redirectEnabled) {
       const seekVideosInit = collectManagedVideos(videoRedirect, true);
@@ -1126,9 +1269,9 @@ async function installSeekAdapter(opts = {}) {
         window.seek = (t) => {
           const vp = mgr.seekAll(t);
           if (vp && typeof vp.then === 'function') {
-            return vp.then(() => origSeek(t));
+            return vp.then(() => origSeek(t)).then(() => undefined);
           }
-          return origSeek(t);
+          return swallowReturn(origSeek(t));
         };
         return {
           installed: true,
@@ -1158,13 +1301,13 @@ async function installSeekAdapter(opts = {}) {
             }
             return mgrPromise.then((m) => {
               const vp = m.seekAll(t);
-              if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t));
-              return origSeek(t);
+              if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t)).then(() => undefined);
+              return swallowReturn(origSeek(t));
             });
           }
           const vp = mgr.seekAll(t);
-          if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t));
-          return origSeek(t);
+          if (vp && typeof vp.then === 'function') return vp.then(() => origSeek(t)).then(() => undefined);
+          return swallowReturn(origSeek(t));
         };
         return { installed: true, driver: explicitDriver('window.seek'), destroy: () => { if (mgr) mgr.destroy(); } };
       }
@@ -1187,7 +1330,7 @@ async function installSeekAdapter(opts = {}) {
       : (typeof window.__remotion_setFrame === 'function' ? window.__remotion_setFrame : null);
     if (setFrame) {
       if (vt) vt.disarm();
-      window.seek = (t) => setFrame(Math.round((Number(t) || 0) * fps));
+      window.seek = (t) => swallowReturn(setFrame(Math.round((Number(t) || 0) * fps)));
       return { installed: true, driver: 'remotion', destroy: () => {} };
     }
     if (mode === 'remotion') {
@@ -1209,20 +1352,39 @@ async function installSeekAdapter(opts = {}) {
     const hfSeek = (window.__hf && typeof window.__hf.seek === 'function' && ((t) => {
       window.__hf.seek(t);
       const wait = window.__hfWaitForSeekCompletion;
-      return typeof wait === 'function' ? wait() : undefined;
+      return typeof wait === 'function' ? swallowReturn(wait()) : undefined;
     }))
-      || (window.__hyperframes && typeof window.__hyperframes.seek === 'function' && ((t) => window.__hyperframes.seek(t)))
-      || (typeof window.seekTo === 'function' && ((t) => window.seekTo(t)))
-      || hyperframesCompositionSeek()
+      || (window.__hyperframes && typeof window.__hyperframes.seek === 'function' && ((t) => swallowReturn(window.__hyperframes.seek(t))))
+      || (typeof window.seekTo === 'function' && ((t) => swallowReturn(window.seekTo(t))))
       || null;
     if (hfSeek) {
+      hyperframes.releasePage(window);
       if (vt) vt.disarm();
       window.seek = hfSeek;
       return { installed: true, driver: 'hyperframes', destroy: () => {} };
     }
+    // No runtime on the page: hyperframes.cjs drives the composition itself.
+    const composition = await hyperframes.installComposition(window, {
+      forced: mode === 'hyperframes',
+      beforeScripts: () => { if (vt) vt.disarm(); },
+      createVideoDriver: createHyperframesVideoDriver,
+      fps
+    });
+    if (composition) {
+      const pageSeek = typeof window.seek === 'function' ? window.seek : null;
+      window.seek = !pageSeek ? composition.seek : (t) => {
+        const pending = composition.seek(t);
+        return pending ? pending.then(() => pageSeek(t)).then(() => undefined) : swallowReturn(pageSeek(t));
+      };
+      return {
+        installed: true, warnings: composition.warnings,
+        driver: pageSeek ? 'window.seek+hyperframes' : (composition.empty ? 'hyperframes (empty)' : 'hyperframes'), destroy: () => {}
+      };
+    }
     if (mode === 'hyperframes') {
       return { installed: false, driver: null, destroy: () => {} };
     }
+    hyperframes.releasePage(window);
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1441,5 +1603,5 @@ async function installSeekAdapter(opts = {}) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseMp4VideoTrack, computeObjectFitRect, installSeekAdapter };
+  module.exports = { parseMp4VideoTrack, decoderColorSpace, computeObjectFitRect, installSeekAdapter };
 }

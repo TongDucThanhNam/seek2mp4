@@ -162,11 +162,19 @@ function accumulate(sum, bmp, nPix, first) {
 
 const CPU_RENDERER_LABEL = 'CPU (Chromium software compositor, SwiftShader WebGL)';
 const CPU_NVIDIA_WEBGL_LABEL = 'CPU (Chromium software compositor, NVIDIA WebGL)';
+const CPU_MESA_WEBGL_LABEL = 'CPU (Chromium software compositor, Mesa WebGL)';
 const CPU_METAL_WEBGL_LABEL = 'CPU (Chromium software compositor, Metal WebGL)';
-// Set by worker.cjs when the CPU backend runs WebGL on a GPU: '1' NVIDIA on Linux (ANGLE gl-egl),
-// 'metal' on macOS.
-const cpuWebglOnGpu = () => process.env.SEEK2MP4_CPU_WEBGL_ON_GPU === '1' || process.env.SEEK2MP4_CPU_WEBGL_ON_GPU === 'metal';
-const cpuGpuWebglLabel = () => (process.env.SEEK2MP4_CPU_WEBGL_ON_GPU === 'metal' ? CPU_METAL_WEBGL_LABEL : CPU_NVIDIA_WEBGL_LABEL);
+const cpuWebglOnGpu = () => {
+  const v = process.env.SEEK2MP4_CPU_WEBGL_ON_GPU;
+  return v === '1' || v === 'nvidia' || v === 'mesa' || v === 'metal';
+};
+const cpuGpuWebglLabel = () => {
+  const v = process.env.SEEK2MP4_CPU_WEBGL_ON_GPU;
+  if (v === 'metal') return CPU_METAL_WEBGL_LABEL;
+  if (v === 'mesa') return CPU_MESA_WEBGL_LABEL;
+  return CPU_NVIDIA_WEBGL_LABEL;
+};
+const currentCpuRendererLabel = () => (cpuWebglOnGpu() ? cpuGpuWebglLabel() : CPU_RENDERER_LABEL);
 
 // ---- Kernels --------------------------------------------------------------------------------------
 // Both kernels expose: packBgra(bmp) -> YUV Buffer, accumulate(bmp, first), packSum() -> YUV Buffer.
@@ -188,6 +196,7 @@ function createJsKernels(W, H, sub, ditherSeed) {
   };
   return {
     kind: 'js',
+    lastOut: out,
     packShared: (frame) => { packFromBgra(out, W, H, dither, load(frame)); return out; },
     accumulateShared: (frame, first) => accumulate(sum, load(frame), W * H, first),
     packBgra: (bmp) => { packFromBgra(out, W, H, dither, bmp); return out; },
@@ -258,6 +267,7 @@ function createWasmKernels(W, H, sub, ditherSeed, interleavedDither) {
   const packStrip = (y, y1) => ex.pack_bgra(pOut, pSrc, pDR, pDG, pDB, W, H, y, y1);
   return {
     kind: 'wasm-simd',
+    lastOut: out,
     packShared: (frame) => { eachStrip(frame, packStrip); return out; },
     accumulateShared: (frame, first) => eachStrip(frame, (y, y1) => {
       const o = y * W;
@@ -304,7 +314,154 @@ function wasmMatchesReference() {
   return wasmVerified;
 }
 
-function createKernels(W, H, sub, ditherSeed) {
+// The colour of a fully transparent pixel is never seen, but VP9 stores one colour for 2x2 pixels, and
+// editors that scale the video mix neighbours. Black there gives shapes a dark edge, so transparent
+// pixels within BLEED of a shape take the colour of the nearest one in their row, else in their column.
+const BLEED = 8;
+function createColorBleed(W, H) {
+  const dist = new Uint8Array(W * H);
+  const kind = new Uint8Array(H); // per row: 0 all transparent, 1 mixed, 2 no transparent pixel
+  return (out32, out) => {
+    for (let y = 0; y < H; y++) {
+      const o = y * W;
+      let clear = 0;
+      for (let i = o; i < o + W; i++) if (out[i * 4 + 3] === 0) clear++;
+      kind[y] = clear === W ? 0 : clear === 0 ? 2 : 1;
+      if (kind[y] === 2) continue;
+      dist.fill(0, o, o + W);
+      if (kind[y] === 0) continue;
+      let d = BLEED + 1;
+      let c = 0;
+      for (let i = o; i < o + W; i++) {
+        if (out[i * 4 + 3] !== 0) { d = 0; c = out32[i] & 0xffffff; }
+        else if (++d <= BLEED) { out32[i] = c; dist[i] = d; }
+      }
+      d = BLEED + 1;
+      for (let i = o + W - 1; i >= o; i--) {
+        if (out[i * 4 + 3] !== 0) { d = 0; c = out32[i] & 0xffffff; }
+        else if (++d <= BLEED && (dist[i] === 0 || d < dist[i])) { out32[i] = c; dist[i] = d; }
+      }
+    }
+    // Columns: rows above and below a shape. A row's own colours win.
+    const spread = (y, step) => {
+      const o = y * W;
+      for (let n = 1; n <= BLEED; n++) {
+        const t = y + step * n;
+        if (t < 0 || t >= H || kind[t] === 2) return;
+        const to = t * W;
+        let filled = false;
+        for (let x = 0; x < W; x++) {
+          if ((out[(o + x) * 4 + 3] !== 0 || (dist[o + x] > 0 && dist[o + x] <= BLEED))
+            && out[(to + x) * 4 + 3] === 0 && (dist[to + x] === 0 || dist[to + x] > BLEED + n)) {
+            out32[to + x] = out32[o + x] & 0xffffff;
+            dist[to + x] = BLEED + n;
+            filled = true;
+          }
+        }
+        if (!filled) return;
+      }
+    };
+    for (let y = 0; y < H; y++) {
+      if (kind[y] === 0) continue;
+      spread(y, 1);
+      spread(y, -1);
+    }
+  };
+}
+
+function createAlphaKernels(W, H, sub) {
+  const bleed = createColorBleed(W, H);
+  const nPix = W * H;
+  const frameBytes = nPix * 4;
+  const div = new Uint8Array(255 * sub + 1);
+  for (let v = 0; v < div.length; v++) div[v] = Math.floor((v + (sub >> 1)) / sub);
+  const sum = sub > 1 ? new Uint16Array(frameBytes) : null;
+  const out = Buffer.allocUnsafe(frameBytes);
+
+  const out32 = new Uint32Array(out.buffer, out.byteOffset, nPix);
+
+  const packBgra = (bmp) => {
+    const aligned = (bmp.byteOffset & 3) === 0;
+    const src32 = aligned ? new Uint32Array(bmp.buffer, bmp.byteOffset, nPix) : null;
+    for (let i = 0, o = 0; i < nPix; i++, o += 4) {
+      const a = bmp[o + 3];
+      if (a === 0) {
+        out32[i] = 0;
+      } else if (a === 255) {
+        if (src32) {
+          out32[i] = src32[i];
+        } else {
+          out[o] = bmp[o]; out[o + 1] = bmp[o + 1]; out[o + 2] = bmp[o + 2]; out[o + 3] = 255;
+        }
+      } else {
+        const half = a >> 1;
+        const b = ((bmp[o] * 255 + half) / a) | 0;
+        const g = ((bmp[o + 1] * 255 + half) / a) | 0;
+        const r = ((bmp[o + 2] * 255 + half) / a) | 0;
+        out[o] = b > 255 ? 255 : b;
+        out[o + 1] = g > 255 ? 255 : g;
+        out[o + 2] = r > 255 ? 255 : r;
+        out[o + 3] = a;
+      }
+    }
+    bleed(out32, out);
+    return out;
+  };
+
+  const accumulateAlpha = (bmp, first) => {
+    if (first) {
+      for (let o = 0; o < frameBytes; o++) sum[o] = bmp[o];
+    } else {
+      for (let o = 0; o < frameBytes; o++) sum[o] += bmp[o];
+    }
+  };
+
+  const packSum = () => {
+    for (let o = 0; o < frameBytes; o += 4) {
+      const sumA = sum[o + 3];
+      const avgA = div[sumA];
+      if (avgA === 0 || sumA === 0) {
+        out[o] = 0; out[o + 1] = 0; out[o + 2] = 0; out[o + 3] = 0;
+      } else if (avgA === 255) {
+        out[o] = div[sum[o]];
+        out[o + 1] = div[sum[o + 1]];
+        out[o + 2] = div[sum[o + 2]];
+        out[o + 3] = 255;
+      } else {
+        const halfA = sumA >> 1;
+        const b = ((sum[o] * 255 + halfA) / sumA) | 0;
+        const g = ((sum[o + 1] * 255 + halfA) / sumA) | 0;
+        const r = ((sum[o + 2] * 255 + halfA) / sumA) | 0;
+        out[o] = b > 255 ? 255 : b;
+        out[o + 1] = g > 255 ? 255 : g;
+        out[o + 2] = r > 255 ? 255 : r;
+        out[o + 3] = avgA;
+      }
+    }
+    bleed(out32, out);
+    return out;
+  };
+
+  let loaded = null;
+  const load = (frame) => {
+    if (!loaded) loaded = Buffer.allocUnsafe(frameBytes);
+    frame.readInto(loaded, 0, frameBytes, 0);
+    return loaded;
+  };
+
+  return {
+    kind: 'alpha-bgra',
+    lastOut: out,
+    packShared: (frame) => packBgra(load(frame)),
+    accumulateShared: (frame, first) => accumulateAlpha(load(frame), first),
+    packBgra,
+    accumulate: accumulateAlpha,
+    packSum
+  };
+}
+
+function createKernels(W, H, sub, ditherSeed, transparent = false) {
+  if (transparent) return createAlphaKernels(W, H, sub);
   if (wasmMatchesReference()) {
     const k = createWasmKernels(W, H, sub, ditherSeed);
     if (k) return k;
@@ -318,27 +475,35 @@ function createCpuAddon() {
   const engines = new Map();
   let nextId = 1;
 
-  const init = (W, H, sub, ditherSeed, _wantDirectNvenc, _fps, _qp, atlasCols, atlasRows, nvof) => {
+  const init = (W, H, sub, ditherSeed, _wantDirectNvenc, _fps, _qp, atlasCols, atlasRows, nvof, _shutter, _preset, _wantMf, transparent) => {
     if ((atlasCols || 1) !== 1 || (atlasRows || 1) !== 1) {
       return { ok: false, error: '--atlas needs the Windows GPU backend' };
     }
     if (nvof) return { ok: false, error: '--nvof needs an NVIDIA GPU on the Windows backend' };
     if (W % 2 !== 0 || H % 2 !== 0) return { ok: false, error: 'width and height must be even' };
     const s = Math.max(1, sub | 0);
+    const alpha = Boolean(transparent);
     const id = nextId++;
-    const yuvBytes = W * H + 2 * (W >> 1) * (H >> 1);
-    const kernels = createKernels(W, H, s, ditherSeed >>> 0);
+    const yuvBytes = alpha ? (W * H * 4) : (W * H + 2 * (W >> 1) * (H >> 1));
+    const kernels = createKernels(W, H, s, ditherSeed >>> 0, alpha);
     engines.set(id, {
       W, H, sub: s, kernels, yuvBytes,
       yuvPool: [],
       pending: [],
+      hasLastFrame: false,
+      sawReuse: false,
+      pinnedBmp: null,
+      copyBmp: null,
+      copyBmpValid: false,
+      lastPacked: null,
+      lastPackedValid: false,
       totalFrames: 0, framesEncoded: 0, nextExpected: 1, subInFrame: 0, accumMask: 0,
       epoch: 0, rewinds: 0, maxRewinds: 200,
-      stats: { rejectedStale: 0, markerDisagreements: 0, accumMs: 0, readMs: 0 }
+      stats: { rejectedStale: 0, markerDisagreements: 0, accumMs: 0, readMs: 0, reusedSubframes: 0 }
     });
     return {
       ok: true, id, yuvBytes,
-      gpuRenderer: (cpuWebglOnGpu() ? cpuGpuWebglLabel() : CPU_RENDERER_LABEL) + ' [' + kernels.kind + ']',
+      gpuRenderer: currentCpuRendererLabel() + ' [' + kernels.kind + ']',
       nvencActive: false, nvofActive: false
     };
   };
@@ -352,13 +517,24 @@ function createCpuAddon() {
     e.pending.push({ yuv: buf, bmp: null });
   };
 
+  const releaseBmp = (bmp) => {
+    if (!bmp) return;
+    bmp.__held = false;
+    if (bmp.__pool && !bmp.__pool.includes(bmp)) bmp.__pool.push(bmp);
+  };
+
   const beginSegment = (id, totalFrames, initialEpoch) => {
     const e = engines.get(id);
     if (!e) return { ok: false, error: 'unknown engine' };
     while (e.pending.length > 0) {
       const item = e.pending.shift();
       if (item.yuv) e.yuvPool.push(item.yuv);
+      if (item.bmp) releaseBmp(item.bmp);
     }
+    releaseBmp(e.pinnedBmp);
+    e.pinnedBmp = null;
+    e.copyBmpValid = false;
+    e.sawReuse = false;
     e.totalFrames = Number(totalFrames) || 0;
     e.maxRewinds = Math.max(200, e.totalFrames * 4);
     e.framesEncoded = 0;
@@ -367,10 +543,14 @@ function createCpuAddon() {
     e.accumMask = 0;
     e.epoch = (Number(initialEpoch) || 0) & 0xf;
     e.rewinds = 0;
+    e.hasLastFrame = false;
+    e.lastPacked = null;
+    e.lastPackedValid = false;
     e.stats.rejectedStale = 0;
     e.stats.markerDisagreements = 0;
     e.stats.accumMs = 0;
     e.stats.readMs = 0;
+    e.stats.reusedSubframes = 0;
     return { ok: true };
   };
 
@@ -384,7 +564,7 @@ function createCpuAddon() {
   // the kernel is used again.
   const settlePacked = (e) => {
     const item = e.pending.length > 0 ? e.pending[e.pending.length - 1] : null;
-    if (!item || !item.packed) return;
+    if (!item || !item.sharedOut || !item.packed) return;
     e.pending.pop();
     queueYuv(e, item.packed);
   };
@@ -417,25 +597,57 @@ function createCpuAddon() {
       e.nextExpected = e.framesEncoded * sub + 1;
       e.subInFrame = 0;
       e.accumMask = 0;
+      e.hasLastFrame = false;
+      releaseBmp(e.pinnedBmp);
+      e.pinnedBmp = null;
+      e.copyBmpValid = false;
+      e.lastPacked = null;
+      e.lastPackedValid = false;
       return { status: 'rewind', rewindId: e.nextExpected, epoch: e.epoch };
     }
     if (e.pending.length >= MAX_PENDING_YUV) return { status: 'need_drain' };
 
     if (shared) settlePacked(e);
+    e.hasLastFrame = true;
+    e.lastPackedValid = false;
     const t0 = performance.now();
     if (sub === 1) {
       const packed = shared ? e.kernels.packShared(bmp) : null;
       if (shared) e.stats.readMs += performance.now() - t0;
       if (!shared) bmp.__held = true; // a pooled (macOS GPU capture) bitmap goes back after packBgra
-      e.pending.push({ yuv: null, bmp: shared ? null : bmp, packed });
+      e.pending.push({ yuv: null, bmp: shared ? null : bmp, packed, sharedOut: shared });
       e.nextExpected++;
       e.framesEncoded++;
       const res = ok(e, fid, true);
       if (shared) bmp.onRead(res);
       return res;
     }
-    if (shared) e.kernels.accumulateShared(bmp, e.subInFrame === 0);
-    else e.kernels.accumulate(bmp, e.subInFrame === 0);
+    releaseBmp(e.pinnedBmp);
+    e.pinnedBmp = null;
+    e.copyBmpValid = false;
+    if (shared) {
+      if (e.sawReuse) {
+        const frameBytes = W * H * 4;
+        if (!e.copyBmp) e.copyBmp = Buffer.allocUnsafe(frameBytes);
+        bmp.readInto(e.copyBmp, 0, frameBytes, 0);
+        e.copyBmpValid = true;
+        e.kernels.accumulate(e.copyBmp, e.subInFrame === 0);
+      } else {
+        e.kernels.accumulateShared(bmp, e.subInFrame === 0);
+      }
+    } else if (bmp.__pool) {
+      e.pinnedBmp = bmp;
+      bmp.__held = true;
+      e.kernels.accumulate(bmp, e.subInFrame === 0);
+    } else if (e.sawReuse) {
+      const frameBytes = W * H * 4;
+      if (!e.copyBmp) e.copyBmp = Buffer.allocUnsafe(frameBytes);
+      bmp.copy(e.copyBmp, 0, 0, frameBytes);
+      e.copyBmpValid = true;
+      e.kernels.accumulate(e.copyBmp, e.subInFrame === 0);
+    } else {
+      e.kernels.accumulate(bmp, e.subInFrame === 0);
+    }
     e.accumMask |= (1 << e.subInFrame);
     e.subInFrame++;
     e.nextExpected++;
@@ -445,6 +657,67 @@ function createCpuAddon() {
       const frames = e.framesEncoded + (last ? 1 : 0);
       bmp.onRead({ ...ok(e, fid, last), frames, done: frames >= e.totalFrames });
     }
+    let emitted = false;
+    if (e.subInFrame === sub) {
+      const want = sub >= 31 ? 0x7fffffff : ((1 << sub) - 1);
+      if (e.accumMask !== want) return { status: 'fatal', error: 'subframe accumulation mask mismatch' };
+      const t1 = performance.now();
+      queueYuv(e, e.kernels.packSum());
+      e.stats.readMs += performance.now() - t1;
+      e.subInFrame = 0;
+      e.accumMask = 0;
+      e.framesEncoded++;
+      emitted = true;
+    }
+    return ok(e, fid, emitted);
+  };
+
+  const repeatFrame = (id, fid, ep) => {
+    const e = engines.get(id);
+    if (!e) return { status: 'ignore' };
+    if (e.framesEncoded >= e.totalFrames) return { status: 'ignore' };
+    if (!e.hasLastFrame || (ep & 0xf) !== e.epoch || fid !== e.nextExpected) {
+      return { status: 'need_paint' };
+    }
+    if (e.pending.length >= MAX_PENDING_YUV) return { status: 'need_drain' };
+
+    const { sub } = e;
+    if (sub === 1) {
+      e.stats.reusedSubframes++;
+      if (!e.lastPackedValid) {
+        e.lastPacked = Buffer.allocUnsafe(e.yuvBytes);
+        const tail = e.pending.length > 0 ? e.pending[e.pending.length - 1] : null;
+        if (tail && tail.bmp) {
+          const t0 = performance.now();
+          e.kernels.packBgra(tail.bmp).copy(e.lastPacked, 0, 0, e.yuvBytes);
+          e.stats.readMs += performance.now() - t0;
+          releaseBmp(tail.bmp);
+          tail.packed = e.lastPacked;
+          tail.bmp = null;
+          tail.sharedOut = false;
+        } else {
+          // Already packed into kernels.lastOut by packShared() or readYuvFrame().
+          e.kernels.lastOut.copy(e.lastPacked, 0, 0, e.yuvBytes);
+        }
+        e.lastPackedValid = true;
+      }
+      e.pending.push({ yuv: null, bmp: null, packed: e.lastPacked, sharedOut: false });
+      e.nextExpected++;
+      e.framesEncoded++;
+      return ok(e, fid, true);
+    }
+    const srcBmp = e.pinnedBmp || (e.copyBmpValid ? e.copyBmp : null);
+    if (!srcBmp) {
+      e.sawReuse = true;
+      return { status: 'need_paint' };
+    }
+    e.stats.reusedSubframes++;
+    const t0 = performance.now();
+    e.kernels.accumulate(srcBmp, e.subInFrame === 0);
+    e.accumMask |= (1 << e.subInFrame);
+    e.subInFrame++;
+    e.nextExpected++;
+    e.stats.accumMs += performance.now() - t0;
     let emitted = false;
     if (e.subInFrame === sub) {
       const want = sub >= 31 ? 0x7fffffff : ((1 << sub) - 1);
@@ -470,8 +743,7 @@ function createCpuAddon() {
       const t0 = performance.now();
       e.kernels.packBgra(item.bmp).copy(buf, 0, 0, e.yuvBytes);
       e.stats.readMs += performance.now() - t0;
-      item.bmp.__held = false;
-      if (item.bmp.__pool) item.bmp.__pool.push(item.bmp);
+      releaseBmp(item.bmp);
     } else {
       item.yuv.copy(buf, 0, 0, e.yuvBytes);
       if (e.yuvPool.length < MAX_PENDING_YUV) e.yuvPool.push(item.yuv);
@@ -481,7 +753,7 @@ function createCpuAddon() {
 
   const getStats = (id) => {
     const e = engines.get(id);
-    if (!e) return { frames: 0, subframes: 0, rejectedStale: 0, rewinds: 0, markerDisagreements: 0, accumMs: 0, readMs: 0, finalEpoch: 0, pendingYuv: 0, gpuRenderer: CPU_RENDERER_LABEL };
+    if (!e) return { frames: 0, subframes: 0, rejectedStale: 0, rewinds: 0, markerDisagreements: 0, accumMs: 0, readMs: 0, reusedSubframes: 0, finalEpoch: 0, pendingYuv: 0, gpuRenderer: CPU_RENDERER_LABEL };
     return {
       frames: e.framesEncoded,
       subframes: e.framesEncoded * e.sub,
@@ -490,9 +762,10 @@ function createCpuAddon() {
       markerDisagreements: e.stats.markerDisagreements,
       accumMs: e.stats.accumMs,
       readMs: e.stats.readMs,
+      reusedSubframes: e.stats.reusedSubframes,
       finalEpoch: e.epoch,
       pendingYuv: e.pending.length,
-      gpuRenderer: CPU_RENDERER_LABEL + ' [' + e.kernels.kind + ']'
+      gpuRenderer: currentCpuRendererLabel() + ' [' + e.kernels.kind + ']'
     };
   };
 
@@ -500,15 +773,28 @@ function createCpuAddon() {
     init,
     beginSegment,
     processTexture,
+    repeatFrame,
     readYuvFrame,
     pollTexReleases: () => 0,
     getStats,
-    destroy: (id) => { engines.delete(id); }
+    destroy: (id) => {
+      const e = engines.get(id);
+      if (e) {
+        while (e.pending.length > 0) {
+          const item = e.pending.shift();
+          if (item.bmp) releaseBmp(item.bmp);
+        }
+        releaseBmp(e.pinnedBmp);
+        e.pinnedBmp = null;
+        engines.delete(id);
+      }
+    }
   };
 }
 
 module.exports = {
   createCpuAddon,
+  createAlphaKernels,
   createJsKernels,
   createWasmKernels,
   wasmMatchesReference,

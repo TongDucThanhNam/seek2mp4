@@ -105,3 +105,5 @@ fxc /T cs_5_0 /E main /O3 /Fc out.asm shader.hlsl   # đọc dcl_temps, số l�
 - Mở đồng thời 3/5/8/10 session `h264_nvenc`: kiểm tra giới hạn session của driver (không giới hạn).
 - Counter PDH `% DPC Time`, `DPCs Queued/sec`, `% Interrupt Time`; registry `HwSchMode` (HAGS).
 - Ghim luồng bằng `SetThreadAffinityMask` để thử ảnh hưởng của vị trí nhân.
+- **Trần của capture, không tính encoder (backend CPU):** đưa cho `--ffmpeg` một script: khi tham số có `-i pipe:0` thì đọc hết stdin rồi chép một segment MP4 có sẵn ra file đích, còn lại gọi ffmpeg thật. Video ra vô nghĩa, chỉ đọc thời gian. Chênh lệch với lượt thật là phần nhiều nhất mà một encoder nhanh hơn có thể cho (vòng 63).
+- **macOS:** `node bench/mac-probe.mjs` đo từng bước, từng encoder và cả lượt render, in ra Markdown. Xem [macos.md](macos.md).

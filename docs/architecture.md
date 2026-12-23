@@ -37,7 +37,7 @@
 
 3. **Source renderer (`electron/preload.cjs`, `electron/media-seek.cjs`)** — uses demand-driven `requestAnimationFrame` (Core v4.3: schedules rAF only while `inFlight < effectiveInFlight` and checks stalls on a 250 ms timer, eliminating idle Blink `BeginMainFrame` calls) paired with a `720 Hz` non-atlas / `480 Hz` atlas OSR paint cadence (`SEEK2MP4_PAINT_RATE`):
    - Runs a bounded, adaptive `requestAnimationFrame`-pipelined run-ahead controller (`maxInFlight = 3`, cap 8) that commits at most one `window.seek(t)` per `BeginMainFrame` with AIMD rewind backoff down to lockstep when needed.
-   - Resolves the page seek driver via `electron/media-seek.cjs` (`window.seek(t)` first, then Remotion `remotion_setFrame`, Hyperframes `__hf.seek` / `seekTo`, or an automatic HTML5 `<video>` + Web Animations driver backed by a zero-dependency ISO-BMFF demuxer and WebCodecs hardware sequential `VideoDecoder` with synchronous lookahead).
+   - Resolves the page seek driver via `electron/media-seek.cjs` (`window.seek(t)` first, then Remotion `remotion_setFrame`, Hyperframes `__hf.seek` / `seekTo` or, without its runtime, `electron/hyperframes.cjs` (loads the scene files and seeks them), or an automatic HTML5 `<video>` + Web Animations driver backed by a zero-dependency ISO-BMFF demuxer and WebCodecs hardware sequential `VideoDecoder` with synchronous lookahead).
    - Calls `window.seek(t)` (awaiting if it returns a `Promise`), then paints a 24-bit little-endian RGB marker `(epoch << 20) | seqId` into an 8x1 px non-composited `<div id="__mk">` at `y = H`.
 
 ## Marker protocol & epoch rewind

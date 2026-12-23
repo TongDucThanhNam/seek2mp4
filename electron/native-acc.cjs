@@ -42,7 +42,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
     if (buf && buf.length === frameBytes && pool.length < poolSize) pool.push(buf);
   };
   const maybeResolveIdle = () => {
-    if (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0) {
+    if (aborted || (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0)) {
       while (idleResolvers.length > 0) {
         const fn = idleResolvers.shift();
         try { fn(); } catch {}
@@ -109,7 +109,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
     writePaused = false;
   };
   const waitIdle = () => {
-    if (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0) {
+    if (aborted || (!hasPendingGpu() && queue.length === 0 && !writePaused && inFlightWrites === 0)) {
       return Promise.resolve();
     }
     return new Promise((resolve) => {
@@ -117,13 +117,13 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
       maybeResolveIdle();
     });
   };
-  const size = () => queue.length + inFlightWrites;
+  const size = () => (aborted ? 0 : (queue.length + inFlightWrites));
   return { borrow, release, enqueue, pump, abort, reset, waitIdle, maybeResolveIdle, size };
 }
 
 // `addonOverride` swaps in another engine with the same API: electron/cpu-acc.cjs on the CPU backend,
 // electron/vt-acc.cjs for --encoder vt on macOS.
-async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
+async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = false, holdFrames = false, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
   const addon = addonOverride || tryLoadNativeAddon();
   if (!addon) return null;
 
@@ -152,7 +152,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         W, H, sub, ditherSeed >>> 0, wantDirectNvenc,
         Number(fps) || 60, Number.isFinite(Number(qp)) ? Number(qp) : 11,
         atlasCols, atlasRows,
-        wantNvof ? 1 : 0, shutterNum, presetMode, wantDirectMf ? 1 : 0
+        wantNvof ? 1 : 0, shutterNum, presetMode, wantDirectMf ? 1 : 0,
+        transparent ? 1 : 0
       );
   } catch (err) {
     if (wantNvof) throw err;
@@ -317,10 +318,12 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
   // Frames read back but not yet taken by ffmpeg, across lanes. With overlap on, capture no longer waits
   // at segment boundaries, and on the HD 630 the queue reached ~800 MB in the main process. While it is
   // over SEEK2MP4_YUV_BACKLOG_MB (default 256 MB, ~86 frames at 1080x1920, ~21 at 4K) the worker holds
-  // the page's next frame. Without overlap the queue is left as it was before 0.2.4.
+  // the page's next frame. Without overlap the queue is left as it was before 0.2.4, except where capture
+  // clearly outruns the encoder: transparent video (ProRes, VP9) and repeated hold frames.
   // macOS GPU capture paints faster than ffmpeg encodes, so without a bound every frame of a segment
   // waited in RAM (8 workers: 4-5 GB on a 16 GB Mac, which then compressed memory). 64 MB there.
   const macBound = process.platform === 'darwin';
+  const alwaysBound = macBound || transparent || holdFrames;
   const backlogLimit = Math.max(8, Math.floor((Number(process.env.SEEK2MP4_YUV_BACKLOG_MB) || (macBound ? 64 : 256)) * 1048576 / Math.max(1, yuvBytes || 1)));
   const backlogWaiters = [];
   const yuvBacklog = () => {
@@ -336,7 +339,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     }
   };
   const whenBacklogRoom = (fn) => {
-    if (nvencActive || (overlapLimit === 0 && !macBound) || fatalError || yuvBacklog() < backlogLimit) { fn(); return; }
+    if (nvencActive || (overlapLimit === 0 && !alwaysBound) || fatalError || yuvBacklog() < backlogLimit) { fn(); return; }
     backlogWaiters.push(fn);
   };
   curLane = nvencActive ? null : makeLane();
@@ -353,6 +356,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     if (fatalError) return;
     fatalError = String(msg);
     cancelPoll();
+    checkBacklog();
     if (onFatal) onFatal(fatalError);
   };
 
@@ -434,7 +438,13 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     };
     ff = proc;
     const lane = curLane;
-    const markLaneClosed = () => { if (lane && lane.proc === proc) lane.closed = true; };
+    const markLaneClosed = () => {
+      if (lane && lane.proc === proc && !lane.closed) {
+        lane.closed = true;
+        lane.ring.abort();
+        checkBacklog();
+      }
+    };
     if (proc.pid && onFfmpegSpawn) onFfmpegSpawn({ pid: proc.pid, segIndex, segEpoch });
     proc.stderr.on('data', (chunk) => {
       errBox.text += chunk.toString('utf8');
@@ -455,6 +465,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       lane.proc = proc;
       lane.exitP = ffExit;
       lane.closed = false;
+      lane.ring.reset();
       lane.resolveSpawned();
     }
     proc.on('error', (err) => {
@@ -599,6 +610,35 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
         }
       }
       if (pendingYuvCount > 0 || heldTextureCallbacks.length > 0) schedulePoll();
+    }
+    return r;
+  };
+
+  const repeatPaint = (fid, ep) => {
+    if (fatalError) return { status: 'ignore' };
+    if (nvencActive || typeof addon.repeatFrame !== 'function') return { status: 'need_paint' };
+    drainYuv(false);
+
+    let r = addon.repeatFrame(engineId, fid, ep);
+    if (r.status === 'need_drain') {
+      drainYuv(true);
+      r = addon.repeatFrame(engineId, fid, ep);
+    }
+    if (r.status === 'fatal') {
+      failFatal(r.error || 'native repeatFrame fatal error');
+      return r;
+    }
+    if (r.status === 'ok') {
+      pendingYuvCount = r.pendingYuv || 0;
+      drainYuv(false);
+      if (r.emitted) {
+        const now = performance.now();
+        if (r.frames === totalFrames || now - lastProgressSent >= 200) {
+          lastProgressSent = now;
+          if (onProgress) onProgress(r.frames);
+        }
+      }
+      if (pendingYuvCount > 0) schedulePoll();
     }
     return r;
   };
@@ -780,6 +820,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
       syncsLive: 0,
       accumMs: st.accumMs,
       readMs: st.readMs,
+      reusedSubframes: st.reusedSubframes || 0,
       drainMs: performance.now() - t0,
       gpuRenderer: st.gpuRenderer || gpuRenderer,
       finalEpoch: st.finalEpoch,
@@ -905,6 +946,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, encoder, fps, qp
     closeNativeVideo,
     beginSegment,
     processPaint,
+    repeatPaint,
     finishAsyncDrain,
     whenBacklogRoom,
     truncateSegment,

@@ -1,4 +1,7 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { hyperframesFontSheet } from './hyperframes-fonts.js';
+import { usesHyperframesEffects, loadHyperframesProject, type HyperframesProject } from './hyperframes-project.js';
+import { isHyperframesHtml, mixArgs, mixerFor, planHyperframesAudio, probeMedia, scriptsVolume, type AudioPlan, type MediaInfo } from './hyperframes-audio.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { PassThrough, type Readable } from 'node:stream';
@@ -19,12 +22,17 @@ import {
 import {
   CPU_BACKEND_ARGS,
   cpuBackendArgs,
+  CPU_BACKEND_GPU_WEBGL_ARGS,
   CPU_BACKEND_NVIDIA_WEBGL_ARGS,
+  findLinuxGpuWebgl,
   findNvidiaWebgl,
+  findVaapiDevice,
+  type LinuxGpuWebglPlan,
   type NvidiaWebglPlan,
   DITHER_SEED,
   electronDir,
   electronLaunchArgs,
+  electronSpawnEnv,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
   gpuCapsInElectron,
@@ -62,9 +70,9 @@ import {
   type SegmentJob,
   type SegmentStats
 } from './pool.js';
-import { createSegmentWriter, type SegmentWriter } from './stream-mux.js';
+import { createSegmentWriter, resolveWriteTarget, type SegmentWriter } from './stream-mux.js';
 
-export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'vt' | 'x264';
+export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'vaapi' | 'vt' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'fx-bridge' | 'virtual-time';
 
 /** Remotion bundle options (the entry is the bundle's index.html, e.g. from `npx remotion bundle`). */
@@ -105,12 +113,53 @@ export interface PageOptions {
   click?: string[] | 'none';
 }
 
-function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined, allowStatic?: boolean, page?: PageOptions): string {
+/** Values for a HyperFrames composition's variables, like `hyperframes render --variables`. */
+export type HyperframesVariables = Record<string, unknown>;
+
+/** What the page is told about a HyperFrames project. */
+interface PageComposition { fps?: number; fonts?: string; media?: Record<string, string>; served?: 'document' | 'fragment'; effects?: boolean }
+interface PreparedComposition extends PageComposition { project: HyperframesProject | null; warnings: string[] }
+
+// A HyperFrames project names fonts, and may be served over http: read its files before the page opens.
+// Dispose the project when the render is over: the page reads its copies of remote media.
+async function prepareComposition(entry: string, seek: SeekMode | undefined, fps: number, variables?: HyperframesVariables, opts: { media?: boolean; sound?: boolean } = {}): Promise<PreparedComposition> {
+  const none: PreparedComposition = { project: null, warnings: [] };
+  if (seek !== undefined && seek !== 'auto' && seek !== 'hyperframes') return none;
+  const project = await loadHyperframesProject(entry, { variables, ...opts });
+  if (!project) return none;
+  const sheet = await hyperframesFontSheet(project.texts, { styles: project.styles, remote: project.baseUrl !== null });
+  const missing = sheet?.unavailable ?? [];
+  return {
+    project,
+    fps,
+    fonts: sheet?.file ?? (sheet?.css || undefined),
+    media: project.media,
+    served: project.served,
+    effects: usesHyperframesEffects(project.texts),
+    warnings: [...project.warnings, ...(missing.length === 0 ? [] : [
+      `seek2mp4: warning — Google Fonts could not be reached for ${missing.join(', ')}. Text in ${missing.length === 1 ? 'that font' : 'those fonts'} uses a font of this machine; connect once, or add an @font-face with a local file.`
+    ])]
+  };
+}
+
+function validateVariables(variables: unknown): void {
+  if (variables !== undefined && (variables === null || typeof variables !== 'object' || Array.isArray(variables))) {
+    throw new Error('Invalid variables: must be a JSON object of variable id to value.');
+  }
+}
+
+function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | undefined, allowStatic?: boolean, page?: PageOptions, composition?: PageComposition & { variables?: HyperframesVariables }): string {
   const mode = seek ?? 'auto';
   const payload: Record<string, unknown> = {};
   if (remotion && remotion.composition !== undefined) payload.composition = remotion.composition;
   if (remotion && remotion.props !== undefined) payload.props = remotion.props;
   if (allowStatic) payload.allowStatic = true;
+  if (composition?.variables && Object.keys(composition.variables).length > 0) payload.variables = composition.variables;
+  if (composition?.fonts) payload.fonts = composition.fonts;
+  if (composition?.media && Object.keys(composition.media).length > 0) payload.media = composition.media;
+  if (composition?.served) payload.served = composition.served;
+  if (composition?.effects) payload.effects = true;
+  if (composition?.fps) payload.fps = composition.fps;
   if (page?.element) payload.element = page.element;
   if (page?.click === 'none' || (Array.isArray(page?.click) && page.click.length > 0)) payload.click = page.click;
   if (Object.keys(payload).length === 0) return mode;
@@ -118,7 +167,7 @@ function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | un
 }
 export type BlurMode = 'subframe' | 'optical-flow';
 export type NvencPreset = 'fast' | 'balanced' | 'quality';
-export type ResolvedEncoder = 'nvenc' | 'qsv' | 'amf' | 'vt' | 'x264';
+export type ResolvedEncoder = 'nvenc' | 'qsv' | 'amf' | 'vaapi' | 'vt' | 'x264' | 'prores' | 'prores-vt' | 'vp9';
 export type AudioOption = 'none' | 'auto' | (string & {});
 
 export interface AudioTrackSummary {
@@ -129,7 +178,7 @@ export interface AudioTrackSummary {
   bytes: number;
   sourcePath?: string;
 }
-export type OutputFormat = 'mp4' | 'fmp4';
+export type OutputFormat = 'mp4' | 'fmp4' | 'mov' | 'webm';
 /**
  * Segment length in seconds, or "auto": one segment per worker for MP4 file renders
  * (max(1, ceil(duration / workers)) seconds). Live fMP4 streams keep the 2 s default with "auto".
@@ -214,6 +263,8 @@ export interface RenderOptions {
   element?: string;
   /** See PageOptions.click. */
   click?: string[] | 'none';
+  /** HyperFrames: values for the composition's variables. */
+  variables?: HyperframesVariables;
   /** Remotion bundle options: which composition to render and its input props. */
   remotion?: RemotionOptions;
   /**
@@ -237,8 +288,16 @@ export interface RenderOptions {
    * because every copy decodes its own video.
    */
   atlas?: boolean;
+  /** Preserve RGBA transparency and output ProRes 4444 (.mov) or VP9 alpha (.webm). */
+  transparent?: boolean;
+  /**
+   * CPU backend: when the page's own window.seek(t) returns exactly false ("nothing changed since the
+   * last call"), repeat the last frame instead of drawing it again. Default false, and the return
+   * value is ignored: a page that returns false by accident would stand still.
+   */
+  holdFrames?: boolean;
   encoder?: EncoderChoice;
-  /** Output container format: "mp4" (+faststart, default) or "fmp4" (fragmented streaming MP4). */
+  /** Output container format: "mp4" (+faststart, default), "fmp4" (fragmented streaming MP4), "mov" (ProRes 4444 alpha), or "webm" (VP9 alpha). */
   format?: OutputFormat;
   /** Hardware speed/quality preset: "balanced" (default), "fast" (peak FPS), or "quality". */
   preset?: NvencPreset;
@@ -308,10 +367,15 @@ export interface RendererOptions {
   allowStatic?: boolean;
   element?: string;
   click?: string[] | 'none';
+  /** HyperFrames: values for the composition's variables. */
+  variables?: HyperframesVariables;
   remotion?: RemotionOptions;
   graphite?: boolean;
   compositeTransforms?: boolean;
   atlas?: boolean;
+  transparent?: boolean;
+  /** See RenderOptions.holdFrames. */
+  holdFrames?: boolean;
   encoder?: EncoderChoice;
   preset?: NvencPreset;
   qp?: number;
@@ -333,6 +397,8 @@ export interface RendererJobOptions {
   allowStatic?: boolean;
   element?: string;
   click?: string[] | 'none';
+  /** HyperFrames: values for the composition's variables. */
+  variables?: HyperframesVariables;
   remotion?: RemotionOptions;
   audio?: AudioOption;
   loadTimeout?: number;
@@ -340,7 +406,7 @@ export interface RendererJobOptions {
   signal?: AbortSignal;
 }
 
-export type RenderStreamOptions = Omit<RenderOptions, 'output' | 'format'> & { chunkFrames?: number };
+export type RenderStreamOptions = Omit<RenderOptions, 'output' | 'format' | 'transparent'> & { chunkFrames?: number };
 
 export interface RenderStreamHandle {
   /** Live Fragmented MP4 (fMP4) byte stream emitting fragments in real time as GPU segments complete. */
@@ -374,6 +440,37 @@ function validatePageOptions(opts: PageOptions & { atlas?: boolean }): void {
   if (opts.atlas && (opts.element || Array.isArray(opts.click))) {
     throw new Error('--element and --click do not work with --atlas.');
   }
+}
+
+const VALID_OUTPUT_FORMATS = new Set<string>(['mp4', 'fmp4', 'mov', 'webm']);
+
+export function resolveOutputFormat(
+  output: string,
+  format: OutputFormat | undefined,
+  transparent: boolean | undefined
+): OutputFormat {
+  if (format !== undefined && !VALID_OUTPUT_FORMATS.has(format)) {
+    throw new Error(`Invalid format (${String(format)}): must be "mp4", "fmp4", "mov", or "webm".`);
+  }
+  const extMatch = /\.(mp4|mov|webm)$/i.exec(output);
+  const ext = extMatch ? extMatch[1].toLowerCase() : null;
+  if (transparent) {
+    if (format === 'mp4' || format === 'fmp4') {
+      throw new Error(`Transparent output (--transparent) requires format "mov" (ProRes 4444) or "webm" (VP9 alpha), not "${format}".`);
+    }
+    const resolved: OutputFormat = format ?? (ext === 'webm' ? 'webm' : 'mov');
+    if (ext && ext !== resolved) {
+      if (ext === 'mp4') {
+        throw new Error('Transparent output (--transparent) cannot use an .mp4 container (H.264 has no alpha). Use a .mov (ProRes 4444) or .webm (VP9 alpha) output path.');
+      }
+      throw new Error(`Output extension ".${ext}" does not match format "${resolved}". Use a .${resolved} output path or pass --format ${ext}.`);
+    }
+    return resolved;
+  }
+  if (format === 'mov' || format === 'webm') {
+    throw new Error(`Format "${format}" requires --transparent (transparent: true).`);
+  }
+  return format ?? 'mp4';
 }
 
 function validateOptions(opts: RenderOptions): void {
@@ -413,6 +510,7 @@ function validateOptions(opts: RenderOptions): void {
     throw new Error(`Invalid seek mode (${seekMode}): must be "auto", "custom", "media", "remotion", "hyperframes", "fx-bridge", or "virtual-time".`);
   }
   validateRemotionOptions(opts.remotion, seekMode);
+  validateVariables(opts.variables);
   const blurMode = opts.blurMode ?? 'subframe';
   if (blurMode !== 'subframe' && blurMode !== 'optical-flow') {
     throw new Error(`Invalid blurMode (${blurMode}): must be "subframe" or "optical-flow".`);
@@ -420,16 +518,34 @@ function validateOptions(opts: RenderOptions): void {
   if (blurMode === 'optical-flow' && opts.subframes !== undefined && opts.subframes > 1) {
     throw new Error('Cannot combine blurMode "optical-flow" (--nvof) with subframes > 1: NVOF synthesizes motion blur from 1 capture per frame using --shutter.');
   }
-  if ((opts as any).format !== undefined && !['mp4', 'fmp4'].includes((opts as any).format)) {
-    throw new Error(`Invalid format (${String((opts as any).format)}): must be "mp4" or "fmp4".`);
+  if ((opts as any).format !== undefined && !['mp4', 'fmp4', 'mov', 'webm'].includes((opts as any).format)) {
+    throw new Error(`Invalid format (${String((opts as any).format)}): must be "mp4", "fmp4", "mov", or "webm".`);
+  }
+  const transparent = Boolean(opts.transparent);
+  if (transparent) {
+    resolveOutputFormat(opts.output, opts.format, true);
+    if (blurMode === 'optical-flow') {
+      throw new Error('Cannot combine --transparent with blurMode "optical-flow" (--nvof). Use --subframes N for motion blur with alpha.');
+    }
+    if (opts.atlas) {
+      throw new Error('Cannot combine --transparent with --atlas.');
+    }
+  } else if (opts.format === 'mov' || opts.format === 'webm') {
+    throw new Error(`Format "${opts.format}" is for transparent alpha output; pass --transparent (or use format "mp4" / "fmp4" for opaque H.264).`);
   }
   const preset = opts.preset ?? 'balanced';
   if (preset !== 'fast' && preset !== 'balanced' && preset !== 'quality') {
     throw new Error(`Invalid preset (${preset}): must be "fast", "balanced", or "quality".`);
   }
   const enc = opts.encoder ?? 'auto';
-  if (enc !== 'auto' && enc !== 'nvenc' && enc !== 'qsv' && enc !== 'amf' && enc !== 'vt' && enc !== 'x264') {
-    throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", "qsv", "amf", "vt", or "x264".`);
+  if (enc !== 'auto' && enc !== 'nvenc' && enc !== 'qsv' && enc !== 'amf' && enc !== 'vaapi' && enc !== 'vt' && enc !== 'x264') {
+    throw new Error(`Invalid encoder (${enc}): must be "auto", "nvenc", "qsv", "amf", "vaapi", "vt", or "x264".`);
+  }
+  if (transparent && enc !== 'auto') {
+    const resolvedFmt = resolveOutputFormat(opts.output, opts.format, true);
+    if (!(resolvedFmt === 'mov' && enc === 'vt')) {
+      throw new Error(`Encoder "${enc}" does not support --transparent alpha output (omit --encoder for auto ProRes 4444 / VP9 alpha).`);
+    }
   }
   if (opts.audio !== undefined && (typeof opts.audio !== 'string' || !opts.audio.trim())) {
     throw new Error('Invalid audio option: expected "none", "auto", or a path to an audio/MP4 file.');
@@ -536,7 +652,7 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
     parentPid: process.pid
   }));
   const proc = spawn(resolveElectronBinary(), [...electronLaunchArgs(backend), path.join(electronDir(), 'worker.cjs')], {
-    env: { ...process.env, SEEK2MP4_CFG: cfgPath },
+    env: electronSpawnEnv({ SEEK2MP4_CFG: cfgPath }),
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     ...spawnGroupOptions()
@@ -727,8 +843,9 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
     // Leave a core for libx264 only when it runs on the CPU. A hardware encoder through ffmpeg
     // (h264_nvenc on a Colab/cloud NVIDIA GPU, QSV, AMF) frees it: simulated on 2 cores with a
     // near-free encoder, 2 workers beat 1 by ~1.3x (5.7-6.5 s vs 7.8-8.2 s, 6 s 1080x1920@60).
-    const reserveForX264 = input.encoder === 'x264' && (input.subframes ?? 1) <= 1;
-    let w = reserveForX264 ? logical - 1 : logical;
+    const reserveForCpuEnc = (input.encoder === 'x264' || input.encoder === 'prores' || input.encoder === 'vp9')
+      && (input.subframes ?? 1) <= 1;
+    let w = reserveForCpuEnc ? logical - 1 : logical;
     w = Math.max(1, Math.min(8, w));
     if (typeof input.segments === 'number' && input.segments > 0) w = Math.min(w, input.segments);
     return w;
@@ -936,12 +1053,61 @@ export function probeVt(ffmpegBin: string): boolean {
   }
 }
 
+export function probeVaapi(ffmpegBin: string, device?: string | null): boolean {
+  const dev = device === undefined ? findVaapiDevice() : device;
+  if (!dev) return false;
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-v', 'error', '-vaapi_device', dev,
+        '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30:d=0.04',
+        '-frames:v', '1', '-vf', 'format=nv12,hwupload', '-c:v', 'h264_vaapi',
+        '-rc_mode', 'CQP', '-qp', '18', '-bf', '0', '-f', 'null', '-'
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 10000 }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function probeProresVideotoolbox(ffmpegBin: string): boolean {
+  if (process.platform !== 'darwin') return false;
+  const tmpFile = path.join(os.tmpdir(), `seek2mp4-prvt-${process.pid}-${crypto.randomBytes(4).toString('hex')}.mov`);
+  try {
+    execFileSync(
+      ffmpegBin,
+      [
+        '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red@0.5:s=64x64:r=30:d=0.04,format=bgra',
+        '-frames:v', '1', '-vf', 'scale=out_color_matrix=bt709:out_range=tv',
+        '-c:v', 'prores_videotoolbox', '-profile:v', '4', '-pix_fmt', 'ayuv64le',
+        '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+        tmpFile
+      ],
+      { stdio: 'ignore', windowsHide: true, timeout: 10000 }
+    );
+    const decoded = execFileSync(
+      ffmpegBin,
+      ['-v', 'error', '-i', tmpFile, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'bgra', 'pipe:1'],
+      { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 10000 }
+    );
+    return decoded.length >= 4 && decoded[2] >= 245 && decoded[3] > 20 && decoded[3] < 235;
+  } catch {
+    return false;
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+}
+
 export interface EncoderProbes {
   hasNativeNvenc: () => boolean;
   /** Encoder the native engine drives through Media Foundation (see nativeMfEncoder), if any. */
   nativeMf?: () => 'qsv' | 'amf' | null;
   probeNvenc: () => boolean;
   probeQsv: () => boolean;
+  probeVaapi?: () => boolean;
   probeAmf: () => boolean;
   probeVt?: () => boolean;
 }
@@ -951,6 +1117,8 @@ export interface EncoderProbes {
  *   auto: native NVENC -> native Media Foundation (Intel QuickSync, AMD) -> ffmpeg h264_nvenc ->
  *   Intel QuickSync (h264_qsv) -> AMD AMF (h264_amf) -> libx264.
  * The native encoders come first because they need no ffmpeg.
+ * Linux VA-API (`vaapi`) and macOS VideoToolbox (`vt`) are opt-in for opaque H.264 so `auto` stays
+ * byte-repeatable on `libx264`.
  */
 export function resolveEncoderChoice(
   choice: EncoderChoice,
@@ -976,6 +1144,12 @@ export function resolveEncoderChoice(
     }
     return { encoder: 'qsv' };
   }
+  if (choice === 'vaapi') {
+    if (!probes.probeVaapi?.()) {
+      throw new Error('Encoder "vaapi" (h264_vaapi) is unavailable on this machine (requires Linux with /dev/dri/renderD* and VA-API driver).');
+    }
+    return { encoder: 'vaapi' };
+  }
   if (choice === 'amf') {
     if (probes.nativeMf?.() === 'amf') return { encoder: 'amf' };
     if (!probes.probeAmf()) {
@@ -999,18 +1173,66 @@ export function buildFfmpegArgs(
   crf: number,
   outputPath: string,
   preset: NvencPreset = 'balanced',
-  backend: Backend = resolveBackend()
+  backend: Backend = resolveBackend(),
+  vaapiDevice?: string
 ): string[] {
+  if (encoder === 'prores' || encoder === 'prores-vt' || encoder === 'vp9') {
+    const alphaInput = [
+      ffmpegBin,
+      '-v', 'error', '-y',
+      '-f', 'rawvideo', '-pix_fmt', 'bgra',
+      '-s:v', `${width}x${height}`, '-r', String(fps),
+      '-i', 'pipe:0'
+    ];
+    const bt709Scale = ['-vf', 'scale=out_color_matrix=bt709:out_range=tv'];
+    const colorTags = [
+      '-colorspace', 'bt709', '-color_primaries', 'bt709',
+      '-color_trc', 'bt709', '-color_range', 'tv'
+    ];
+    if (encoder === 'prores-vt') {
+      return [
+        ...alphaInput,
+        ...bt709Scale,
+        '-c:v', 'prores_videotoolbox', '-profile:v', '4',
+        '-pix_fmt', 'ayuv64le',
+        ...colorTags, '-movflags', '+faststart', outputPath
+      ];
+    }
+    if (encoder === 'prores') {
+      return [
+        ...alphaInput,
+        ...bt709Scale,
+        '-c:v', 'prores_ks', '-profile:v', '4', '-alpha_bits', '16', '-vendor', 'apl0',
+        '-pix_fmt', 'yuva444p10le', '-threads', '3',
+        ...colorTags, '-movflags', '+faststart', outputPath
+      ];
+    }
+    const vp9CpuUsed = preset === 'fast' ? '6' : preset === 'quality' ? '2' : '4';
+    const vp9Deadline = preset === 'fast' ? 'realtime' : 'good';
+    return [
+      ...alphaInput,
+      ...bt709Scale,
+      '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p',
+      '-crf', String(crf), '-b:v', '0',
+      '-deadline', vp9Deadline, '-cpu-used', vp9CpuUsed,
+      '-row-mt', '1', '-threads', '3', '-auto-alt-ref', '0',
+      ...colorTags, outputPath
+    ];
+  }
+
+  const vaapiDev = encoder === 'vaapi' ? (vaapiDevice || findVaapiDevice() || '/dev/dri/renderD128') : '';
   const inputArgs = [
     ffmpegBin,
-    '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
+    '-v', 'error', '-y',
+    ...(vaapiDev ? ['-vaapi_device', vaapiDev] : []),
+    '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
     '-s:v', `${width}x${height}`, '-r', String(fps),
     '-color_range', 'tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
     '-i', 'pipe:0'
   ];
 
   let codecArgs: string[];
-  let outPixFmt = 'yuv420p';
+  let outPixFmt: string | null = 'yuv420p';
   if (encoder === 'nvenc') {
     codecArgs = [
       '-c:v', 'h264_nvenc',
@@ -1025,6 +1247,13 @@ export function buildFfmpegArgs(
       '-global_quality', String(qp), '-look_ahead', '0', '-bf', '0'
     ];
     outPixFmt = 'nv12';
+  } else if (encoder === 'vaapi') {
+    codecArgs = [
+      '-vf', 'format=nv12,hwupload',
+      '-c:v', 'h264_vaapi',
+      '-rc_mode', 'CQP', '-qp', String(qp), '-bf', '0'
+    ];
+    outPixFmt = null;
   } else if (encoder === 'amf') {
     const amfQuality = preset === 'fast' ? 'speed' : preset === 'quality' ? 'quality' : 'balanced';
     codecArgs = [
@@ -1068,21 +1297,28 @@ export function buildFfmpegArgs(
     : ['-movflags', '+faststart'];
   return [
     ...inputArgs, ...codecArgs,
-    '-pix_fmt', outPixFmt, '-colorspace', 'bt709', '-color_primaries', 'bt709',
+    ...(outPixFmt ? ['-pix_fmt', outPixFmt] : []),
+    '-colorspace', 'bt709', '-color_primaries', 'bt709',
     '-color_trc', 'bt709', '-color_range', 'tv', ...containerArgs, outputPath
   ];
 }
 
-function summarizeAudioTrack(track: ExtractedAudioTrack | null): AudioTrackSummary | undefined {
+function summarizeAudioTrack(track: ExtractedAudioTrack | null, format: OutputFormat = 'mp4'): AudioTrackSummary | undefined {
   if (!track) return undefined;
   return {
-    codec: track.codec, sampleRate: track.sampleRate, channels: track.channels,
+    codec: format === 'webm' ? 'opus' : track.codec,
+    sampleRate: track.sampleRate, channels: track.channels,
     samples: track.sampleSizes.length, bytes: track.mdat.length,
     ...(track.sourcePath ? { sourcePath: track.sourcePath } : {})
   };
 }
 
 export interface ResolveAudioOptions {
+  /** The entry's HyperFrames project and variables, already read. */
+  project?: HyperframesProject | null;
+  variables?: HyperframesVariables;
+  /** How the page is opened, for a mix that has to ask its scripts. */
+  page?: { url: string; seekMode: string; width: number; height: number; fps: number };
   ffmpegPath?: string;
   tmpDir?: string;
   warnings?: string[];
@@ -1099,8 +1335,9 @@ function tryFindFfmpegForAudio(explicitPath?: string): string | null {
   }
 }
 
-function transcodeAudioFileToTrack(
-  absPath: string,
+function encodeAudioTrack(
+  inputArgs: string[],
+  what: string,
   durationSec: number,
   ffmpegBin: string,
   opts?: ResolveAudioOptions
@@ -1110,8 +1347,7 @@ function transcodeAudioFileToTrack(
   const tmpM4a = path.join(dir, `seek2mp4-audio-${process.pid}-${crypto.randomBytes(6).toString('hex')}.m4a`);
   const args = [
     '-nostdin', '-v', 'error', '-y',
-    '-i', absPath,
-    '-vn',
+    ...inputArgs,
     '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '160k',
     ...(Number.isFinite(durationSec) && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : []),
     '-movflags', '+faststart',
@@ -1123,18 +1359,105 @@ function transcodeAudioFileToTrack(
     try { fs.unlinkSync(tmpM4a); } catch {}
     const stderr = (err as { stderr?: Buffer | string })?.stderr;
     const detail = stderr ? String(stderr).trim() : (err instanceof Error ? err.message : String(err));
-    throw new Error(`Failed to transcode audio file "${absPath}" to AAC via ffmpeg: ${detail || 'unknown error'}`);
+    throw new Error(`Failed to transcode ${what} to AAC via ffmpeg: ${detail || 'unknown error'}`);
   }
   const track = extractMp4AudioTrack(tmpM4a, durationSec);
   if (!track) {
     try { fs.unlinkSync(tmpM4a); } catch {}
-    throw new Error(`Transcoded audio file "${absPath}" did not produce a supported AAC audio track.`);
+    throw new Error(`Transcoded ${what} did not produce a supported AAC audio track.`);
   }
   if (opts?.tmpDir || opts?.tempFiles) {
     opts.tempFiles?.push(tmpM4a);
   } else {
     try { fs.unlinkSync(tmpM4a); } catch {}
   }
+  return track;
+}
+
+/** The entry's path and text when it is a HyperFrames composition. */
+function readHyperframesEntry(entry: string, project?: HyperframesProject | null): { htmlPath: string; html: string } | null {
+  if (project) return project;
+  if (/^https?:\/\//i.test(entry)) return null;
+  try {
+    const htmlPath = /^file:\/\//i.test(entry) ? fileURLToPath(entry.split(/[?#]/)[0]) : path.resolve(entry);
+    const html = fs.readFileSync(htmlPath, 'utf8');
+    return isHyperframesHtml(html) ? { htmlPath, html } : null;
+  } catch {
+    return null;
+  }
+}
+
+const MIXER_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** Runs electron/hf-audio.cjs; returns the ffmpeg arguments that read its result. */
+function runHyperframesMixer(
+  plan: AudioPlan, totalSec: number, dir: string, ffmpeg: string, browser: boolean,
+  page: ResolveAudioOptions['page'], warn: (msg: string) => void
+): string[] {
+  const out = path.join(dir, 'mix.f32');
+  const job = path.join(dir, 'job.json');
+  fs.writeFileSync(job, JSON.stringify({ ...plan, totalSec, dir, out, ffmpeg, page }));
+  const script = path.join(electronDir(), 'hf-audio.cjs');
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // process.execPath is Electron itself when an Electron app renders with seek2mp4.
+  if (browser) delete env.ELECTRON_RUN_AS_NODE; else env.ELECTRON_RUN_AS_NODE = '1';
+  const r = spawnSync(
+    browser ? resolveElectronBinary() : process.execPath, [...(browser ? electronLaunchArgs(resolveBackend()) : []), script, job],
+    { encoding: 'utf8', windowsHide: true, env, timeout: MIXER_TIMEOUT_MS, stdio: ['ignore', 'ignore', 'pipe'], maxBuffer: 1 << 26 }
+  );
+  // Chromium writes to stderr too.
+  const said = String(r.stderr ?? '').split(/\r?\n/).filter((l) => l.startsWith('hf-audio: ')).map((l) => l.slice(10));
+  if (r.status !== 0) {
+    throw new Error(`The audio of this HyperFrames composition could not be mixed: ${said.pop() ?? r.error?.message ?? `the mixer exited with ${r.status ?? r.signal}`}`);
+  }
+  for (const line of said) warn(line);
+  return ['-f', 'f32le', '-ar', '48000', '-ac', '2', '-i', out, '-map', '0:a:0'];
+}
+
+// The clips of a HyperFrames composition as one AAC track. undefined: it has none, so the plain
+// --audio auto scan applies.
+function mixHyperframesAudio(
+  htmlPath: string,
+  durationSec: number,
+  cache?: Map<string, ExtractedAudioTrack>,
+  opts?: ResolveAudioOptions
+): ExtractedAudioTrack | null | undefined {
+  const warn = (msg: string) => opts?.warnings?.push(`seek2mp4: warning — --audio auto: ${msg}`);
+  const planOpts = { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media };
+  const ff = tryFindFfmpegForAudio(opts?.ffmpegPath);
+  if (!ff) {
+    const assumed = planHyperframesAudio(htmlPath, durationSec, () => ({ duration: null, hasAudio: true }), planOpts);
+    if (assumed.clips.length === 0) return undefined;
+    warn('mixing the audio clips of a HyperFrames composition needs ffmpeg (not found); output will have no audio.');
+    return null;
+  }
+  const probed = new Map<string, MediaInfo>();
+  const probe = (file: string): MediaInfo => {
+    if (!probed.has(file)) probed.set(file, probeMedia(ff, file));
+    return probed.get(file)!;
+  };
+  const plan = planHyperframesAudio(htmlPath, durationSec, probe, planOpts);
+  for (const w of plan.warnings) warn(w);
+  if (plan.clips.length === 0) return undefined;
+  const texts = opts?.project?.texts ?? [];
+  const mixer = mixerFor(plan, texts);
+  const key = `hyperframes|${durationSec}|` + JSON.stringify([plan.groups, plan.master, mixer === 'electron' ? [texts, opts?.variables] : 0, plan.clips.map((c) => {
+    if (/^https?:/i.test(c.file)) return [c];
+    const st = fs.statSync(c.file);
+    return [c, st.mtimeMs, st.size];
+  })]);
+  const cached = cache?.get(key);
+  if (cached) return cached;
+  const what = `the ${plan.clips.length} audio clips of "${htmlPath}"`;
+  const dir = mixer === 'ffmpeg' ? null : fs.mkdtempSync(path.join(opts?.tmpDir || os.tmpdir(), 'seek2mp4-mix-'));
+  let track: ExtractedAudioTrack;
+  try {
+    const input = dir ? runHyperframesMixer(plan, durationSec, dir, ff, mixer === 'electron', texts.some(scriptsVolume) ? opts?.page : undefined, warn) : mixArgs(plan, durationSec);
+    track = encodeAudioTrack(input, what, durationSec, ff, opts);
+  } finally {
+    if (dir) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* Chromium may still hold a file; the system's temp cleanup gets it */ } }
+  }
+  cache?.set(key, track);
   return track;
 }
 
@@ -1145,7 +1468,19 @@ export function resolveAudioTrackForEntry(
   cache?: Map<string, ExtractedAudioTrack>,
   opts?: ResolveAudioOptions
 ): ExtractedAudioTrack | null {
-  if (!audio || audio === 'none') return null;
+  if (audio === 'none') return null;
+  if (!audio) {
+    const hf = opts?.warnings ? readHyperframesEntry(entry, opts?.project) : null;
+    if (hf) {
+      const { clips } = planHyperframesAudio(hf.htmlPath, durationSec, () => ({ duration: null, hasAudio: true }), { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media });
+      // A <video> may have no sound of its own; only <audio> clips are certainly missed.
+      const count = clips.filter((c) => c.isAudio && c.volume > 0).length;
+      if (count > 0) {
+        opts!.warnings!.push(`seek2mp4: warning — this HyperFrames composition has ${count} audio clip${count === 1 ? '' : 's'}, and the output has no sound. Pass --audio auto to mix them, or --audio none to hide this warning.`);
+      }
+    }
+    return null;
+  }
   // Round 18 (A5): reuse extracted audio track in warm renderer when file mtime/size/duration are unchanged.
   const cacheKeyFor = (absPath: string): string | null => {
     if (!cache) return null;
@@ -1178,7 +1513,7 @@ export function resolveAudioTrackForEntry(
       };
     }
     try {
-      const transcoded = transcodeAudioFileToTrack(absPath, durationSec, ff, opts);
+      const transcoded = encodeAudioTrack(['-i', absPath, '-vn'], `audio file "${absPath}"`, durationSec, ff, opts);
       if (key && cache) cache.set(key, transcoded);
       return { track: transcoded };
     } catch (err) {
@@ -1186,6 +1521,10 @@ export function resolveAudioTrackForEntry(
     }
   };
   if (audio === 'auto') {
+    const hf = readHyperframesEntry(entry, opts?.project);
+    const mixed = hf ? mixHyperframesAudio(hf.htmlPath, durationSec, cache, opts) : undefined;
+    if (mixed !== undefined) return mixed;
+    if (hf && opts?.project?.baseUrl) return null; // its files were read: it has no sound
     let htmlPath: string | null = null;
     if (/^file:\/\//i.test(entry)) {
       try { htmlPath = fileURLToPath(entry); } catch { htmlPath = null; }
@@ -1256,8 +1595,12 @@ export function resolveAudioTrackForEntry(
     );
   }
   const key = cacheKeyFor(abs);
-  if (key && cache && cache.has(key)) return cache.get(key)!;
-  const transcoded = transcodeAudioFileToTrack(abs, durationSec, ff, opts);
+  if (key && cache && cache.has(key)) {
+    const cached = cache.get(key)!;
+    if (!cached.sourcePath || fs.existsSync(cached.sourcePath)) return cached;
+    cache.delete(key);
+  }
+  const transcoded = encodeAudioTrack(['-i', abs, '-vn'], `audio file "${abs}"`, durationSec, ff, opts);
   if (key && cache) cache.set(key, transcoded);
   return transcoded;
 }
@@ -1332,6 +1675,35 @@ async function concatRawH264ToMp4(
   });
 }
 
+// Extensions ffmpeg itself maps to a container that holds H.264; anything else gets MP4.
+const FFMPEG_NAMES_CONTAINER = /\.(mp4|m4v|mov|mkv|ts|3gp)$/i;
+
+/** Runs write() on a temporary file beside outputPath and renames it over outputPath when that worked. */
+async function writeThenReplace(outputPath: string, write: (file: string) => void | Promise<void>): Promise<void> {
+  fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
+  const target = resolveWriteTarget(outputPath, path.extname(outputPath));
+  try {
+    await write(target.writePath);
+    if (target.finalPath) {
+      if (target.mode !== undefined) fs.chmodSync(target.writePath, target.mode);
+      fs.renameSync(target.writePath, target.finalPath);
+    }
+  } catch (err) {
+    if (target.finalPath) { try { fs.unlinkSync(target.writePath); } catch {} }
+    throw err;
+  }
+}
+
+/** Fails before the render, not after it, when ffmpeg lacks an encoder that WebM output needs. */
+function assertWebmEncoders(ffmpegBin: string, audio: AudioOption | undefined): void {
+  for (const name of ['libvpx-vp9', ...(audio && audio !== 'none' ? ['libopus'] : [])]) {
+    const r = spawnSync(ffmpegBin, ['-hide_banner', '-h', `encoder=${name}`], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    if (!`${r.stdout}`.includes(`Encoder ${name}`)) {
+      throw new Error(`WebM output needs an ffmpeg with ${name}, and this one does not have it: ${ffmpegBin}. Use a full ffmpeg build, or a .mov output path.`);
+    }
+  }
+}
+
 async function concatSegments(
   ffmpegBin: string,
   segments: SegmentJob[],
@@ -1341,10 +1713,10 @@ async function concatSegments(
   fps: number,
   audioSourcePath?: string,
   durationSec?: number,
-  bt709Vui = false
+  bt709Vui = false,
+  format: OutputFormat = 'mp4'
 ): Promise<void> {
-  fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
-  const allRawH264 = segments.length > 0 && segments.every((s, idx) => Boolean(segmentStats[idx]?.rawH264 && s.rawH264Path));
+  const allRawH264 = format === 'mp4' && segments.length > 0 && segments.every((s, idx) => Boolean(segmentStats[idx]?.rawH264 && s.rawH264Path));
   if (allRawH264) {
     await concatRawH264ToMp4(ffmpegBin, segments.map((s) => s.rawH264Path!), outputPath, fps, audioSourcePath, durationSec, bt709Vui);
     return;
@@ -1357,9 +1729,14 @@ async function concatSegments(
     }
     segmentPaths.push(s.outputPath);
   }
+  const faststartArgs = format === 'webm' ? [] : ['-movflags', '+faststart'];
+  const containerArgs = format === 'webm'
+    ? ['-metadata:s:v:0', 'alpha_mode=1', '-f', 'webm']
+    : (format === 'mov' ? ['-f', 'mov'] : (FFMPEG_NAMES_CONTAINER.test(outputPath) ? [] : ['-f', 'mp4']));
+  const audioCodecArgs = format === 'webm' ? ['-c:a', 'libopus', '-b:a', '160k'] : ['-c:a', 'copy'];
   const audioMuxArgs = audioSourcePath
     ? [
-        '-i', audioSourcePath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'copy',
+        '-i', audioSourcePath, '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', ...audioCodecArgs,
         ...(durationSec && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : ['-shortest'])
       ]
     : ['-c', 'copy'];
@@ -1370,7 +1747,7 @@ async function concatSegments(
     }
     execFileSync(
       ffmpegBin,
-      ['-v', 'error', '-y', '-i', segmentPaths[0], ...audioMuxArgs, '-movflags', '+faststart', outputPath],
+      ['-v', 'error', '-y', '-i', segmentPaths[0], ...audioMuxArgs, ...faststartArgs, ...containerArgs, outputPath],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
     );
     return;
@@ -1380,7 +1757,7 @@ async function concatSegments(
   fs.writeFileSync(listPath, lines.join('\n') + '\n', 'utf8');
   execFileSync(
     ffmpegBin,
-    ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, ...audioMuxArgs, '-movflags', '+faststart', outputPath],
+    ['-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, ...audioMuxArgs, ...faststartArgs, ...containerArgs, outputPath],
     { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
   );
 }
@@ -1672,7 +2049,9 @@ function buildSegments(params: {
   streamSegments?: boolean;
   /** The native engine encodes (Direct NVENC or Media Foundation); default: encoder === 'nvenc'. */
   directEncode?: boolean;
+  format?: OutputFormat;
 }): { totalFrames: number; segments: SegmentJob[] } {
+  const segExt = params.format === 'mov' ? 'mov' : params.format === 'webm' ? 'webm' : 'mp4';
   const totalFrames = Math.max(1, Math.round(params.duration * params.fps));
   const segFramesTarget = Math.max(1, Math.round(params.segmentSeconds * params.fps));
   const frameCounts = params.autoWorkers
@@ -1696,7 +2075,7 @@ function buildSegments(params: {
         times.push(...shutterTimes(params.duration, fromT, f, params.fps, params.subframes, params.shutter));
       }
     }
-    const segOut = path.join(params.tmpDir, `seg-${String(segIdx).padStart(4, '0')}.mp4`);
+    const segOut = path.join(params.tmpDir, `seg-${String(segIdx).padStart(4, '0')}.${segExt}`);
     const segH264 = (params.directEncode ?? params.encoder === 'nvenc') && !params.useMemoryMux
       ? path.join(params.tmpDir, `seg-${String(segIdx).padStart(4, '0')}.h264`)
       : undefined;
@@ -1731,10 +2110,12 @@ async function muxOutput(params: {
   ffmpegPathOpt?: string;
   /** Raw H.264 from a Media Foundation encoder: add the BT.709 colour description to the SPS. */
   bt709Vui?: boolean;
+  format?: OutputFormat;
 }): Promise<{ muxer: ResolvedMuxer; muxMs: number; outputBytes: number }> {
   const tMux = performance.now();
   fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
-  const allInMemoryAvcc = params.segments.length > 0
+  const allInMemoryAvcc = (params.format ?? 'mp4') === 'mp4'
+    && params.segments.length > 0
     && params.avccSegments.length === params.segments.length
     && params.avccSegments.every((s) => Boolean(s && s.sps.length > 0 && s.pps.length > 0 && s.sampleSizes.length > 0));
   if (allInMemoryAvcc) {
@@ -1746,10 +2127,10 @@ async function muxOutput(params: {
     return { muxer: 'native-mp4', muxMs: Math.round(performance.now() - tMux), outputBytes };
   }
   const ff = params.ffmpegBin || resolveFfmpeg(params.ffmpegPathOpt);
-  await concatSegments(
-    ff, params.segments, params.segmentStats, params.outputPath, params.tmpDir, params.fps,
-    params.audioTrack?.sourcePath, params.durationSec, params.bt709Vui
-  );
+  await writeThenReplace(params.outputPath, (file) => concatSegments(
+    ff, params.segments, params.segmentStats, file, params.tmpDir, params.fps,
+    params.audioTrack?.sourcePath, params.durationSec, params.bt709Vui, params.format ?? 'mp4'
+  ));
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
@@ -1778,6 +2159,8 @@ function resolveRuntimeConfig(opts: {
   blurMode?: BlurMode;
   workers?: number;
   encoder?: EncoderChoice;
+  transparent?: boolean;
+  format?: OutputFormat;
   preset?: NvencPreset;
   qp?: number;
   crf?: number;
@@ -1786,6 +2169,12 @@ function resolveRuntimeConfig(opts: {
   durationSec?: number;
   liveGpuProbe?: boolean;
 }) {
+  const transparent = Boolean(opts.transparent);
+  const defaultBackend = resolveBackend();
+  const backend: Backend = transparent ? 'cpu' : defaultBackend;
+  if (transparent && defaultBackend === 'gpu') {
+    process.stderr.write('seek2mp4: --transparent uses the CPU capture backend to preserve straight RGBA alpha.\n');
+  }
   const blurMode: BlurMode = opts.blurMode ?? 'subframe';
   const subframes = blurMode === 'optical-flow' ? 1 : (opts.subframes ?? 1);
   const shutter = opts.shutter ?? 0.5;
@@ -1813,27 +2202,43 @@ function resolveRuntimeConfig(opts: {
     return ffmpegBin;
   };
   // Setup already trial-encoded with each hardware encoder; reuse that answer while the ffmpeg binary
-  // and GPU driver are unchanged instead of three sequential ffmpeg launches per render.
+  // and GPU driver are unchanged instead of sequential ffmpeg launches per render.
   let cachedProbe: ReturnType<typeof readCachedEncoderProbe> | undefined;
   const probeCache = () => (cachedProbe === undefined ? (cachedProbe = readCachedEncoderProbe(ensureFfmpeg())) : cachedProbe);
-  const resolvedEnc = resolveEncoderChoice(encChoice, {
-    hasNativeNvenc: () => hasNativeNvencFast(gpuCaps),
-    nativeMf: () => nativeMfEncoder(gpuCaps),
-    probeNvenc: () => probeCache()?.nvenc ?? probeNvenc(ensureFfmpeg()),
-    probeQsv: () => probeCache()?.qsv ?? probeQsv(ensureFfmpeg()),
-    probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg()),
-    probeVt: () => {
-      const vt = nativeVtStatus(opts.width, opts.height);
-      if (!vt.ok) throw new Error(`Encoder "vt" (Apple VideoToolbox) is unavailable: ${vt.reason}.`);
-      return true;
+  let encoder: ResolvedEncoder;
+  if (transparent) {
+    ensureFfmpeg();
+    if (opts.format === 'webm') {
+      encoder = 'vp9';
+    } else {
+      // A "yes" from setup is tried again: the hardware encoder can be gone since, and every segment would fail.
+      const hasPrVt = probeCache()?.proresVt !== false && probeProresVideotoolbox(ffmpegBin);
+      if (encChoice === 'vt' && !hasPrVt) {
+        throw new Error('Encoder "vt" (prores_videotoolbox with alpha) is unavailable on this machine.');
+      }
+      encoder = hasPrVt ? 'prores-vt' : 'prores';
     }
-  });
-  if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
-  const encoder: ResolvedEncoder = resolvedEnc.encoder;
+  } else {
+    const resolvedEnc = resolveEncoderChoice(encChoice, {
+      hasNativeNvenc: () => hasNativeNvencFast(gpuCaps),
+      nativeMf: () => nativeMfEncoder(gpuCaps),
+      probeNvenc: () => probeCache()?.nvenc ?? probeNvenc(ensureFfmpeg()),
+      probeQsv: () => probeCache()?.qsv ?? probeQsv(ensureFfmpeg()),
+      probeVaapi: () => probeCache()?.vaapi ?? probeVaapi(ensureFfmpeg()),
+      probeAmf: () => probeCache()?.amf ?? probeAmf(ensureFfmpeg()),
+      probeVt: () => {
+        const vt = nativeVtStatus(opts.width, opts.height);
+        if (!vt.ok) throw new Error(`Encoder "vt" (Apple VideoToolbox) is unavailable: ${vt.reason}.`);
+        return true;
+      }
+    });
+    if (resolvedEnc.fallbackNote) process.stderr.write(resolvedEnc.fallbackNote + '\n');
+    encoder = resolvedEnc.encoder;
+  }
   const qp = opts.qp ?? defaultQpFor(encoder);
 
   const estFrames = opts.estimatedFrames ?? Math.round(opts.fps * 15);
-  const canMemoryMux = shouldUseMemoryMux(encoder, opts.width, opts.height, estFrames, gpuCaps);
+  const canMemoryMux = !transparent && shouldUseMemoryMux(encoder, opts.width, opts.height, estFrames, gpuCaps);
   if (!canMemoryMux && !ffmpegBin) {
     ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
   }
@@ -1846,12 +2251,12 @@ function resolveRuntimeConfig(opts: {
     nvencEngines: detectedNvencEngines,
     encoder,
     durationSec: opts.durationSec,
-    backend: resolveBackend(),
+    backend,
     subframes
   });
   const requestedWorkers = opts.workers ?? defaultWorkers;
 
-  return { blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, gpuCaps, usedCachedGpuCaps };
+  return { backend, transparent, blurMode, subframes, shutter, preset, qp, crf, encoder, ffmpegBin, detectedNvencEngines, requestedWorkers, gpuCaps, usedCachedGpuCaps };
 }
 
 /**
@@ -1901,16 +2306,22 @@ export function pageUsesWebgl(entry: string | undefined): boolean {
 }
 
 /**
- * NVIDIA WebGL for the Linux CPU backend, or null for SwiftShader. Used when setup verified it with
- * this exact driver build and the page uses WebGL: it composites in software either way, and on
- * pages without WebGL keeping the GPU process on SwiftShader was faster (Colab T4, dom-motion 15 s
- * vs 23-25 s). SEEK2MP4_CPU_WEBGL=nvidia forces it, =swiftshader turns it off.
+ * GPU WebGL (NVIDIA or Intel/AMD Mesa) for the Linux CPU backend, or null for SwiftShader. Used
+ * when setup verified it with this exact driver build and the page uses WebGL: it composites in
+ * software either way, and on pages without WebGL keeping the GPU process on SwiftShader was faster
+ * (Colab T4, dom-motion 15 s vs 23-25 s). SEEK2MP4_CPU_WEBGL=nvidia|mesa|gpu forces it,
+ * =swiftshader turns it off.
  */
-export function cpuWebglPlan(options: { entry?: string } = {}, backend = resolveBackend()): NvidiaWebglPlan | null {
+export function cpuWebglPlan(
+  options: { entry?: string } = {},
+  backend = resolveBackend(),
+  platform: NodeJS.Platform = process.platform
+): LinuxGpuWebglPlan | null {
   if (backend !== 'cpu') return null;
-  const plan = findNvidiaWebgl();
+  const plan = findLinuxGpuWebgl(process.env, platform);
   if (!plan) return null;
-  if (process.env.SEEK2MP4_CPU_WEBGL === 'nvidia') return plan;
+  const mode = process.env.SEEK2MP4_CPU_WEBGL;
+  if (mode === 'nvidia' || mode === 'mesa' || mode === 'gpu') return plan;
   return isCpuWebglVerified(plan.key) && pageUsesWebgl(options.entry) ? plan : null;
 }
 
@@ -1934,7 +2345,7 @@ export function chromiumArgsFor(
   platform: NodeJS.Platform = process.platform,
   renderer?: string
 ): string[] {
-  if (backend === 'cpu') return cpuWebglPlan(options, backend) ? CPU_BACKEND_NVIDIA_WEBGL_ARGS : cpuBackendArgs(platform);
+  if (backend === 'cpu') return cpuWebglPlan(options, backend, platform) ? CPU_BACKEND_GPU_WEBGL_ARGS : cpuBackendArgs(platform);
   // Skia Graphite rasterizes on the GPU by design.
   if (options.graphite) return [...GPU_RASTER_ARGS, '--enable-skia-graphite'];
   if (renderer === undefined) {
@@ -1968,7 +2379,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
   validateOptions(options);
   assertBackendSupports(options);
-  const format: OutputFormat = options.format ?? 'mp4';
+  const format: OutputFormat = resolveOutputFormat(options.output, options.format, options.transparent);
+  const transparent = Boolean(options.transparent);
   if (format === 'fmp4') {
     if (options.audio && options.audio !== 'none' && options.audio !== 'auto') {
       throw new Error('Audio pass-through is not yet supported with format "fmp4".');
@@ -2000,36 +2412,45 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const audioWarnings: string[] = [];
+  const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { sound: Boolean(options.audio) && options.audio !== 'none' });
+  const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
+  const audioWarnings: string[] = [...composition.warnings];
   const audioTempFiles: string[] = [];
   const cleanupAudioTemps = () => {
+    composition.project?.dispose();
     for (const f of audioTempFiles) {
       try { fs.unlinkSync(f); } catch {}
     }
     audioTempFiles.length = 0;
   };
-  const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration, undefined, {
-    ffmpegPath: options.ffmpegPath,
-    warnings: audioWarnings,
-    tempFiles: audioTempFiles
-  });
   const outPath = path.resolve(options.output);
   const wantDetach = Boolean(options.detachShutdown) && process.env.SEEK2MP4_DETACH_EXIT !== '0';
 
   try {
+  const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration, undefined, {
+    ffmpegPath: options.ffmpegPath,
+    warnings: audioWarnings,
+    tempFiles: audioTempFiles,
+    project: composition.project,
+    variables: options.variables,
+    page: { url, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
+  });
   for (let attempt = 0; attempt < 2; attempt++) {
     const rc = resolveRuntimeConfig({
       ...options,
+      format,
+      transparent,
       estimatedFrames: totalFramesEst,
       durationSec: options.duration,
       liveGpuProbe: attempt > 0
     });
-    const useDirect = shouldUseDirectStream(rc.encoder, rc.gpuCaps);
+    if (format === 'webm') assertWebmEncoders(rc.ffmpegBin, options.audio);
+    const useDirect = !transparent && shouldUseDirectStream(rc.encoder, rc.gpuCaps);
     const segmentSecondsOpt = options.segmentSeconds
-      ?? (resolveBackend() === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
+      ?? (rc.backend === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
     const segmentSeconds = resolveSegmentSeconds(segmentSecondsOpt, options.duration, rc.requestedWorkers);
-    const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
-    const streamSegments = shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
+    const useMemoryMux = !transparent && shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
+    const streamSegments = !transparent && shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
     let detached = false;
     try {
@@ -2039,7 +2460,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
         width: options.width, height: options.height, encoder: rc.encoder,
         preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux, streamSegments,
-        directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
+        directEncode: !transparent && hasDirectEncoder(rc.encoder, rc.gpuCaps),
+        format
       });
 
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
@@ -2070,15 +2492,16 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           })
         : null;
 
-      const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
+      const verifyCachedGpu = rc.usedCachedGpuCaps && rc.backend === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
       let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
       try {
         poolResult = await runWorkerPool({
           electronBin, url, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
+          backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: effectiveWorkers,
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
@@ -2115,12 +2538,19 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         } else if (writer) {
           muxRes = { muxer: 'direct-stream', ...writer.finish() };
         } else {
+          const lost = directStream?.mode === 'direct-file'
+            ? segments.findIndex((s, i) => !poolResult.directSegments[i] && !poolResult.avccSegments[i] && !fs.existsSync(s.outputPath) && !(s.rawH264Path && fs.existsSync(s.rawH264Path)))
+            : -1;
+          if (lost >= 0) {
+            throw new Error(`The GPU encoder returned no video for segment ${lost + 1} of ${segments.length}. The GPU may be overloaded: render again with fewer programs using it.`);
+          }
           muxRes = await muxOutput({
             avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
             width: options.width, height: options.height, fps: options.fps,
             durationSec: totalFrames / options.fps, audioTrack,
             outputPath: outPath, tmpDir, ffmpegBin: rc.ffmpegBin, ffmpegPathOpt: options.ffmpegPath,
-            bt709Vui: rc.encoder !== 'nvenc' && hasDirectEncoder(rc.encoder, rc.gpuCaps)
+            bt709Vui: rc.encoder !== 'nvenc' && hasDirectEncoder(rc.encoder, rc.gpuCaps),
+            format
           });
         }
       } catch (err) {
@@ -2158,7 +2588,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         segments: segments.length,
         workers: effectiveWorkers,
         audio: Boolean(audioTrack),
-        ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
+        ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack, format) } : {}),
         gpuRenderer: poolResult.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? '',
         segmentStats: poolResult.stats,
         poolStats: computePoolTelemetry(poolResult.stats, effectiveWorkers),
@@ -2180,12 +2610,17 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
   const stream = new PassThrough();
   const done = (async (): Promise<RenderResult> => {
     const tStart = performance.now();
+    if ((options as RenderOptions).transparent) {
+      throw new Error('renderStream() does not support --transparent (alpha output renders to a .mov or .webm file).');
+    }
     validateOptions({ ...options, output: '<stream>' });
     assertBackendSupports(options);
     const url = resolveEntryUrl(options.entry, options.query);
     if (options.atlas && !url.startsWith('file:')) {
       throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
     }
+    const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables);
+    const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
     const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
     const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
     if (!canStreamFmp4(rc.encoder, rc.gpuCaps)) {
@@ -2206,7 +2641,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       const effectiveWorkers = Math.max(1, Math.min(rc.requestedWorkers, segments.length));
       pool = await createPersistentPool({
         electronBin, url, width: options.width, height: options.height, fps: options.fps,
-        subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+        subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
         compositeTransforms: options.compositeTransforms !== false,
         blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
         ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
@@ -2226,7 +2661,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       let res;
       try {
         res = await pool.runJob({
-          url, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, segments,
+          url, seekMode: seekWire, loadTimeout: options.loadTimeout, segments,
           directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: options.chunkFrames ?? 15 },
           onLiveChunk: (chunk) => emitter.pushChunk(chunk),
           onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -2243,6 +2678,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
         vtObservers: res.vtObservers,
         vtAudio: res.vtAudio,
         loadWarnings: res.loadWarnings,
+        audioWarnings: composition.warnings,
         workers: effectiveWorkers
       });
       for (const w of warnings) process.stderr.write(w + '\n');
@@ -2267,6 +2703,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
       if (!stream.destroyed) stream.destroy(err instanceof Error ? err : new Error(String(err)));
       throw err;
     } finally {
+      composition.project?.dispose();
       try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
     }
   })();
@@ -2274,12 +2711,13 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
 }
 
 export async function createRenderer(options: RendererOptions): Promise<Renderer> {
+  const transparent = Boolean(options.transparent);
   validateOptions({
-    entry: options.entry || 'about:blank', output: 'warm.mp4',
+    entry: options.entry || 'about:blank', output: transparent ? 'warm.mov' : 'warm.mp4',
     width: options.width, height: options.height, fps: options.fps, duration: 1,
     subframes: options.subframes, shutter: options.shutter, blurMode: options.blurMode,
     workers: options.workers, seek: options.seek, remotion: options.remotion, atlas: options.atlas,
-    encoder: options.encoder, preset: options.preset, qp: options.qp, crf: options.crf, ffmpegPath: options.ffmpegPath
+    transparent, encoder: options.encoder, preset: options.preset, qp: options.qp, crf: options.crf, ffmpegPath: options.ffmpegPath
   });
   assertBackendSupports(options);
 
@@ -2287,6 +2725,14 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
+  const initial = options.entry ? await prepareComposition(options.entry, options.seek, options.fps, options.variables, { media: false }) : null;
+  initial?.project?.dispose();
+  const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...initial, media: undefined, variables: options.variables });
+  // The wire names the font sheet, and one that differs from the warm page's makes the job load it again.
+  const jobWire = (job: Pick<RendererJobOptions, 'seek' | 'remotion' | 'allowStatic' | 'element' | 'click' | 'variables'>, composition: PreparedComposition): string => seekModeWire(
+    job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic,
+    { element: job.element ?? options.element, click: job.click ?? options.click }, { ...composition, variables: job.variables ?? options.variables }
+  );
   let rc = resolveRuntimeConfig(options);
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
@@ -2295,13 +2741,14 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   let closed = false;
   let pool: PersistentPool;
   try {
-    const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
+    const verifyCachedGpu = rc.usedCachedGpuCaps && rc.backend === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
     pool = await createPersistentPool({
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-      subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+      subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
       compositeTransforms: options.compositeTransforms !== false,
+      backend: rc.backend, transparent, holdFrames: options.holdFrames,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-      ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
+      ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: rc.requestedWorkers,
       expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
       expectedDirectNvenc: verifyCachedGpu ? shouldUseDirectStream(rc.encoder, rc.gpuCaps) : undefined,
       tmpDir, waitReady: true
@@ -2315,10 +2762,11 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       try {
         pool = await createPersistentPool({
           electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
-          subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
+          subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
+          backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: rc.requestedWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: rc.requestedWorkers,
           tmpDir, waitReady: true
         });
       } catch (retryErr) {
@@ -2346,9 +2794,18 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (typeof job.duration !== 'number' || !Number.isFinite(job.duration) || job.duration <= 0) {
         throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
       }
-      const format: OutputFormat = job.format ?? 'mp4';
+      const format: OutputFormat = resolveOutputFormat(job.output, job.format, transparent);
+      if (!transparent && (format === 'mov' || format === 'webm')) {
+        throw new Error(`Format "${format}" requires a renderer created with transparent: true.`);
+      }
+      if (transparent && format === 'webm' && options.encoder === 'vt') {
+        throw new Error('Encoder "vt" is only supported for ProRes 4444 .mov transparent output, not "webm".');
+      }
+      const jobEncoder: ResolvedEncoder = transparent
+        ? (format === 'webm' ? 'vp9' : (rc.encoder === 'prores-vt' ? 'prores-vt' : 'prores'))
+        : rc.encoder;
       const jobSegmentSeconds = job.segmentSeconds
-        ?? (resolveBackend() === 'cpu' && format !== 'fmp4' ? cpuCanonicalSegmentSeconds(job.duration, rc.subframes) : undefined);
+        ?? (rc.backend === 'cpu' && format !== 'fmp4' ? cpuCanonicalSegmentSeconds(job.duration, rc.subframes) : undefined);
       const segmentSeconds = resolveSegmentSeconds(jobSegmentSeconds, job.duration, rc.requestedWorkers, format === 'fmp4');
       const jobUrl = job.entry ? resolveEntryUrl(job.entry, job.query ?? options.query) : activeUrl;
       if (!jobUrl) throw new Error('Missing required option: entry (specify in createRenderer() or renderer.render()).');
@@ -2358,37 +2815,45 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       }
       activeUrl = jobUrl;
 
-      if (format !== 'mp4' && format !== 'fmp4') throw new Error(`Invalid format (${String(format)}): must be "mp4" or "fmp4".`);
+      if (format !== 'mp4' && format !== 'fmp4' && format !== 'mov' && format !== 'webm') throw new Error(`Invalid format (${String(format)}): must be "mp4", "fmp4", "mov", or "webm".`);
       const totalFramesEst = Math.max(1, Math.round(job.duration * options.fps));
-      const useDirect = shouldUseDirectStream(rc.encoder, rc.gpuCaps);
-      if (format === 'fmp4' && !canStreamFmp4(rc.encoder, rc.gpuCaps)) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
-      const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
+      const useDirect = !transparent && shouldUseDirectStream(jobEncoder, rc.gpuCaps);
+      if (format === 'fmp4' && !canStreamFmp4(jobEncoder, rc.gpuCaps)) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
+      const useMemoryMux = !transparent && shouldUseMemoryMux(jobEncoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
       const ffmpegBin = useMemoryMux ? rc.ffmpegBin : (rc.ffmpegBin || resolveFfmpeg(options.ffmpegPath));
+      if (format === 'webm') assertWebmEncoders(ffmpegBin, job.audio);
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
       }
-      const streamSegments = format === 'mp4'
+      const streamSegments = !transparent && format === 'mp4'
         && shouldStreamFfmpegSegments(Math.min(segmentSeconds, job.duration), options.width, options.height, options.fps);
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
-      const audioWarnings: string[] = [];
-      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache, {
-        ffmpegPath: options.ffmpegPath,
-        tmpDir: jobTmpDir,
-        warnings: audioWarnings
-      });
+      validateVariables(job.variables);
+      const composition = await prepareComposition(job.entry ?? jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { sound: Boolean(job.audio) && job.audio !== 'none' });
+      const seekWire = jobWire(job, composition);
+      const audioWarnings: string[] = [...composition.warnings];
       const outPath = path.resolve(job.output);
       let fmp4Fd: number | null = null;
       let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
       let writer: SegmentWriter | null = null;
       try {
+      const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache, {
+        ffmpegPath: options.ffmpegPath,
+        tmpDir,
+        warnings: audioWarnings,
+        project: composition.project,
+        variables: job.variables ?? options.variables,
+        page: { url: jobUrl, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
+      });
         const { totalFrames, segments } = buildSegments({
           duration: job.duration, fps: options.fps, segmentSeconds,
           autoWorkers: job.segmentSeconds === 'auto' && format !== 'fmp4' ? rc.requestedWorkers : undefined,
           blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
-          width: options.width, height: options.height, encoder: rc.encoder,
+          width: options.width, height: options.height, encoder: jobEncoder,
           preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux, streamSegments,
-          directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
+          directEncode: !transparent && hasDirectEncoder(jobEncoder, rc.gpuCaps),
+          format
         });
         const jobTag = crypto.randomBytes(6).toString('hex');
         let reserveBytes = 0;
@@ -2421,11 +2886,11 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         if (streamSegments) {
           writer = createJobSegmentWriter(segments, {
             outputPath: outPath, width: options.width, height: options.height, fps: options.fps,
-            encoder: rc.encoder, tmpDir: jobTmpDir, audioTrack
+            encoder: jobEncoder, tmpDir: jobTmpDir, audioTrack
           });
         }
         const res = await pool.runJob({
-          url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
+          url: jobUrl, seekMode: seekWire, loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
           onAvccSegment: writer?.push,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
@@ -2449,7 +2914,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
               width: options.width, height: options.height, fps: options.fps,
               durationSec: totalFrames / options.fps, audioTrack,
               outputPath: outPath, tmpDir: jobTmpDir, ffmpegBin, ffmpegPathOpt: options.ffmpegPath,
-              bt709Vui: rc.encoder !== 'nvenc' && hasDirectEncoder(rc.encoder, rc.gpuCaps)
+              bt709Vui: jobEncoder !== 'nvenc' && hasDirectEncoder(jobEncoder, rc.gpuCaps),
+              format
             });
           }
         } finally {
@@ -2469,7 +2935,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           frames: totalFrames,
           wallMs: Math.round(performance.now() - tStart),
           outputBytes: muxRes.outputBytes,
-          encoder: rc.encoder,
+          encoder: jobEncoder,
           blurMode: rc.blurMode,
           muxer: muxRes.muxer,
           muxMs: muxRes.muxMs,
@@ -2477,7 +2943,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           segments: segments.length,
           workers: usedWorkers,
           audio: Boolean(audioTrack),
-          ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack) } : {}),
+          ...(audioTrack ? { audioTrack: summarizeAudioTrack(audioTrack, format) } : {}),
           gpuRenderer: res.stats.find((s) => s?.gpuRenderer)?.gpuRenderer ?? pool.gpuRenderer,
           segmentStats: res.stats,
           poolStats: computePoolTelemetry(res.stats, usedWorkers),
@@ -2488,6 +2954,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         throw err;
       } finally {
         fmp4Emitter?.dispose();
+        composition.project?.dispose();
         try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}
       }
     },
@@ -2496,6 +2963,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const done = (async (): Promise<RenderResult> => {
         const tStart = performance.now();
         if (closed) throw new Error('Renderer has been closed');
+        if (transparent) {
+          throw new Error('renderer.renderStream() does not support transparent renderers (alpha output renders to a .mov or .webm file).');
+        }
         if (typeof job.duration !== 'number' || !Number.isFinite(job.duration) || job.duration <= 0) {
           throw new Error(`Invalid duration (${job.duration}): duration must be a positive number of seconds.`);
         }
@@ -2509,6 +2979,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
         }
         activeUrl = jobUrl;
+        const composition = await prepareComposition(jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables);
+        const seekWire = jobWire(job, composition);
         const jobTmpDir = path.join(tmpDir, `stream-${++jobCounter}`);
         fs.mkdirSync(jobTmpDir, { recursive: true });
         try {
@@ -2532,7 +3004,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           let res;
           try {
             res = await pool.runJob({
-              url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments,
+              url: jobUrl, seekMode: seekWire, loadTimeout: job.loadTimeout ?? options.loadTimeout, segments,
               directStream: { mode: 'fmp4-shm', shmPrefix: `Local\\seek2mp4-shm-${process.pid}-${jobTag}`, chunkFrames: job.chunkFrames ?? 15 },
               onLiveChunk: (chunk) => emitter.pushChunk(chunk),
               onSegmentDone: (rec) => emitter.pushSegment(rec),
@@ -2548,6 +3020,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             vtObservers: res.vtObservers,
             vtAudio: res.vtAudio,
             loadWarnings: res.loadWarnings,
+            audioWarnings: composition.warnings,
             workers: usedWorkers
           });
           for (const w of warnings) process.stderr.write(w + '\n');
@@ -2572,6 +3045,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           if (!stream.destroyed) stream.destroy(err instanceof Error ? err : new Error(String(err)));
           throw err;
         } finally {
+          composition.project?.dispose();
           try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}
         }
       })();
