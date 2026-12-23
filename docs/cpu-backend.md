@@ -9,7 +9,7 @@ seek2mp4 picks its backend when it starts:
 | Machine | Backend | How frames travel |
 | --- | --- | --- |
 | Windows 10/11 with a hardware GPU | **GPU** (default) | Chromium texture → D3D11 shared texture → native motion blur → NVENC, never leaving the GPU |
-| Linux, containers, Colab, CI, or `SEEK2MP4_BACKEND=cpu` | **CPU** | Chromium software compositor → BGRA bitmap → WASM SIMD motion blur and YUV conversion (or straight-alpha BGRA with `--transparent`) → ffmpeg (`h264_nvenc`, opt-in `h264_vaapi`, `prores_ks`/`libvpx-vp9` for alpha, or `libx264`). WebGL runs on SwiftShader, or on an NVIDIA or Intel/AMD Mesa GPU on Linux when setup verified one |
+| Linux, containers, Colab, CI, or `SEEK2MP4_BACKEND=cpu` | **CPU** | Chromium software compositor → BGRA bitmap → WASM SIMD motion blur and YUV conversion (or straight-alpha BGRA with `--transparent`) → ffmpeg (`h264_nvenc`, opt-in `h264_vaapi`, `prores_ks`/`libvpx-vp9` for alpha, or `libx264`). WebGL runs on SwiftShader, or on an NVIDIA GPU on Linux when setup verified one (Intel/AMD through Mesa: [opt-in](#gpu-webgl-on-linux-nvidia-and-intelamd-mesa)) |
 | macOS | **Metal capture** (default) | Chromium composites on Metal → IOSurface → copy into a Buffer → WASM SIMD motion blur and YUV conversion (or straight-alpha BGRA with `--transparent`) → ffmpeg (`libx264`, or `prores_videotoolbox`/`prores_ks`/`libvpx-vp9` for alpha). `--encoder vt` skips that copy and encodes opaque H.264 with VideoToolbox when a hardware encoder exists. `SEEK2MP4_MAC_GPU=0` goes back to software compositing |
 
 Tested on Linux x86_64 (Ubuntu 24.04, 4-core VM without a GPU) and on Google Colab. macOS numbers below are from one cloud VM, not a physical Mac or an Intel Mac. CI runs the full test suite on GitHub's macOS arm64 runners.
@@ -174,13 +174,14 @@ What decides the speed there:
 
 ## GPU WebGL on Linux (NVIDIA and Intel/AMD Mesa)
 
-On Linux with an NVIDIA driver (Colab T4 or L4, cloud VMs) or an Intel/AMD Mesa driver (`/dev/dri/renderD128` + `libEGL_mesa.so.0`), `setup` tries WebGL on the GPU through ANGLE's EGL backend and keeps it only when a test page really gets a hardware renderer:
+On Linux with an NVIDIA driver (Colab T4 or L4, cloud VMs), `setup` tries WebGL on the GPU through ANGLE's EGL backend and keeps it only when a test page really gets a hardware renderer:
 
 ```text
   warn  Portable CPU backend: CPU compositing, WebGL on ANGLE (Intel, Mesa Intel(R) UHD Graphics (TGL GT1), OpenGL ES 3.2)
 ```
 
-- seek2mp4 checks NVIDIA (`libEGL_nvidia.so.0` + `/dev/nvidiactl`) first, then Intel/AMD Mesa (`libEGL_mesa.so.0` + `/dev/dri/renderD128`), and writes a temp glvnd vendor file when the image does not register the driver. Nothing on the machine changes.
+- **Intel/AMD through Mesa is opt-in:** set `SEEK2MP4_CPU_WEBGL=mesa` (or `gpu`: NVIDIA first, then Mesa). It needs `libEGL_mesa.so.0` and a render node such as `/dev/dri/renderD128`. Mesa also answers for virtual GPUs (virgl, D3D12 on WSL2), and nobody has measured yet whether its output repeats byte for byte, so check that on your machine first.
+- seek2mp4 looks for `libEGL_nvidia.so.0` and `/dev/nvidiactl` (Mesa: see above) and writes a temp glvnd vendor file when the image does not register the driver. Nothing on the machine changes.
 - A render uses it when the page uses WebGL: its HTML or a local script it loads (through `<script src>` and imports) mentions WebGL, three.js, PixiJS, Babylon.js, regl or twgl. Other pages keep SwiftShader, which was faster for them (`dom-motion` 15 s against 23-25 s), so their output does not change at all.
 - Chromium still composites in software for byte-repeatable output across runs and worker counts.
 - `SEEK2MP4_CPU_WEBGL=nvidia|mesa|gpu` forces GPU WebGL for every page (also for a warm renderer created without an `entry`), `SEEK2MP4_CPU_WEBGL=swiftshader` turns it off. A driver update is detected by the driver library's path, size and date, and `setup` checks again.
@@ -208,7 +209,7 @@ Checks on another Linux machine: `node -v` must print 22.12 or newer, and `ffmpe
 | x264 settings for `--preset fast / balanced / quality` | superfast / veryfast / medium | superfast + mbtree + 10-frame lookahead + `subme=0` / superfast + mbtree + 10-frame lookahead / medium | x264 is the largest single stage on CPU. Against `veryfast` on the same source frames of 8 clips, the default uses 13-40% less CPU per frame, with files 28% smaller to 7% larger and PSNR within -0.20 to +0.29 dB. Pass `--preset quality` for the GPU-path quality |
 | Default segment length | 2 s | `duration / 12`, kept within 1–2 s without blur and within max(0.25, 1/N)–2 s with `--subframes N` (N > 1). A 2 s clip is 2 segments at `--subframes 1` and 8 at `--subframes 4`; 24 s or longer always gets 2 s segments | Each segment starts with a keyframe, so a fixed length keeps output byte-identical for any worker count. `--segment-seconds auto` splits by worker count instead: 6–9% faster, but the bytes then depend on the core count |
 | Default workers | cores, VRAM and NVENC engines | `cores - 1` with libx264 (or software ProRes/VP9) and no blur; `cores` with blur or with a hardware encoder (`h264_nvenc`, QSV, VA-API, VideoToolbox, AMF); at most 8 | Only CPU software encoders need a core of their own. On 2 cores with a near-free encoder, 2 workers beat 1 by ~1.3x |
-| WebGL | hardware | SwiftShader (software); the GPU on Linux with an NVIDIA or Mesa driver, or Metal on macOS | Heavy WebGL/Three.js pages are much slower on SwiftShader |
+| WebGL | hardware | SwiftShader (software); the GPU on Linux with an NVIDIA driver (Mesa opt-in), or Metal on macOS | Heavy WebGL/Three.js pages are much slower on SwiftShader |
 | `<video>` colour | exact BT.709 | blue-difference chroma ~4.6% weaker | Chromium's software YUV→RGB conversion; Playwright on the same machine shows the same shift. Frame timing is unaffected |
 
 ## Determinism

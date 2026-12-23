@@ -345,6 +345,8 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   // rAF callback, a rAF stays requested while a frame is unread, and that callback does not return
   // before the frame has been read (awaitRead). False again once the worker went back to 'paint'.
   let sharedFrames = Boolean(segCfg.sharedFrames);
+  // --hold-frames: window.seek(t) returning exactly false says "nothing changed since the last call",
+  // and the worker repeats its last frame. Off by default: pages return false by accident too.
   const canReuseFrame = Boolean(segCfg.canReuseFrame);
   if (times.length === 0) {
     resolve({ producerMs: 0, rewinds: 0, seekAvgMs: 0 });
@@ -362,8 +364,12 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   let busy = false;
   let pendingReuse = null;
   let awaitingReuseAck = false;
+  let reuseId = 0; // the frame awaitingReuseAck waits for; acks of earlier frames may still arrive
   let awaitingFallbackRaf = false;
   let lastWasReuse = false;
+  // After a rewind or a reset the page has already seen later times, so its "nothing changed" does not
+  // refer to the frame the worker holds: draw one frame first.
+  let mustPaint = true;
   const isBusy = () => busy || awaitingReuseAck || awaitingFallbackRaf || Boolean(pendingReuse);
   // When an async window.seek Promise resolves outside a rAF turn in pipelined mode,
   // let the next BeginMainFrame paint that state before mutating the DOM for idx + 1.
@@ -401,13 +407,14 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   // Demand-driven requestAnimationFrame: only register a rAF callback when the pipeline
   // can actually produce a new frame (or needs one BeginMainFrame to flush an async seek).
   // Eliminates idle 480-960 Hz BeginMainFrame -> DidNotProduceFrame IPC storms while waiting for ack.
-  const shouldRequestRaf = () => !finished && ((sharedFrames && ctrl.inFlight.length > 0)
+  const shouldRequestRaf = () => !finished && ((sharedFrames && ctrl.inFlight.length > 0 && !awaitingReuseAck)
     || (!isBusy() && nextIdx < targetCount
       && (skipNextRaf || ctrl.canPump({ busy: false, canPaint: true, inRaf: true }))));
 
   // Blocks until the worker has read every frame sent so far.
   const awaitRead = () => {
-    if (!sharedFrames || ctrl.inFlight.length === 0) return;
+    // A repeated frame is not drawn, so there is nothing to read (and nobody would answer).
+    if (!sharedFrames || ctrl.inFlight.length === 0 || awaitingReuseAck) return;
     const { id } = ctrl.inFlight[ctrl.inFlight.length - 1];
     if (!ipcRenderer.sendSync('seek2mp4-await-read', { id, epoch: ctrl.epoch })) {
       sharedFrames = false;
@@ -427,8 +434,9 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const schedulePump = () => {
-    if (finished || isBusy()) return;
-    if (lastWasReuse && ctrl.inFlight.length === 0) {
+    if (finished || awaitingReuseAck || awaitingFallbackRaf || pendingReuse) return;
+    // Shared-memory frames may only be committed inside a rAF callback, so they skip this shortcut.
+    if (lastWasReuse && !sharedFrames && ctrl.inFlight.length === 0) {
       if (pumpScheduled) return;
       pumpScheduled = true;
       queueMicrotask(() => {
@@ -458,6 +466,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const commitPaint = (idx) => {
+    mustPaint = false;
     if (flushCompositeTransforms) flushCompositeTransforms();
     if (keepMarkerOnTop && keepMarkerOnTop(sharedFrames)) sharedFrames = false;
     setMarker(idx);
@@ -478,13 +487,16 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     const id = idx + 1;
     ctrl.onSent({ id, frame: Math.floor(idx / sub), k: idx % sub }, true);
     awaitingReuseAck = true;
+    reuseId = id;
     lastWasReuse = true;
     pokeCount = 0;
     ipcRenderer.send('seek2mp4-reuse-frame', { id, epoch: ctrl.epoch });
   };
 
+  const isHold = (idx, val) => val === false && canReuseFrame && !mustPaint && idx > 0;
+
   const finishSeek = (idx, fromRaf, resVal) => {
-    if (resVal === false && canReuseFrame && idx > 0) {
+    if (isHold(idx, resVal)) {
       if (ctrl.inFlight.length === 0) {
         sendReuse(idx);
       } else {
@@ -537,7 +549,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       }
       res.then((val) => {
         seekTotalMs += nativePerfNow() - a;
-        if (sharedFrames && !(val === false && canReuseFrame && idx > 0)) {
+        if (sharedFrames && !isHold(idx, val)) {
           nativeRAF(() => {
             busy = false;
             if (finished || myEpoch !== ctrl.epoch) return;
@@ -637,7 +649,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     } else if (msg.type === 'ack') {
       const res = ctrl.onAck(msg);
       if (!res.accepted) return;
-      awaitingReuseAck = false;
+      if (awaitingReuseAck && msg.id >= reuseId) awaitingReuseAck = false;
       if (msg.id > ackedIdx) {
         ackedIdx = msg.id;
         lastAck = now;
@@ -697,6 +709,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       awaitingReuseAck = false;
       awaitingFallbackRaf = false;
       lastWasReuse = false;
+      mustPaint = true;
       pokeCount = 0;
       skipNextRaf = false;
       lastAck = now;
@@ -750,6 +763,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         pendingReuse = null;
         awaitingFallbackRaf = false;
         lastWasReuse = false;
+        mustPaint = true;
         pokeCount = 0;
         skipNextRaf = false;
         ctrl.clearAwaiting();
@@ -776,7 +790,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         if (sync) {
           nextIdx++;
           lastProgress = now;
-          if (!inRaf && !isBusy() && !lastWasReuse) ensureRaf();
+          if (canReuseFrame && !inRaf && !isBusy() && !lastWasReuse) ensureRaf();
         }
       } catch (err) {
         finished = true;

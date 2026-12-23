@@ -57,6 +57,7 @@ Commands:
 Render options:
   -o, --output <path>         Output video path (.mp4, or .mov/.webm with --transparent), or "-" for live fMP4
   --transparent               Preserve RGBA alpha channel (ProRes 4444 .mov by default, or VP9 .webm for .webm)
+  --hold-frames               Repeat the last frame when window.seek(t) returns exactly false (CPU backend)
   --format <fmt>              mp4 (+faststart, default) | fmp4 | mov (ProRes 4444 alpha) | webm (VP9 alpha)
   --chunk-frames <n>          CMAF live fMP4 chunk size in frames for -o - (default: 15; 0=per-segment)
   --daemon                    Render via the persistent auto-idle warm background daemon
@@ -184,6 +185,7 @@ function parseArgs(argv: string[]) {
   let variables: Record<string, unknown> | undefined;
   let encoder: EncoderChoice | undefined;
   let transparent = false;
+  let holdFrames = false;
   let format: OutputFormat | undefined;
   let preset: NvencPreset | undefined;
   let audio: AudioOption | undefined;
@@ -228,6 +230,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--variables' || a === '--variables-file') { variables = parseProps(take(i++, a), a); }
     else if (a === '--encoder') { encoder = take(i++, a) as EncoderChoice; }
     else if (a === '--transparent') { transparent = true; }
+    else if (a === '--hold-frames') { holdFrames = true; }
     else if (a === '--format') { format = take(i++, a) as OutputFormat; }
     else if (a === '--preset') { preset = take(i++, a) as NvencPreset; }
     else if (a === '--audio') {
@@ -264,7 +267,7 @@ function parseArgs(argv: string[]) {
   const click: string[] | 'none' | undefined = clickParts.length === 0 ? undefined : (clickParts[0] === 'none' ? 'none' : clickParts);
   return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, element, click, variables,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
-    encoder, transparent, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
+    encoder, transparent, holdFrames, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }
 
 // --duration / --fps left out: take them from the page's window.__fx bridge. --width / --height left

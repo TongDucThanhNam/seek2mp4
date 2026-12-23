@@ -66,7 +66,7 @@ export interface SegmentStats {
   idleBeforeMs: number;
   /** Per-frame capture durations in milliseconds (0-based frame index within this segment). */
   frameMs: number[];
-  /** Static hold frames reused without repainting (when window.seek returned false). */
+  /** Static hold frames reused without repainting (holdFrames, when window.seek returned false). */
   reusedFrames?: number;
   /**
    * Still-frame check: CRC-32 shared by every frame of the segment, or crc null when frames differ;
@@ -93,6 +93,7 @@ export interface PersistentPoolOptions {
   compositeTransforms?: boolean;
   backend?: Backend;
   transparent?: boolean;
+  holdFrames?: boolean;
   blurMode?: 'subframe' | 'optical-flow';
   shutter?: number;
   encoder?: string;
@@ -1672,6 +1673,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     atlas: Boolean(opts.atlas),
     compositeTransforms: opts.compositeTransforms !== false,
     transparent: Boolean(opts.transparent),
+    holdFrames: Boolean(opts.holdFrames),
     blurMode: opts.blurMode || 'subframe',
     shutter: opts.shutter ?? 0.5,
     vtSteps,

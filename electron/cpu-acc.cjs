@@ -314,7 +314,63 @@ function wasmMatchesReference() {
   return wasmVerified;
 }
 
+// The colour of a fully transparent pixel is never seen, but VP9 stores one colour for 2x2 pixels, and
+// editors that scale the video mix neighbours. Black there gives shapes a dark edge, so transparent
+// pixels within BLEED of a shape take the colour of the nearest one in their row, else in their column.
+const BLEED = 8;
+function createColorBleed(W, H) {
+  const dist = new Uint8Array(W * H);
+  const kind = new Uint8Array(H); // per row: 0 all transparent, 1 mixed, 2 no transparent pixel
+  return (out32, out) => {
+    for (let y = 0; y < H; y++) {
+      const o = y * W;
+      let clear = 0;
+      for (let i = o; i < o + W; i++) if (out[i * 4 + 3] === 0) clear++;
+      kind[y] = clear === W ? 0 : clear === 0 ? 2 : 1;
+      if (kind[y] === 2) continue;
+      dist.fill(0, o, o + W);
+      if (kind[y] === 0) continue;
+      let d = BLEED + 1;
+      let c = 0;
+      for (let i = o; i < o + W; i++) {
+        if (out[i * 4 + 3] !== 0) { d = 0; c = out32[i] & 0xffffff; }
+        else if (++d <= BLEED) { out32[i] = c; dist[i] = d; }
+      }
+      d = BLEED + 1;
+      for (let i = o + W - 1; i >= o; i--) {
+        if (out[i * 4 + 3] !== 0) { d = 0; c = out32[i] & 0xffffff; }
+        else if (++d <= BLEED && (dist[i] === 0 || d < dist[i])) { out32[i] = c; dist[i] = d; }
+      }
+    }
+    // Columns: rows above and below a shape. A row's own colours win.
+    const spread = (y, step) => {
+      const o = y * W;
+      for (let n = 1; n <= BLEED; n++) {
+        const t = y + step * n;
+        if (t < 0 || t >= H || kind[t] === 2) return;
+        const to = t * W;
+        let filled = false;
+        for (let x = 0; x < W; x++) {
+          if ((out[(o + x) * 4 + 3] !== 0 || (dist[o + x] > 0 && dist[o + x] <= BLEED))
+            && out[(to + x) * 4 + 3] === 0 && (dist[to + x] === 0 || dist[to + x] > BLEED + n)) {
+            out32[to + x] = out32[o + x] & 0xffffff;
+            dist[to + x] = BLEED + n;
+            filled = true;
+          }
+        }
+        if (!filled) return;
+      }
+    };
+    for (let y = 0; y < H; y++) {
+      if (kind[y] === 0) continue;
+      spread(y, 1);
+      spread(y, -1);
+    }
+  };
+}
+
 function createAlphaKernels(W, H, sub) {
+  const bleed = createColorBleed(W, H);
   const nPix = W * H;
   const frameBytes = nPix * 4;
   const div = new Uint8Array(255 * sub + 1);
@@ -348,6 +404,7 @@ function createAlphaKernels(W, H, sub) {
         out[o + 3] = a;
       }
     }
+    bleed(out32, out);
     return out;
   };
 
@@ -381,6 +438,7 @@ function createAlphaKernels(W, H, sub) {
         out[o + 3] = avgA;
       }
     }
+    bleed(out32, out);
     return out;
   };
 
@@ -462,7 +520,7 @@ function createCpuAddon() {
   const releaseBmp = (bmp) => {
     if (!bmp) return;
     bmp.__held = false;
-    if (bmp.__pool) bmp.__pool.push(bmp);
+    if (bmp.__pool && !bmp.__pool.includes(bmp)) bmp.__pool.push(bmp);
   };
 
   const beginSegment = (id, totalFrames, initialEpoch) => {

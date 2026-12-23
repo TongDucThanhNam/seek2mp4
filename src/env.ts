@@ -220,11 +220,17 @@ export function findMesaWebgl(env: NodeJS.ProcessEnv = process.env, platform: No
   return { libDir, key, env: out, vendor: 'mesa' };
 }
 
+/**
+ * The GPU driver for WebGL on the Linux CPU backend. NVIDIA is found by itself. Mesa only on request
+ * (SEEK2MP4_CPU_WEBGL=mesa or gpu): it also answers for virtual GPUs (virgl, D3D12 on WSL2), and
+ * nobody has shown yet that it gives the same bytes twice.
+ */
 export function findLinuxGpuWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LinuxGpuWebglPlan | null {
   if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader') return null;
   if (env.SEEK2MP4_CPU_WEBGL === 'mesa') return findMesaWebgl(env, platform);
   if (env.SEEK2MP4_CPU_WEBGL === 'nvidia') return findNvidiaWebgl(env, platform);
-  return findNvidiaWebgl(env, platform) ?? findMesaWebgl(env, platform);
+  if (env.SEEK2MP4_CPU_WEBGL === 'gpu') return findNvidiaWebgl(env, platform) ?? findMesaWebgl(env, platform);
+  return findNvidiaWebgl(env, platform);
 }
 
 export function findVaapiDevice(

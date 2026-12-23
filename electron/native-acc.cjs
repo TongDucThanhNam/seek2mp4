@@ -123,7 +123,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
 
 // `addonOverride` swaps in another engine with the same API: electron/cpu-acc.cjs on the CPU backend,
 // electron/vt-acc.cjs for --encoder vt on macOS.
-async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = false, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
+async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = false, holdFrames = false, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
   const addon = addonOverride || tryLoadNativeAddon();
   if (!addon) return null;
 
@@ -315,11 +315,15 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
     });
     return lane;
   };
-  // Frames read back but not yet taken by ffmpeg, across lanes. Bounding the backlog to
-  // SEEK2MP4_YUV_BACKLOG_MB (default 64 MB on macOS, 256 MB elsewhere) prevents GPU capture,
-  // overlapped ffmpeg segments, and fast hold-frame reuse from outrunning slow encoders
-  // (libx264 / ProRes / VP9) and exhausting RAM.
+  // Frames read back but not yet taken by ffmpeg, across lanes. With overlap on, capture no longer waits
+  // at segment boundaries, and on the HD 630 the queue reached ~800 MB in the main process. While it is
+  // over SEEK2MP4_YUV_BACKLOG_MB (default 256 MB, ~86 frames at 1080x1920, ~21 at 4K) the worker holds
+  // the page's next frame. Without overlap the queue is left as it was before 0.2.4, except where capture
+  // clearly outruns the encoder: transparent video (ProRes, VP9) and repeated hold frames.
+  // macOS GPU capture paints faster than ffmpeg encodes, so without a bound every frame of a segment
+  // waited in RAM (8 workers: 4-5 GB on a 16 GB Mac, which then compressed memory). 64 MB there.
   const macBound = process.platform === 'darwin';
+  const alwaysBound = macBound || transparent || holdFrames;
   const backlogLimit = Math.max(8, Math.floor((Number(process.env.SEEK2MP4_YUV_BACKLOG_MB) || (macBound ? 64 : 256)) * 1048576 / Math.max(1, yuvBytes || 1)));
   const backlogWaiters = [];
   const yuvBacklog = () => {
@@ -335,7 +339,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
     }
   };
   const whenBacklogRoom = (fn) => {
-    if (nvencActive || fatalError || yuvBacklog() < backlogLimit) { fn(); return; }
+    if (nvencActive || (overlapLimit === 0 && !alwaysBound) || fatalError || yuvBacklog() < backlogLimit) { fn(); return; }
     backlogWaiters.push(fn);
   };
   curLane = nvencActive ? null : makeLane();

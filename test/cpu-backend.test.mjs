@@ -570,7 +570,7 @@ describe('VA-API, Mesa WebGL, and alpha encoder selection', () => {
     assert.throws(() => resolveOutputFormat('title.mp4', 'webm', true), /\.mp4/);
     assert.throws(() => resolveOutputFormat('title.mov', 'webm', true), /does not match/);
     assert.throws(() => resolveOutputFormat('title.mov', 'fmp4', true), /fmp4/);
-    assert.throws(() => resolveOutputFormat('title.webm', undefined, false), /--transparent/);
+    assert.equal(resolveOutputFormat('title.webm', undefined, false), 'mp4', 'an opaque .webm name keeps working as before');
     assert.throws(() => resolveOutputFormat('title.mov', 'bogus', true), /Invalid format/);
   });
 
@@ -582,6 +582,7 @@ describe('VA-API, Mesa WebGL, and alpha encoder selection', () => {
     assert.equal(findMesaWebgl({ SEEK2MP4_CPU_WEBGL: 'swiftshader' }, 'linux'), null);
     assert.equal(findMesaWebgl({ SEEK2MP4_CPU_WEBGL: 'nvidia' }, 'linux'), null);
     assert.equal(findLinuxGpuWebgl({ SEEK2MP4_CPU_WEBGL: 'swiftshader' }, 'linux'), null);
+    assert.notEqual(findLinuxGpuWebgl({}, 'linux')?.vendor, 'mesa', 'Mesa only on request');
   });
 });
 
@@ -597,7 +598,7 @@ describe('Alpha BGRA kernels and hold-frame reuse', () => {
 
     const k1 = cpuAcc.createAlphaKernels(W, H, 1);
     const out1 = k1.packBgra(bmp);
-    assert.deepEqual([...out1.subarray(0, 4)], [0, 0, 0, 0]);
+    assert.deepEqual([...out1.subarray(0, 4)], [0, 0, 255, 0], 'transparent, in the colour of its neighbour');
     assert.deepEqual([...out1.subarray(4, 8)], [0, 0, 255, 128]);
     assert.deepEqual([...out1.subarray(8, 12)], [255, 255, 255, 128]);
     assert.deepEqual([...out1.subarray(12, 16)], [200, 150, 100, 255]);
@@ -613,6 +614,16 @@ describe('Alpha BGRA kernels and hold-frame reuse', () => {
     k4.accumulate(empty, false);
     const out4 = k4.packSum();
     assert.deepEqual([...out4.subarray(0, 4)], [255, 255, 255, 64]);
+  });
+
+  it('gives transparent pixels near a shape its colour (VP9 mixes 2x2 pixels), and only those', () => {
+    const W = 40, H = 40;
+    const bmp = Buffer.alloc(W * H * 4);
+    for (let y = 18; y < 22; y++) for (let x = 18; x < 22; x++) bmp.set([0, 0, 255, 255], (y * W + x) * 4);
+    const out = cpuAcc.createAlphaKernels(W, H, 1).packBgra(bmp);
+    const at = (x, y) => [...out.subarray((y * W + x) * 4, (y * W + x) * 4 + 4)];
+    for (const [x, y] of [[17, 20], [10, 20], [22, 20], [29, 20], [20, 17], [20, 10], [20, 29], [12, 12]]) assert.deepEqual(at(x, y), [0, 0, 255, 0], `${x},${y}`);
+    for (const [x, y] of [[9, 20], [30, 20], [20, 9], [20, 30]]) assert.deepEqual(at(x, y), [0, 0, 0, 0], `${x},${y}`);
   });
 
   it('repeatFrame in cpu-acc reuses exact packed bytes, keeps queued holds immutable, and returns need_paint when unprimed', () => {
@@ -810,7 +821,7 @@ window.seek = (t) => {
   document.getElementById("b").style.opacity = op;
 };
 </script></body></html>`);
-      renderer = await createRenderer({ entry: p1, transparent: true, width: 160, height: 120, fps: 20, workers: 2 });
+      renderer = await createRenderer({ entry: p1, transparent: true, holdFrames: true, width: 160, height: 120, fps: 20, workers: 2 });
       await renderer.render({ entry: p1, output: path.join(dir, 'o1.mov'), duration: 0.5 });
       const o2 = path.join(dir, 'o2.mov');
       await renderer.render({ entry: p2, output: o2, duration: 2 });
@@ -848,13 +859,22 @@ window.ready = Promise.resolve();
 </script></body></html>`);
         return p;
       };
-      const common = { width: 160, height: 90, fps: 20, duration: 2, encoder: 'x264', workers: 2 };
+      const common = { width: 160, height: 90, fps: 20, duration: 2, encoder: 'x264', workers: 2, holdFrames: true };
       const fullOut = path.join(dir, 'full.mp4');
       const holdOut = path.join(dir, 'hold.mp4');
       const asyncHoldOut = path.join(dir, 'async-hold.mp4');
       await render({ ...common, entry: make('full.html', false, false), output: fullOut });
       const holdRes = await render({ ...common, entry: make('hold.html', true, false), output: holdOut });
       const asyncRes = await render({ ...common, entry: make('async.html', true, true), output: asyncHoldOut });
+
+      // Without the option the return value means nothing: this page returns false by accident.
+      const accident = path.join(dir, 'accident.html');
+      fs.writeFileSync(accident, '<!doctype html><body style="margin:0;background:#000"><div id="b" style="width:160px;height:90px;background:#f00" hidden></div><script>window.seek = (t) => (document.getElementById("b").hidden = t < 0.35);</script>');
+      const accidentOut = path.join(dir, 'accident.mp4');
+      const accidentRes = await render({ ...common, holdFrames: undefined, duration: 0.8, workers: 1, entry: accident, output: accidentOut });
+      assert.equal(accidentRes.segmentStats.reduce((s, st) => s + (st.reusedFrames || 0), 0), 0);
+      const shown = execFileSync(resolveFfmpeg(), ['-v', 'error', '-i', accidentOut, '-vf', 'format=rgb24,crop=1:1:80:45', '-f', 'rawvideo', 'pipe:1']);
+      assert.deepEqual(Array.from({ length: 16 }, (_, i) => shown[i * 3] > 200), Array.from({ length: 16 }, (_, i) => i >= 7), 'the box appears at 0.35 s and stays');
 
       const reusedSync = holdRes.segmentStats.reduce((s, st) => s + (st.reusedFrames || 0), 0);
       const reusedAsync = asyncRes.segmentStats.reduce((s, st) => s + (st.reusedFrames || 0), 0);
@@ -870,6 +890,42 @@ window.ready = Promise.resolve();
       const reusedBlur = blurHoldRes.segmentStats.reduce((s, st) => s + (st.reusedFrames || 0), 0);
       assert.ok(reusedBlur >= 10, `expected >= 10 reused frames with subframes=4, got ${reusedBlur}`);
       assert.ok(fs.readFileSync(blurFullOut).equals(fs.readFileSync(blurHoldOut)), 'subframe-blur hold-frame output must be byte-identical');
+      // Shared-memory capture (Linux x64) reads frames while the page waits. A repeated frame is never
+      // drawn: waiting for it stops the page for 3 s and turns shared memory off.
+      const shared = (r) => r.segmentStats.map((st) => st.sharedMemory);
+      const blurFullRes = await render({ ...common, duration: 1, subframes: 4, entry: path.join(dir, 'full.html'), output: blurFullOut });
+      assert.deepEqual(shared(blurHoldRes), shared(blurFullRes), 'hold frames must not turn shared memory off');
+      const prevInFlight = process.env.SEEK2MP4_MAX_IN_FLIGHT;
+      process.env.SEEK2MP4_MAX_IN_FLIGHT = '1';
+      try {
+        const one = path.join(dir, 'one-in-flight.mp4');
+        const oneRes = await render({ ...common, entry: path.join(dir, 'hold.html'), output: one });
+        assert.ok(fs.readFileSync(fullOut).equals(fs.readFileSync(one)), 'one frame in flight');
+        assert.deepEqual(shared(oneRes), shared(holdRes));
+      } finally {
+        if (prevInFlight === undefined) delete process.env.SEEK2MP4_MAX_IN_FLIGHT; else process.env.SEEK2MP4_MAX_IN_FLIGHT = prevInFlight;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves the previous file alone when the final ffmpeg step fails', async (t) => {
+    let ff;
+    try { ff = resolveFfmpeg(); } catch { t.skip('ffmpeg not installed'); return; }
+    if (process.platform === 'win32') { t.skip('needs a shell script as ffmpeg'); return; }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-keep-'));
+    try {
+      const wrap = path.join(dir, 'ffmpeg');
+      // Starts the last step for real, so that it opens the output, and then fails.
+      fs.writeFileSync(wrap, `#!/bin/sh\ncase "$*" in *concat*) for a; do out="$a"; done; echo broken > "$out"; exit 1 ;; *) exec "${ff}" "$@" ;; esac\n`, { mode: 0o755 });
+      const html = path.join(dir, 'p.html');
+      fs.writeFileSync(html, '<!doctype html><body style="background:transparent"><div id="b" style="width:40px;height:40px;background:#f00"></div><script>window.seek=(t)=>{document.getElementById("b").style.marginLeft=t*50+"px"};</script>');
+      const output = path.join(dir, 'keep.mov');
+      fs.writeFileSync(output, 'the earlier video');
+      await assert.rejects(render({ entry: html, output, transparent: true, ffmpegPath: wrap, width: 160, height: 90, fps: 10, duration: 1, workers: 1, segmentSeconds: 0.5 }));
+      assert.equal(fs.readFileSync(output, 'utf8'), 'the earlier video');
+      assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes('.part')), []);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

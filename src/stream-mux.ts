@@ -39,15 +39,16 @@ export interface SegmentWriter {
  * is written next to its final place under a temporary name and renamed over it at the end: in the
  * same folder the rename moves no data, and a failed render leaves the previous file untouched. A
  * symbolic link is followed, so the file it points to is replaced, not the link. Anything else, such
- * as /dev/null, is written in place as before.
+ * as /dev/null, is written in place as before. `suffix` ends the temporary name, for ffmpeg, which picks
+ * the container by the extension.
  */
-function resolveWriteTarget(outputPath: string): { writePath: string; finalPath: string | null; mode?: number } {
+export function resolveWriteTarget(outputPath: string, suffix = ''): { writePath: string; finalPath: string | null; mode?: number } {
   let st: fs.Stats | null = null;
   try { st = fs.statSync(outputPath); } catch {}
   if (st && !st.isFile()) return { writePath: outputPath, finalPath: null };
   const finalPath = st ? fs.realpathSync(outputPath) : path.resolve(outputPath);
   const dir = path.dirname(finalPath);
-  const name = `.${path.basename(finalPath).slice(0, 180)}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.part`;
+  const name = `.${path.basename(finalPath).slice(0, 180)}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.part${suffix}`;
   return { writePath: path.join(dir, name), finalPath, ...(st ? { mode: st.mode & 0o7777 } : {}) };
 }
 

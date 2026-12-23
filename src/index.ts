@@ -70,7 +70,7 @@ import {
   type SegmentJob,
   type SegmentStats
 } from './pool.js';
-import { createSegmentWriter, type SegmentWriter } from './stream-mux.js';
+import { createSegmentWriter, resolveWriteTarget, type SegmentWriter } from './stream-mux.js';
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'vaapi' | 'vt' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'fx-bridge' | 'virtual-time';
@@ -290,6 +290,12 @@ export interface RenderOptions {
   atlas?: boolean;
   /** Preserve RGBA transparency and output ProRes 4444 (.mov) or VP9 alpha (.webm). */
   transparent?: boolean;
+  /**
+   * CPU backend: when the page's own window.seek(t) returns exactly false ("nothing changed since the
+   * last call"), repeat the last frame instead of drawing it again. Default false, and the return
+   * value is ignored: a page that returns false by accident would stand still.
+   */
+  holdFrames?: boolean;
   encoder?: EncoderChoice;
   /** Output container format: "mp4" (+faststart, default), "fmp4" (fragmented streaming MP4), "mov" (ProRes 4444 alpha), or "webm" (VP9 alpha). */
   format?: OutputFormat;
@@ -368,6 +374,8 @@ export interface RendererOptions {
   compositeTransforms?: boolean;
   atlas?: boolean;
   transparent?: boolean;
+  /** See RenderOptions.holdFrames. */
+  holdFrames?: boolean;
   encoder?: EncoderChoice;
   preset?: NvencPreset;
   qp?: number;
@@ -461,9 +469,6 @@ export function resolveOutputFormat(
   }
   if (format === 'mov' || format === 'webm') {
     throw new Error(`Format "${format}" requires --transparent (transparent: true).`);
-  }
-  if (ext === 'webm') {
-    throw new Error('Output ".webm" requires --transparent (VP9 alpha). Pass --transparent for WebM alpha, or use an .mp4 output path.');
   }
   return format ?? 'mp4';
 }
@@ -1670,6 +1675,35 @@ async function concatRawH264ToMp4(
   });
 }
 
+// Extensions ffmpeg itself maps to a container that holds H.264; anything else gets MP4.
+const FFMPEG_NAMES_CONTAINER = /\.(mp4|m4v|mov|mkv|ts|3gp)$/i;
+
+/** Runs write() on a temporary file beside outputPath and renames it over outputPath when that worked. */
+async function writeThenReplace(outputPath: string, write: (file: string) => void | Promise<void>): Promise<void> {
+  fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
+  const target = resolveWriteTarget(outputPath, path.extname(outputPath));
+  try {
+    await write(target.writePath);
+    if (target.finalPath) {
+      if (target.mode !== undefined) fs.chmodSync(target.writePath, target.mode);
+      fs.renameSync(target.writePath, target.finalPath);
+    }
+  } catch (err) {
+    if (target.finalPath) { try { fs.unlinkSync(target.writePath); } catch {} }
+    throw err;
+  }
+}
+
+/** Fails before the render, not after it, when ffmpeg lacks an encoder that WebM output needs. */
+function assertWebmEncoders(ffmpegBin: string, audio: AudioOption | undefined): void {
+  for (const name of ['libvpx-vp9', ...(audio && audio !== 'none' ? ['libopus'] : [])]) {
+    const r = spawnSync(ffmpegBin, ['-hide_banner', '-h', `encoder=${name}`], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+    if (!`${r.stdout}`.includes(`Encoder ${name}`)) {
+      throw new Error(`WebM output needs an ffmpeg with ${name}, and this one does not have it: ${ffmpegBin}. Use a full ffmpeg build, or a .mov output path.`);
+    }
+  }
+}
+
 async function concatSegments(
   ffmpegBin: string,
   segments: SegmentJob[],
@@ -1682,7 +1716,6 @@ async function concatSegments(
   bt709Vui = false,
   format: OutputFormat = 'mp4'
 ): Promise<void> {
-  fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
   const allRawH264 = format === 'mp4' && segments.length > 0 && segments.every((s, idx) => Boolean(segmentStats[idx]?.rawH264 && s.rawH264Path));
   if (allRawH264) {
     await concatRawH264ToMp4(ffmpegBin, segments.map((s) => s.rawH264Path!), outputPath, fps, audioSourcePath, durationSec, bt709Vui);
@@ -1699,7 +1732,7 @@ async function concatSegments(
   const faststartArgs = format === 'webm' ? [] : ['-movflags', '+faststart'];
   const containerArgs = format === 'webm'
     ? ['-metadata:s:v:0', 'alpha_mode=1', '-f', 'webm']
-    : (format === 'mov' ? ['-f', 'mov'] : ['-f', 'mp4']);
+    : (format === 'mov' ? ['-f', 'mov'] : (FFMPEG_NAMES_CONTAINER.test(outputPath) ? [] : ['-f', 'mp4']));
   const audioCodecArgs = format === 'webm' ? ['-c:a', 'libopus', '-b:a', '160k'] : ['-c:a', 'copy'];
   const audioMuxArgs = audioSourcePath
     ? [
@@ -2094,10 +2127,10 @@ async function muxOutput(params: {
     return { muxer: 'native-mp4', muxMs: Math.round(performance.now() - tMux), outputBytes };
   }
   const ff = params.ffmpegBin || resolveFfmpeg(params.ffmpegPathOpt);
-  await concatSegments(
-    ff, params.segments, params.segmentStats, params.outputPath, params.tmpDir, params.fps,
+  await writeThenReplace(params.outputPath, (file) => concatSegments(
+    ff, params.segments, params.segmentStats, file, params.tmpDir, params.fps,
     params.audioTrack?.sourcePath, params.durationSec, params.bt709Vui, params.format ?? 'mp4'
-  );
+  ));
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
@@ -2410,6 +2443,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       durationSec: options.duration,
       liveGpuProbe: attempt > 0
     });
+    if (format === 'webm') assertWebmEncoders(rc.ffmpegBin, options.audio);
     const useDirect = !transparent && shouldUseDirectStream(rc.encoder, rc.gpuCaps);
     const segmentSecondsOpt = options.segmentSeconds
       ?? (rc.backend === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
@@ -2464,7 +2498,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           electronBin, url, width: options.width, height: options.height, fps: options.fps,
           subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
-          backend: rc.backend, transparent,
+          backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: effectiveWorkers,
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
@@ -2711,7 +2745,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
       subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
       compositeTransforms: options.compositeTransforms !== false,
-      backend: rc.backend, transparent,
+      backend: rc.backend, transparent, holdFrames: options.holdFrames,
       blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
       ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: rc.requestedWorkers,
       expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
@@ -2729,7 +2763,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           electronBin, url: initialUrl, width: options.width, height: options.height, fps: options.fps,
           subframes: rc.subframes, seekMode: seekWire, loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
-          backend: rc.backend, transparent,
+          backend: rc.backend, transparent, holdFrames: options.holdFrames,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options, rc.backend), childEnv: cpuWebglPlan(options, rc.backend)?.env, workers: rc.requestedWorkers,
           tmpDir, waitReady: true
@@ -2786,6 +2820,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format === 'fmp4' && !canStreamFmp4(jobEncoder, rc.gpuCaps)) throw new Error('format "fmp4" requires the native D3D11 Direct NVENC engine.' + streamBackendHint());
       const useMemoryMux = !transparent && shouldUseMemoryMux(jobEncoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
       const ffmpegBin = useMemoryMux ? rc.ffmpegBin : (rc.ffmpegBin || resolveFfmpeg(options.ffmpegPath));
+      if (format === 'webm') assertWebmEncoders(ffmpegBin, job.audio);
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
       }

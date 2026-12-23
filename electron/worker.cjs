@@ -934,7 +934,7 @@ async function runWorkerSlot(slotId) {
       totalTexCaptured++;
       totalTexReleased++;
       const res = nativeAcc.processPaint(bmp, () => {});
-      if (macGpu && !bmp.__held) macPool.push(bmp);
+      if (macGpu && !bmp.__held && !macPool.includes(bmp)) macPool.push(bmp); // cpu-acc may have returned it
       if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
         if (res.status === 'ok') {
           sendNativeAck(res);
@@ -1470,6 +1470,7 @@ async function runWorkerSlot(slotId) {
       sub,
       ditherSeed: cfg.ditherSeed,
       transparent: Boolean(cfg.transparent),
+      holdFrames: Boolean(cfg.holdFrames),
       encoder: cfg.encoder || 'nvenc',
       fps: Number(cfg.fps) || 60,
       qp: Number.isFinite(Number(cfg.qp)) ? Number(cfg.qp) : 11,
@@ -2263,7 +2264,7 @@ async function runWorkerSlot(slotId) {
             sharedFrames: useShm,
             initialEpoch: segEpoch,
             nativeMode: Boolean(nativeAcc),
-            canReuseFrame: Boolean(cpuBackend && !atlas && !macVt),
+            canReuseFrame: Boolean(cfg.holdFrames && cpuBackend && !atlas && !macVt),
             lockstepFirstFrame: isVtSegment
           }) + ')'
         ),
