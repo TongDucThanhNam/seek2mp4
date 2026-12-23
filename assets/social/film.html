@@ -131,7 +131,7 @@ function text(s,size,depth,col,o=NOPE,fn,align=.5,font='A',tr=0){ const F=FONT[f
 
 // Flat printed labels: rasterised once into an atlas from the same outlines.
 const LAB={}; const ATN=2048; const atlasTex=gl.createTexture();
-function buildLabels(list){ const cv=new OffscreenCanvas(ATN,ATN),g=cv.getContext('2d',{willReadFrequently:true});g.fillStyle='#000';g.fillRect(0,0,ATN,ATN);g.fillStyle='#fff';let x=8,y=8,rowH=0; for(const[id,str,font='A',px=96,tr=0]of list){const F=FONT[font],w=strWidth(str,font,tr)*px,h=px*1.3; if(x+w+16>ATN){x=8;y+=rowH+10;rowH=0} rowH=max(rowH,h); let cx=x; for(let i=0;i<str.length;i++){const ch=str[i],q=F.g[ch];if(q&&q[1]){g.save();g.translate(cx,y+px*1.0);g.scale(px/1000,-px/1000);g.fill(new Path2D(q[1]));g.restore()}cx+=((ch===' '?(font==='M'?600:270):q?q[0]:500)+(F.k[ch+str[i+1]]||0)+tr)*px/1000}
+function buildLabels(list){ const cv=new OffscreenCanvas(ATN,ATN),g=cv.getContext('2d',{willReadFrequently:true});g.fillStyle='#000';g.fillRect(0,0,ATN,ATN);g.fillStyle='#fff';let x=8,y=8,rowH=0; for(const[id,str,font='A',size=96,tr=0]of list){const F=FONT[font],em=strWidth(str,font,tr),px=min(size,(ATN-24)/em),w=em*px,h=px*1.3; if(x+w+16>ATN){x=8;y+=rowH+10;rowH=0} rowH=max(rowH,h); let cx=x; for(let i=0;i<str.length;i++){const ch=str[i],q=F.g[ch];if(q&&q[1]){g.save();g.translate(cx,y+px*1.0);g.scale(px/1000,-px/1000);g.fill(new Path2D(q[1]));g.restore()}cx+=((ch===' '?(font==='M'?600:270):q?q[0]:500)+(F.k[ch+str[i+1]]||0)+tr)*px/1000}
     LAB[id]={u:[x/ATN,y/ATN,(x+w)/ATN,(y+h)/ATN],a:w/h,cap:F.cap/1300};x+=w+16} if(y+rowH>ATN)console.warn('label atlas overflow',y+rowH);
   const im=g.getImageData(0,0,ATN,ATN).data,one=new Uint8Array(ATN*ATN);for(let i=0;i<one.length;i++)one[i]=im[i*4]; gl.bindTexture(gl.TEXTURE_2D,atlasTex);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);gl.texImage2D(gl.TEXTURE_2D,0,gl.R8,ATN,ATN,0,gl.RED,gl.UNSIGNED_BYTE,one);gl.generateMipmap(gl.TEXTURE_2D);for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v) }
 // Label in the current XY plane; h is the cap height. ax: 0 left · .5 centre · 1 right
@@ -447,7 +447,7 @@ function timeWorld(t){ world2(C.org,{grid:.05});
 function finalNumber(t){ const s=(N.pw/N.s2m).toFixed(1)+'\u00d7',Z=3.9,wn=strWidth(s)*Z,fz=min(2.5,wn/strWidth('faster')),up=E.outB(inv(T14+.5,T14+.8,t),1.5),lift=up*(fz*.80+.10);
   push();at(EXO,.02+lift,-.2);text(s,Z,.85,C.ink,{r:.26},i=>{const b=T14+i*.09,a=inv(b,b+.15,t);if(a<=0)return 0;at(0,(1-E.inQ(a))*7,0);const q=thump(t,b+.15,.12,4,8)+thump(t,T14+.8,.03,5,9);sc(1+q*.6,1-q,1);return 1},.5);pop();
   if(up>0){push();at(EXO,.02,-.2);text('faster',fz,.6,C.paper,{r:.3,e:.12},()=>{sc(1,max(.02,up),1);return 1},.5);pop()}
-  const f=E.outC(inv(T14+.75,T14+1.05,t));if(f>0){push();at(EXO,.05,3.5);rx(-.95);sc(1,f,1);label('fine1',.178,C.ink,{e:0});at(0,.42,0);label('fine2',.178,C.ink,{e:0});pop()} }
+  const f=E.outC(inv(T14+.75,T14+1.05,t));if(f>0){push();at(EXO,.05,3.5);rx(-.95);sc(1,f,1);label('fine1',.178,C.ink,{e:0});at(0,.42,0);label('fine2',.178*min(1,1.06*LAB.fine1.a/LAB.fine2.a),C.ink,{e:0});pop()} }
 
 // ───────────────────────────── act seven: sign-off ─────────────────────────────
 function endWorld(t){ const u=t-T15,r=waveR(t,T15),a0=u-.12;
