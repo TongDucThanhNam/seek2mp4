@@ -705,6 +705,14 @@ async function runWorkerSlot(slotId) {
     }
   };
   ipcMain.on('seek2mp4-webgl-used', onWebglUsed);
+  const onContextLost = (ev, { webgl, tooMany }) => {
+    if (ev.sender !== wc || slotClosing || globalClosing) return;
+    triggerFatal(tooMany
+      ? 'The page opened more than 16 WebGL contexts, so Chromium dropped the oldest and its canvas would be blank in the video. Reuse contexts or release them.'
+      : `Chromium lost the ${webgl ? 'WebGL' : '2D'} context of a canvas while rendering, so its content would be missing from the video. `
+        + 'The GPU process or the graphics driver was probably restarted; render again, with fewer --workers if it repeats.');
+  };
+  ipcMain.on('seek2mp4-context-lost', onContextLost);
   // Canvas-to-canvas flag applies from the next segment if first seen mid-segment (never mid-capture).
   const onCanvasToCanvas = (ev) => {
     if (ev.sender !== wc || pageUsesCanvasToCanvas) return;
@@ -2417,6 +2425,7 @@ async function runWorkerSlot(slotId) {
   releaseShmWaiter(false);
   if (shmFrames) shmFrames.close();
   ipcMain.removeListener('seek2mp4-webgl-used', onWebglUsed);
+  ipcMain.removeListener('seek2mp4-context-lost', onContextLost);
   ipcMain.removeListener('seek2mp4-canvas-to-canvas', onCanvasToCanvas);
   ipcMain.removeListener('seek2mp4-sdft-text', onSdftText);
   ipcMain.removeListener('seek2mp4-canvas-text', onCanvasText);

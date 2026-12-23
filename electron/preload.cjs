@@ -63,12 +63,46 @@ if (typeof window !== 'undefined' && ipcRenderer) {
   const videoRedirect = require('./video-source-redirect.cjs').installVideoSourceRedirect(window, {
     deferCanvas2dPatch: true
   });
+  // Chromium blanks a canvas whose context it loses (GPU process crash, driver reset, more than 16
+  // WebGL contexts) and the page keeps running, so the video would be wrong without an error. A
+  // context the page gives up itself (three.js does on dispose) is not a loss.
+  const watchedCanvases = new WeakSet();
+  const givenUp = new WeakSet();
+  let webglCanvases = 0;
+  const watchContextLoss = (canvas, isWebgl) => {
+    if (watchedCanvases.has(canvas) || typeof canvas.addEventListener !== 'function') return;
+    watchedCanvases.add(canvas);
+    if (isWebgl) webglCanvases++;
+    canvas.addEventListener(isWebgl ? 'webglcontextlost' : 'contextlost', () => {
+      if (givenUp.has(canvas)) return;
+      // Over the limit Chromium drops the oldest context; one that is not in the page may be a leftover probe.
+      const tooMany = isWebgl && webglCanvases > 16;
+      if (tooMany && !canvas.isConnected) return;
+      // A 2D canvas beyond Chromium's size limits reports a loss too; it never had any content.
+      if (!isWebgl && (canvas.width > 65535 || canvas.height > 65535 || canvas.width * canvas.height > 16384 * 16384)) return;
+      try { ipcRenderer.send('seek2mp4-context-lost', { webgl: isWebgl, tooMany }); } catch {}
+    });
+  };
+  for (const Ctor of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+    if (!Ctor || !Ctor.prototype) continue;
+    const orig = Ctor.prototype.getExtension;
+    Ctor.prototype.getExtension = function (name) {
+      const ext = orig.apply(this, arguments);
+      if (ext && typeof ext.loseContext === 'function' && !Object.prototype.hasOwnProperty.call(ext, 'loseContext')) {
+        const { canvas } = this;
+        const lose = ext.loseContext;
+        ext.loseContext = function () { givenUp.add(canvas); return lose.call(ext); };
+      }
+      return ext;
+    };
+  }
   const watchWebgl = (Ctor) => {
     if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getContext !== 'function') return;
     const orig = Ctor.prototype.getContext;
     Ctor.prototype.getContext = function (type) {
       const res = orig.apply(this, arguments);
       if (res) {
+        if (type !== 'bitmaprenderer' && type !== 'webgpu') watchContextLoss(this, type !== '2d');
         if (videoRedirect && !isInternalOverlayCanvas(this)) {
           videoRedirect.markCanvasContextUsed();
         }

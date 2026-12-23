@@ -31,6 +31,8 @@ With the default `--seek auto`, seek2mp4 adapts, in this order:
 
 A page with none of these fails loudly after a 3 s grace period (reporting detected signals and any JS errors) unless `--allow-static` is passed. Force one adapter with `--seek custom|media|remotion|hyperframes|fx-bridge|virtual-time`.
 
+A render also stops with an error when Chromium loses the WebGL or 2D context of a canvas (the GPU process or the driver restarted, or the page opened more than 16 WebGL contexts), because that canvas would be blank from then on. Contexts the page releases itself do not count. Canvases drawn inside a web worker are not watched.
+
 ### Player pages (`window.__fx`)
 
 Some pages are players: a `requestAnimationFrame` loop that only moves time while playing, with play/pause controls. Virtual time cannot drive them, since nothing plays during a render. A player can publish a bridge:
@@ -101,11 +103,11 @@ Render the `index.html` of a bundle (`npx remotion bundle` writes it to `build/`
 seek2mp4 render build/index.html -o out.mp4 --composition HelloWorld --width 1920 --height 1080 --fps 30 --duration 5
 ```
 
-seek2mp4 drives the bundle the way `@remotion/renderer` does: it sets the render globals before the bundle runs (so the bundle does not boot the Studio), evaluates the compositions, runs `calculateMetadata()`, and before each frame waits until every `delayRender()` is released.
+seek2mp4 drives the bundle the way `@remotion/renderer` does: it sets the render globals before the bundle runs (so the bundle does not boot the Studio), evaluates the compositions, runs `calculateMetadata()`, and before each frame waits until every `delayRender()` is released, React has committed the frame and its fonts are loaded.
 
 - `--composition <id>` picks the composition; it can be left out when the bundle has only one. `--props <json|file.json>` sets input props (merged over `defaultProps`, like `remotion render --props`). API: `remotion: { composition, props }`.
 - `--width`/`--height` must match the composition; the error message gives its size, fps and frame count. `--fps` may differ: output frame `t` shows composition frame `floor(t * compositionFps)`.
-- Checked against `npx remotion render` on the HelloWorld template (Remotion 4.0.550): every frame matches the same composition frame. Remotion's headless Chrome draws generic `monospace` text in Courier New, seek2mp4 (like desktop Chrome) in Consolas.
+- Checked against `npx remotion render` on the HelloWorld template (Remotion 4.0.550): every frame matches the same composition frame. State set in effects, `useDeferredValue` and slow components were checked with React 18.3 and 19.2. Remotion's headless Chrome draws generic `monospace` text in Courier New, seek2mp4 (like desktop Chrome) in Consolas.
 - Not supported: `<OffthreadVideo>` (it needs Remotion's frame server) and page audio. `staticFile()` assets load from `file://`, which covers images and fonts but not `fetch()`. For an `http(s)` entry, pass `--seek remotion`: auto-detection reads the local `index.html`.
 
 ### HyperFrames

@@ -116,6 +116,34 @@ function primeRemotion(win, opts) {
         + (labels.length ? ` Open delayRender() handles: ${labels.join(', ')}.` : '')));
     }, timeoutMs);
   });
+  // Remotion releases its frame handle in the next rAF and assumes React has committed by then; an
+  // offscreen rAF can run before React's task. React reports each commit's root to this hook, and
+  // root.pendingLanes is 0 once no update is waiting. Two tasks let passive effects run in between.
+  const roots = new Set();
+  const hook = win.__REACT_DEVTOOLS_GLOBAL_HOOK__ || (win.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    supportsFiber: true, renderers: new Map(), inject: () => 1, onCommitFiberUnmount() {}
+  });
+  const onCommit = hook.onCommitFiberRoot;
+  hook.onCommitFiberRoot = function (id, root, ...rest) {
+    roots.add(root);
+    return onCommit && onCommit.call(this, id, root, ...rest);
+  };
+  const { port1, port2 } = new MessageChannel();
+  const task = () => new Promise((r) => { port1.onmessage = r; port2.postMessage(0); });
+  // Reading layout starts the loads of fonts this frame uses for the first time; @remotion/renderer waits for them too.
+  const fonts = () => { void win.document.body.offsetWidth; return win.document.fonts.ready; };
+  const busy = () => ready !== true || win.document.fonts.status === 'loading' || Array.from(roots).some((r) => r.pendingLanes !== 0);
+  win.__seek2mp4RemotionSettled = async (label) => {
+    if (roots.size === 0) throw new Error('seek2mp4 cannot see React commits in this Remotion bundle, so frames could be stale.');
+    const deadline = performance.now() + 30000;
+    for (let quiet = 0; quiet < 3;) {
+      await win.__seek2mp4RemotionReady(label);
+      await fonts();
+      quiet = busy() ? 0 : quiet + 1;
+      if (performance.now() > deadline) throw new Error(`React still had pending updates after 30 s while ${label}.`);
+      await task();
+    }
+  };
   win.__seek2mp4RemotionPrimed = true;
 }
 

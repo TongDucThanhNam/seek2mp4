@@ -1083,8 +1083,9 @@ function installRemotionAdapter(opts, remotionOpts) {
     const last = meta.durationInFrames - 1;
     window.seek = (t) => {
       const f = Math.min(last, Math.max(0, Math.floor((Number(t) || 0) * meta.fps + 1e-6)));
+      document.body.style.background = 'black'; // as @remotion/renderer does before each capture
       window.remotion_setFrame(f, id, 1);
-      return ready(`rendering frame ${f} of "${id}"`);
+      return window.__seek2mp4RemotionSettled(`rendering frame ${f} of "${id}"`);
     };
     return { installed: true, driver: `remotion(${id})`, destroy: () => {} };
   })();

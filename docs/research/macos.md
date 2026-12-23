@@ -81,6 +81,6 @@ Phiên bản lấy từ header của SDK trong Xcode 27.2. Chưa cái nào đư�
 
 - **Máy ảo có thể mất encoder phần cứng giữa chừng.** Cùng một máy: mới khởi động thì `--encoder vt` chạy được, vài chục phút sau `VTCompressionSessionCreate` chờ 30 s rồi trả -12903. Khi đó mọi thứ hỏi VideoToolbox đều chậm theo bội số của 15 s. `mac-probe` in dòng "Hardware H.264 encoder" để biết.
 - **Electron có thể kẹt lúc thoát trên máy ảo ở trạng thái đó**, làm trượt hai test `pool.close()` và `non-blocking CLI exit`. `main` cũng vậy; khởi động lại máy là hết.
-- **Mất context WebGL là hình sai mà không báo lỗi** ([open-work.md](open-work.md)). Thấy hash lệch thì so từng frame trước khi nghi encoder.
+- **Mất context WebGL** từng cho hình sai mà không báo lỗi; giờ render dừng với thông báo rõ. Thấy hash lệch thì so từng frame trước khi nghi encoder.
 - `--stats` vẫn ghi "software compositor" khi đang capture bằng Metal. Đừng dùng dòng đó để biết đường nào đang chạy.
 - GPU ảo không cho đọc mức bận, nên "trang nặng nghẽn ở GPU" trên máy ảo là suy luận.
