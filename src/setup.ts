@@ -21,8 +21,7 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
-import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeAmf, probeNvenc, probeQsv, probeVt, type GpuCapabilities } from './index.js';
-import { probeMacH264Decode, type MacH264Decode } from './mac-video-decode.js';
+import { getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeQsv, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -100,7 +99,7 @@ function indent(text: string): string {
   return text.split('\n').map((l) => '        ' + l).join('\n');
 }
 
-function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nvencListed: boolean; qsvListed: boolean; amfListed: boolean; vtListed: boolean } {
+function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nvencListed: boolean; qsvListed: boolean; amfListed: boolean } {
   const ver = spawnSync(ffmpegBin, ['-hide_banner', '-version'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const enc = spawnSync(ffmpegBin, ['-hide_banner', '-encoders'], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   const version = (ver.stdout || '').split(/\r?\n/)[0]?.replace(/\s*Copyright.*$/, '').replace(/^ffmpeg version /, '').trim() || 'unknown version';
@@ -110,8 +109,7 @@ function ffmpegEncoders(ffmpegBin: string): { version: string; x264: boolean; nv
     x264: /\blibx264\b/.test(list),
     nvencListed: /\bh264_nvenc\b/.test(list),
     qsvListed: /\bh264_qsv\b/.test(list),
-    amfListed: /\bh264_amf\b/.test(list),
-    vtListed: /\bh264_videotoolbox\b/.test(list)
+    amfListed: /\bh264_amf\b/.test(list)
   };
 }
 
@@ -206,7 +204,7 @@ export interface SetupFix {
 }
 
 export interface SetupCheck {
-  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'encoder' | 'nvof' | 'ffmpeg' | 'self-test' | 'video-decode';
+  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'encoder' | 'nvof' | 'ffmpeg' | 'self-test';
   status: CheckStatus;
   summary: string;
   detail?: string;
@@ -237,10 +235,6 @@ interface SetupState {
   encoderProbe?: EncoderProbeCache;
   /** NVIDIA driver build (findNvidiaWebgl().key) whose WebGL setup verified for the Linux CPU backend. */
   cpuWebglKey?: string;
-  /** False when macOS GPU capture failed the self-test and setup fell back to software compositing. */
-  macGpuCapture?: boolean;
-  /** Whether VideoToolbox decodes H.264 in hardware (macOS VMs only), for the macOS build it was asked on. */
-  macH264Decode?: MacH264Decode;
 }
 
 interface EncoderProbeCache {
@@ -248,7 +242,6 @@ interface EncoderProbeCache {
   nvenc: boolean;
   qsv: boolean;
   amf: boolean;
-  vt?: boolean;
 }
 
 /**
@@ -268,15 +261,14 @@ export function encoderProbeKey(ffmpegBin: string): string {
  * Hardware-encoder availability recorded by the last successful setup for this exact ffmpeg binary
  * and GPU driver, or null (probe live). SEEK2MP4_ENCODER_PROBE_CACHE=0 always probes live.
  */
-export function readCachedEncoderProbe(ffmpegBin: string): { nvenc: boolean; qsv: boolean; amf: boolean; vt: boolean } | null {
+export function readCachedEncoderProbe(ffmpegBin: string): { nvenc: boolean; qsv: boolean; amf: boolean } | null {
   if (process.env.SEEK2MP4_ENCODER_PROBE_CACHE === '0') return null;
   try {
     const state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
     if (state.v !== 1 || state.packageVersion !== packageVersion()) return null;
     const c = state.encoderProbe;
     if (!c || typeof c.key !== 'string' || c.key !== encoderProbeKey(ffmpegBin)) return null;
-    if (process.platform === 'darwin' && typeof c.vt !== 'boolean') return null;
-    return { nvenc: c.nvenc === true, qsv: c.qsv === true, amf: c.amf === true, vt: c.vt === true };
+    return { nvenc: c.nvenc === true, qsv: c.qsv === true, amf: c.amf === true };
   } catch {
     return null;
   }
@@ -436,7 +428,6 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const checks: SetupCheck[] = [];
   const self = selfCmd();
   const statePath = setupStatePath();
-  let macGpuFallback = false;
 
   checks.push(nodeVersionOk()
     ? { id: 'node', status: 'ok', summary: `Node.js ${process.versions.node}` }
@@ -477,16 +468,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   }
   if (electronBin) {
     try {
-      if (!cpuWebglKey) {
-        try {
-          renderer = await probeGpu(electronBin, backend);
-        } catch (gpuErr) {
-          if (!(process.platform === 'darwin' && macGpuCapture() && process.env.SEEK2MP4_MAC_GPU !== '0')) throw gpuErr;
-          process.env.SEEK2MP4_MAC_GPU = '0';
-          macGpuFallback = true;
-          renderer = await probeGpu(electronBin, backend);
-        }
-      }
+      if (!cpuWebglKey) renderer = await probeGpu(electronBin, backend);
       metalWebgl = backend === 'cpu' && !cpuWebglKey && /\bMetal\b/i.test(renderer);
       checks.push(backend === 'cpu' && metalWebgl && macGpuCapture()
         ? {
@@ -560,6 +542,15 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const directEncode = backend !== 'cpu' && (caps.nvencAvailable || mfKind !== null);
   if (backend === 'cpu') {
     // Encoding goes through ffmpeg; the ffmpeg check below reports which encoders it has.
+    // --encoder vt is the exception: electron/mac-vt.node encodes on the media engine without ffmpeg.
+    // It is not in the npm package (node scripts/build-mac-vt.mjs builds it), so setup only checks it
+    // once it was built, with the same probe render() uses.
+    if (process.platform === 'darwin' && fs.existsSync(path.join(electronDir(), 'mac-vt.node'))) {
+      const vt = nativeVtStatus();
+      checks.push(vt.ok
+        ? { id: 'encoder', status: 'ok', summary: '--encoder vt: VideoToolbox on the media engine (electron/mac-vt.node; ffmpeg not needed)' }
+        : { id: 'encoder', status: 'warn', summary: `--encoder vt will not work: ${vt.reason}` });
+    }
   } else if (mfKind) {
     checks.push({
       id: 'encoder', status: 'ok',
@@ -592,14 +583,13 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   };
   try {
     const bin = resolveFfmpeg(options.ffmpegPath);
-    const { version, x264, nvencListed, qsvListed, amfListed, vtListed } = ffmpegEncoders(bin);
-    const vt = vtListed && probeVt(bin);
+    const { version, x264, nvencListed, qsvListed, amfListed } = ffmpegEncoders(bin);
     const qsv = qsvListed && probeQsv(bin);
     const amf = amfListed && probeAmf(bin);
     const nvenc = nvencListed && probeNvenc(bin);
-    try { encoderProbe = { key: encoderProbeKey(bin), nvenc, qsv, amf, vt }; } catch {}
-    const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}${process.platform === 'darwin' ? `, h264_videotoolbox ${vt ? 'yes' : 'no'}` : ''}, libx264 ${x264 ? 'yes' : 'no'}`;
-    if (!x264 && !nvenc && !qsv && !amf && !vt) {
+    try { encoderProbe = { key: encoderProbeKey(bin), nvenc, qsv, amf }; } catch {}
+    const encoders = `h264_nvenc ${nvenc ? 'yes' : 'no'}, h264_qsv ${qsv ? 'yes' : 'no'}, h264_amf ${amf ? 'yes' : 'no'}, libx264 ${x264 ? 'yes' : 'no'}`;
+    if (!x264 && !nvenc && !qsv && !amf) {
       checks.push({
         id: 'ffmpeg', status: directEncode ? 'warn' : 'fail',
         summary: `ffmpeg ${version} has no working H.264 encoder`, detail: `${bin}\nUse a full build such as gyan.dev "release essentials".`, fix: ffmpegFix
@@ -626,29 +616,11 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       if (cpuWebglKey && prevWebgl === undefined) process.env.SEEK2MP4_CPU_WEBGL = 'nvidia';
       let t: { ms: number; encoder: string };
       try {
-        try {
-          t = await selfTest(options.ffmpegPath);
-        } catch (gpuErr) {
-          if (!(process.platform === 'darwin' && macGpuCapture() && process.env.SEEK2MP4_MAC_GPU !== '0')) throw gpuErr;
-          process.env.SEEK2MP4_MAC_GPU = '0';
-          macGpuFallback = true;
-          t = await selfTest(options.ffmpegPath);
-        }
+        t = await selfTest(options.ffmpegPath);
       } finally {
         if (prevWebgl === undefined) delete process.env.SEEK2MP4_CPU_WEBGL;
       }
-      checks.push({
-        id: 'self-test', status: 'ok',
-        summary: `Rendered a 1 s self-test in ${(t.ms / 1000).toFixed(2)} s (${t.encoder})`
-          + (macGpuFallback ? '; macOS GPU capture failed, using software compositing' : '')
-      });
-      if (macGpuFallback) {
-        const gpuCheck = checks.find((c) => c.id === 'gpu');
-        if (gpuCheck) {
-          gpuCheck.status = 'warn';
-          gpuCheck.summary = 'Portable CPU backend: CPU compositing after macOS GPU capture failed';
-        }
-      }
+      checks.push({ id: 'self-test', status: 'ok', summary: `Rendered a 1 s self-test in ${(t.ms / 1000).toFixed(2)} s (${t.encoder})` });
     } catch (err) {
       checks.push({ id: 'self-test', status: 'fail', summary: 'Self-test render failed', detail: errorMessage(err) });
     }
@@ -656,15 +628,6 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
 
   const ok = !checks.some((c) => c.status === 'fail');
   if (ok) {
-    const macH264Decode = probeMacH264Decode();
-    if (macH264Decode) {
-      checks.push({
-        id: 'video-decode', status: 'ok',
-        summary: macH264Decode.hardware
-          ? 'Hardware H.264 decode works in this macOS VM'
-          : 'No hardware H.264 decode in this macOS VM: pages that play only local H.264 files skip Chromium\'s ~15 s wait for it'
-      });
-    }
     const state: SetupState = {
       v: 1,
       packageVersion: packageVersion(),
@@ -677,9 +640,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       checkedAt: new Date().toISOString(),
       ...(gpuKey && !process.env.SEEK2MP4_NVENC_ENGINES ? { gpuKey, gpuCaps: caps } : {}),
       ...(encoderProbe ? { encoderProbe } : {}),
-      ...(cpuWebglKey ? { cpuWebglKey } : {}),
-      ...(process.platform === 'darwin' ? { macGpuCapture: !macGpuFallback && macGpuCapture() } : {}),
-      ...(macH264Decode ? { macH264Decode } : {})
+      ...(cpuWebglKey ? { cpuWebglKey } : {})
     };
     try {
       fs.mkdirSync(path.dirname(statePath), { recursive: true });

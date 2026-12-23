@@ -3,11 +3,13 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
-const { pathToFileURL } = require('node:url');
+const { fileURLToPath, pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
 const { createVtAddon } = require('./vt-acc.cjs');
+const { shmCaptureSupported, isFrameMarker, createShmFrameSource } = require('./shm-frames.cjs');
+const { HEADER_BYTES, isAnimatedImage } = require('./animated-image.cjs');
 const { chooseAtlasGrid, chooseTemporalAtlasGrid } = require('./atlas-grid.cjs');
 const { resolvePaintRate, collectChromiumSwitches, IDLE_PUMP_PAINT_RATE } = require('./paint-rate.cjs');
 
@@ -28,13 +30,13 @@ const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 // electron/cpu-acc.cjs stands in for the D3D11 addon; everything downstream (marker protocol,
 // segments, ffmpeg) is shared with the Windows GPU backend.
 const cpuBackend = cfg.backend === 'cpu';
+// Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
+const shmCapture = cpuBackend && shmCaptureSupported();
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = '1';
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=metal')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = 'metal';
-// macOS GPU capture: Chromium composites on Metal and paints into an IOSurface, which
-// mac-iosurface.node copies into a pooled Buffer. Everything after that is the CPU pipeline.
-const macGpu = cpuBackend && process.platform === 'darwin'
-  && (cfg.chromiumArgs || []).includes('--use-angle=metal')
-  && !(cfg.chromiumArgs || []).includes('--disable-gpu-compositing');
+// macOS GPU capture (env.ts MAC_GPU_ARGS): Chromium composites on Metal and paints into an IOSurface,
+// which mac-iosurface.node copies into a pooled Buffer. Everything after that is the CPU pipeline.
+const macGpu = cpuBackend && process.platform === 'darwin' && (cfg.chromiumArgs || []).includes('--enable-gpu-rasterization');
 // --encoder vt skips that copy: the IOSurface goes to Metal and VideoToolbox (electron/vt-acc.cjs), on
 // the shared-texture path of the Windows engine.
 const macVt = macGpu && cfg.encoder === 'vt';
@@ -168,19 +170,21 @@ const uploadAvccSegment = (binPort, tokenHex, segIndex, avcc) => new Promise((re
   sock.on('close', () => { if (!settled) done(new Error('Binary AVCC upload socket closed before ACK')); });
   sock.on('connect', () => {
     const tokenBuf = Buffer.from(String(tokenHex || ''), 'ascii');
-    const hdr = Buffer.allocUnsafe(24);
+    const hdr = Buffer.allocUnsafe(28);
     hdr.writeUInt32LE(segIndex >>> 0, 0);
     hdr.writeUInt32LE((avcc.sps ? avcc.sps.length : 0) >>> 0, 4);
     hdr.writeUInt32LE((avcc.pps ? avcc.pps.length : 0) >>> 0, 8);
     hdr.writeUInt32LE((avcc.sampleSizes ? avcc.sampleSizes.length : 0) >>> 0, 12);
     hdr.writeUInt32LE((avcc.syncSamples ? avcc.syncSamples.length : 0) >>> 0, 16);
-    hdr.writeUInt32LE((avcc.mdat ? avcc.mdat.length : 0) >>> 0, 20);
+    hdr.writeUInt32LE((avcc.displayOrder ? avcc.displayOrder.length : 0) >>> 0, 20);
+    hdr.writeUInt32LE((avcc.mdat ? avcc.mdat.length : 0) >>> 0, 24);
     sock.write(tokenBuf);
     sock.write(hdr);
     if (avcc.sps && avcc.sps.length) sock.write(avcc.sps);
     if (avcc.pps && avcc.pps.length) sock.write(avcc.pps);
     if (avcc.sampleSizes && avcc.sampleSizes.length) sock.write(avcc.sampleSizes);
     if (avcc.syncSamples && avcc.syncSamples.length) sock.write(avcc.syncSamples);
+    if (avcc.displayOrder && avcc.displayOrder.length) sock.write(avcc.displayOrder);
     if (avcc.mdat && avcc.mdat.length) sock.write(avcc.mdat);
   });
 });
@@ -525,9 +529,40 @@ async function runWorkerSlot(slotId) {
     pageLoadWarnings.push(msg);
   };
   const isIgnoredSubresourceUrl = (u) => !u || typeof u !== 'string' || /\/favicon\.ico(?:[?#]|$)/i.test(u);
+  // Shared-memory capture is off for the rest of this slot once any page of it has loaded an animated
+  // image (animated-image.cjs). For good, because a later page may get the image from Blink's cache.
+  let sawAnimatedImage = false;
+  const noteImage = async ({ url, responseHeaders }) => {
+    try {
+      let head;
+      if (url.startsWith('file:')) {
+        const fh = await fs.promises.open(fileURLToPath(url));
+        try { head = (await fh.read(Buffer.alloc(HEADER_BYTES), 0, HEADER_BYTES, 0)); } finally { await fh.close(); }
+        head = head.buffer.subarray(0, head.bytesRead);
+      } else {
+        const type = String(Object.entries(responseHeaders || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] || '');
+        if (/image\/(jpeg|svg|bmp|x-icon|vnd)/i.test(type)) return;
+        const reader = (await wc.session.fetch(url, { cache: 'force-cache' })).body.getReader();
+        const parts = [];
+        for (let n = 0; n < HEADER_BYTES;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          parts.push(value);
+          n += value.length;
+        }
+        reader.cancel().catch(() => {});
+        head = Buffer.concat(parts);
+      }
+      if (isAnimatedImage(head)) sawAnimatedImage = true;
+    } catch {
+      sawAnimatedImage = true; // cannot tell: assume the slower, safe path is needed
+    }
+  };
   if (wc.session && wc.session.webRequest) {
     wc.session.webRequest.onCompleted((details) => {
-      if (!preparingPage || details.webContentsId !== wc.id) return;
+      if (details.webContentsId !== wc.id) return;
+      if (shmCapture && details.resourceType === 'image' && !sawAnimatedImage) noteImage(details);
+      if (!preparingPage) return;
       if (details.statusCode >= 400 && !isIgnoredSubresourceUrl(details.url)) {
         addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (HTTP ${details.statusCode})`);
       }
@@ -736,11 +771,154 @@ async function runWorkerSlot(slotId) {
   ipcMain.on('seek2mp4-painted-req', onPaintedReq);
   ipcMain.on('seek2mp4-invalidate', onInvalidate);
 
+  // Shared-memory capture (CPU backend, Linux x64): see shm-frames.cjs.
+  // (the marker needs 24 px of width)
+  const shmFrames = shmCapture && W >= 24 ? createShmFrameSource({ width: W, rows: H + 1 }) : null;
+  let pageNeedsPaint = false;
+  let shmFailures = 0;
+  let onShmProbePaint = null;
+  let shmPolling = false;
+  let shmPollTimer = null;
+  let shmRead = { id: 0, epoch: -1 }; // the last frame read from shared memory
+  let shmWaiter = null; // the page's pending 'seek2mp4-await-read'
+  let segSharedMemory = false; // whether the whole current segment was read from shared memory
+  const stopShmCapture = () => {
+    if (!shmPolling) return;
+    shmPolling = false;
+    if (capturing) segSharedMemory = false; // stopped before the segment was complete
+    if (shmPollTimer) { clearTimeout(shmPollTimer); shmPollTimer = null; }
+    if (!wc.isDestroyed()) wc.startPainting();
+    releaseShmWaiter(false);
+  };
+  const releaseShmWaiter = (wasRead) => {
+    if (!shmWaiter) return;
+    const { event, timer } = shmWaiter;
+    shmWaiter = null;
+    clearTimeout(timer);
+    try { event.returnValue = wasRead; } catch {} // the page may be gone
+  };
+  // sendSync from the page once it has worked out frame N + 1: answered true when frame N has been
+  // read, false when capture is back on 'paint' events.
+  // If the compositor does not draw N, the page is blocked and cannot nudge it, so after 3 s capture
+  // goes back to 'paint' events, which are safe with several frames in flight.
+  const onAwaitRead = (event, msg) => {
+    if (event.sender !== wc) return;
+    if (!shmPolling || msg.epoch !== shmRead.epoch) { event.returnValue = false; return; }
+    if (shmRead.id >= msg.id) { event.returnValue = true; return; }
+    shmWaiter = {
+      event,
+      id: msg.id,
+      timer: setTimeout(() => { shmFailures++; stopShmCapture(); }, 3000)
+    };
+  };
+  ipcMain.on('seek2mp4-await-read', onAwaitRead);
+  // Sent with sendSync before the page commits a frame that may draw above the marker. The page has
+  // waited for every earlier frame to be read, so all later ones arrive as 'paint' events.
+  const onNeedsPaint = (e) => {
+    if (e.sender !== wc) return;
+    pageNeedsPaint = true;
+    stopShmCapture();
+    e.returnValue = true;
+  };
+  ipcMain.on('seek2mp4-needs-paint', onNeedsPaint);
+  const prepareShmCapture = async () => {
+    if (!shmFrames || pageNeedsPaint || sawAnimatedImage || shmFailures >= 2 || !nativeAcc) return false;
+    try {
+      if (shmFrames.isCurrent()) return true;
+    } catch {}
+    // A 'paint' that comes from a real draw is emitted while viz waits for Electron, so the region
+    // still holds that frame. invalidate() would not do: it repeats Electron's old copy while viz may
+    // already be drawing the next frame. So draw two frames by flipping the spare pixel.
+    const ok = await new Promise((resolve) => {
+      const done = (v) => {
+        clearTimeout(timer);
+        onShmProbePaint = null;
+        resolve(v);
+      };
+      const timer = setTimeout(() => done(false), 1000);
+      onShmProbePaint = (image) => {
+        try { if (shmFrames.verify(image.toBitmap())) done(true); } catch { done(false); }
+      };
+      wc.executeJavaScript(`new Promise((res) => {
+        const nraf = window.__seek2mp4VT ? window.__seek2mp4VT.natives.raf : requestAnimationFrame;
+        const set = (c) => { if (window.__mk2) window.__mk2.style.background = c; };
+        nraf(() => { set('rgb(1,0,0)'); nraf(() => { set('rgb(0,0,0)'); nraf(() => nraf(res)); }); });
+      })`).then(() => setTimeout(() => done(false), 50), () => done(false));
+    });
+    if (!ok) shmFailures++;
+    return ok;
+  };
+  const startShmCapture = () => {
+    wc.stopPainting();
+    shmPolling = true;
+    // A timer wake-up costs ~0.12 ms of CPU (Electron's message pump plus libuv), so checking every
+    // millisecond would burn over a tenth of a core per worker. Sleep until shortly before the fastest
+    // of the last frames would have arrived; waking 1 ms early lets the estimate shrink again.
+    const recent = [];
+    let ackAt = performance.now();
+    let waiting = false;
+    const frame = {
+      marker: shmFrames.marker,
+      readInto: shmFrames.readInto,
+      onRead: (res) => {
+        if (slotClosing || globalClosing || wc.isDestroyed()) return;
+        shmRead = { id: res.id, epoch: res.epoch };
+        // An animated image turned up. This frame is done and the page has not sent the next one yet,
+        // so 'paint' events take over without losing a frame.
+        if (sawAnimatedImage) stopShmCapture();
+        else if (shmWaiter && res.id >= shmWaiter.id) releaseShmWaiter(true);
+        recordFrameAck(res.id);
+        wc.send('ctrl', { type: 'ack', id: res.id, epoch: res.epoch, done: res.done });
+        const now = performance.now();
+        if (seenAt > 0) {
+          recent.push(seenAt - ackAt);
+          if (recent.length > 8) recent.shift();
+        }
+        ackAt = now;
+        waiting = true;
+      }
+    };
+    let seenAt = 0;
+    const poll = () => {
+      shmPollTimer = null;
+      if (!shmPolling || slotClosing || globalClosing || !capturing || !nativeAcc || wc.isDestroyed()) return;
+      let m;
+      try {
+        m = shmFrames.readMarker();
+      } catch {
+        // The region is gone (Chromium restarted its GPU process or resized the surface). No part of
+        // this frame was used yet: the page redraws a frame that gets no ack, and 'paint' delivers it.
+        shmFailures++;
+        stopShmCapture();
+        return;
+      }
+      try {
+        // 'need_drain' (ffmpeg is behind) leaves the frame in place for the next look.
+        if (isFrameMarker(m, shmRead.id + 1, shmRead.epoch)) {
+          seenAt = performance.now();
+          nativeAcc.processPaint(frame, () => {});
+        }
+      } catch (err) {
+        triggerFatal('seek2mp4 shared-memory capture failed: ' + (err && err.message ? err.message : err)
+          + ' (set SEEK2MP4_SHM_CAPTURE=0 to use paint events)');
+        return;
+      }
+      if (!shmPolling) return;
+      const sleepMs = waiting && recent.length >= 4
+        ? Math.min(...recent) - 1 - (performance.now() - ackAt)
+        : 1;
+      waiting = false;
+      shmPollTimer = setTimeout(poll, Math.max(1, Math.min(100, Math.floor(sleepMs))));
+    };
+    shmPollTimer = setTimeout(poll, 1);
+  };
+
   if (cpuBackend && !macVt) {
     // Software OSR: `image` is the whole W x (H + 1) view as a BGRA bitmap in system memory.
     // macOS GPU capture: bitmaps the accumulator is done with come back here (cpu-acc's __pool).
     const macPool = [];
     wc.on('paint', (e, _dirty, image) => {
+      if (onShmProbePaint && image) onShmProbePaint(image);
       const tex = macGpu ? e.texture : null;
       if (slotClosing || globalClosing || !accReady || !capturing || !nativeAcc) {
         if (tex) try { tex.release(); } catch {}
@@ -947,7 +1125,8 @@ async function runWorkerSlot(slotId) {
     })()`);
     const css =
       `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
-      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk!important}`
+      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk!important${shmCapture ? ';will-change:transform' : ''}}`
+      + '#__mk:popover-open{right:auto;bottom:auto;margin:0;border:0;padding:0;overflow:hidden}'
       + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk2!important}`
       + `::view-transition-group(__seek2mp4_mk),::view-transition-group(__seek2mp4_mk2){animation:none!important;z-index:2147483647!important}`
       + `::view-transition-image-pair(__seek2mp4_mk),::view-transition-image-pair(__seek2mp4_mk2){animation:none!important}`
@@ -974,6 +1153,7 @@ async function runWorkerSlot(slotId) {
   const prepareSourcePage = async (targetUrl = currentUrl, targetSeekMode = currentSeekMode) => {
     if (!targetUrl) return;
     currentUrl = targetUrl;
+    pageNeedsPaint = false; // the new page starts with nothing above the marker
     currentSeekMode = targetSeekMode || 'auto';
     pageUsesWebgl = false;
     pageUsesCanvasToCanvas = false;
@@ -1015,7 +1195,8 @@ async function runWorkerSlot(slotId) {
       : '';
     const css =
       `html{position:relative;width:${W}px!important;height:${H}px!important;overflow:hidden!important}`
-      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk!important}`
+      + `#__mk{position:fixed;left:0;top:${H}px;width:8px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk!important${shmCapture ? ';will-change:transform' : ''}}`
+      + '#__mk:popover-open{right:auto;bottom:auto;margin:0;border:0;padding:0;overflow:hidden}'
       + `#__mk2{position:fixed;left:8px;top:${H}px;width:1px;height:1px;z-index:2147483647;background:rgb(0,0,0);pointer-events:none;view-transition-name:__seek2mp4_mk2!important}`
       + `::view-transition-group(__seek2mp4_mk),::view-transition-group(__seek2mp4_mk2){animation:none!important;z-index:2147483647!important}`
       + `::view-transition-image-pair(__seek2mp4_mk),::view-transition-image-pair(__seek2mp4_mk2){animation:none!important}`
@@ -1023,7 +1204,7 @@ async function runWorkerSlot(slotId) {
       + `::view-transition-new(__seek2mp4_mk),::view-transition-new(__seek2mp4_mk2){animation:none!important;mix-blend-mode:normal!important}`;
     const adapterOpts = JSON.stringify({
       fps: Number(cfg.fps) || 60,
-      subframes: Math.max(1, Number(cfg.sub || cfg.subframes) || 1),
+      subframes: Math.max(1, Number(cfg.vtSteps || cfg.sub || cfg.subframes) || 1),
       mode: currentSeekMode || 'auto',
       width: W,
       height: H,
@@ -1921,6 +2102,13 @@ async function runWorkerSlot(slotId) {
       isOwner: true
     };
 
+    // Without an ffmpeg command the engine itself has to encode. When its encoder had not started,
+    // every frame used to be dropped and the segment still reported success (issue #4).
+    if (!(nativeAcc && nativeAcc.nvencActive) && !(Array.isArray(cmd.ffmpegArgs) && cmd.ffmpegArgs.length > 0)) {
+      throw new Error(`The "${cfg.encoder || 'nvenc'}" encoder did not start on "${loadInfo.gpuRenderer}", and this render was started without ffmpeg as a fallback. `
+        + 'If the GPU or its Windows graphics preference changed, run "seek2mp4 setup" again; --encoder x264 encodes with ffmpeg.');
+    }
+
     const beginPayload = {
       segIndex: cmd.segIndex,
       segEpoch: drainEpoch,
@@ -1979,7 +2167,13 @@ async function runWorkerSlot(slotId) {
       await acc.webContents.executeJavaScript('window.__startCapture()');
     }
     pendingPaintReq = null;
+    const useShm = segFrames > 0 && await prepareShmCapture();
+    segSharedMemory = useShm;
     capturing = true;
+    if (useShm) {
+      shmRead = { id: 0, epoch: segEpoch };
+      startShmCapture();
+    }
     segFrameMs = new Array(segFrames).fill(0);
     segDoneFrames = 0;
     segFrameStep = atlas ? atlas.steps : sub;
@@ -1994,7 +2188,8 @@ async function runWorkerSlot(slotId) {
             times: runTimes,
             sub: atlas ? atlas.steps : sub,
             frames: segFrames,
-            maxInFlight: segMaxInFlight,
+            maxInFlight: useShm ? Math.min(2, segMaxInFlight) : segMaxInFlight,
+            sharedFrames: useShm,
             initialEpoch: segEpoch,
             nativeMode: Boolean(nativeAcc),
             lockstepFirstFrame: isVtSegment
@@ -2005,6 +2200,7 @@ async function runWorkerSlot(slotId) {
     } finally {
       capturing = false;
       inSegment = false;
+      stopShmCapture();
       if (pendingTruncateMeta && pendingTruncateMeta.segIndex === cmd.segIndex && pendingTruncateMeta.chunkId === 0) {
         emit({
           type: 'truncate-ack',
@@ -2095,6 +2291,7 @@ async function runWorkerSlot(slotId) {
       captureGaps: fin.captureGaps || 0,
       markerDisagreements: fin.markerDisagreements || 0,
       compositorKicks: compositorKicks - kicksAtSegStart,
+      sharedMemory: segSharedMemory,
       syncsCreated: fin.syncsCreated || 0,
       syncsDeleted: fin.syncsDeleted || 0,
       leakedTextures: leakedAfterSeg,
@@ -2139,6 +2336,11 @@ async function runWorkerSlot(slotId) {
   if (idleThrottleTimer) { clearTimeout(idleThrottleTimer); idleThrottleTimer = null; }
   ipcMain.removeListener('seek2mp4-painted-req', onPaintedReq);
   ipcMain.removeListener('seek2mp4-invalidate', onInvalidate);
+  ipcMain.removeListener('seek2mp4-needs-paint', onNeedsPaint);
+  ipcMain.removeListener('seek2mp4-await-read', onAwaitRead);
+  if (shmPollTimer) { clearTimeout(shmPollTimer); shmPollTimer = null; }
+  releaseShmWaiter(false);
+  if (shmFrames) shmFrames.close();
   ipcMain.removeListener('seek2mp4-webgl-used', onWebglUsed);
   ipcMain.removeListener('seek2mp4-canvas-to-canvas', onCanvasToCanvas);
   ipcMain.removeListener('seek2mp4-sdft-text', onSdftText);

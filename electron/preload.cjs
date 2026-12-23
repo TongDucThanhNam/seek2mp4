@@ -338,6 +338,13 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   const sub = Number(segCfg.sub) || 1;
   const maxInFlight = Number(segCfg.maxInFlight) || DEFAULT_MAX_IN_FLIGHT;
   const nativeMode = Boolean(segCfg.nativeMode);
+  // Shared-memory capture (shm-frames.cjs) reads frame N while this page is already working on N + 1,
+  // so nothing may be drawn between N's commit and the end of that read. Chromium runs here with
+  // --disable-threaded-animation and --run-all-compositor-stages-before-draw: every draw, also of a CSS
+  // animation, waits for a main frame. So in this mode frames are committed only inside our
+  // rAF callback, a rAF stays requested while a frame is unread, and that callback does not return
+  // before the frame has been read (awaitRead). False again once the worker went back to 'paint'.
+  let sharedFrames = Boolean(segCfg.sharedFrames);
   if (times.length === 0) {
     resolve({ producerMs: 0, rewinds: 0, seekAvgMs: 0 });
     return;
@@ -388,8 +395,21 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   // Demand-driven requestAnimationFrame: only register a rAF callback when the pipeline
   // can actually produce a new frame (or needs one BeginMainFrame to flush an async seek).
   // Eliminates idle 480-960 Hz BeginMainFrame -> DidNotProduceFrame IPC storms while waiting for ack.
-  const shouldRequestRaf = () => !finished && !busy && nextIdx < targetCount
-    && (skipNextRaf || ctrl.canPump({ busy: false, canPaint: true, inRaf: true }));
+  const shouldRequestRaf = () => !finished && ((sharedFrames && ctrl.inFlight.length > 0)
+    || (!busy && nextIdx < targetCount
+      && (skipNextRaf || ctrl.canPump({ busy: false, canPaint: true, inRaf: true }))));
+
+  // Blocks until the worker has read every frame sent so far.
+  const awaitRead = () => {
+    if (!sharedFrames || ctrl.inFlight.length === 0) return;
+    const { id } = ctrl.inFlight[ctrl.inFlight.length - 1];
+    if (!ipcRenderer.sendSync('seek2mp4-await-read', { id, epoch: ctrl.epoch })) {
+      sharedFrames = false;
+      return;
+    }
+    // The 'ack' messages are still queued behind this task; do not wait for them to go on.
+    while (ctrl.inFlight.length > 0) ctrl.onAck({ id: ctrl.inFlight[0].id, epoch: ctrl.epoch });
+  };
 
   const ensureRaf = () => {
     if (rafScheduled || !shouldRequestRaf()) return;
@@ -402,7 +422,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   const schedulePump = () => {
     if (finished) return;
-    if (ctrl.canPipelineRaf()) {
+    if (sharedFrames || ctrl.canPipelineRaf()) {
       ensureRaf();
       return;
     }
@@ -416,11 +436,15 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   const setMarker = (idx) => {
     const raw = ((ctrl.epoch & 0xf) << 20) | ((idx + 1) & 0xfffff);
-    window.__mk.style.background = 'rgb(' + (raw & 255) + ',' + ((raw >> 8) & 255) + ',' + ((raw >> 16) & 255) + ')';
+    const rgb = (v) => 'rgb(' + (v & 255) + ',' + ((v >> 8) & 255) + ',' + ((v >> 16) & 255) + ')';
+    window.__mk.style.background = rgb(raw);
+    // The inverted copy that isFrameMarker (shm-frames.cjs) checks, 16 px to the right.
+    if (sharedFrames) window.__mk.style.boxShadow = '16px 0 0 ' + rgb(~raw);
   };
 
   const commitPaint = (idx) => {
     if (flushCompositeTransforms) flushCompositeTransforms();
+    if (keepMarkerOnTop && keepMarkerOnTop(sharedFrames)) sharedFrames = false;
     setMarker(idx);
     const id = idx + 1;
     ctrl.onSent({ id, frame: Math.floor(idx / sub), k: idx % sub }, true);
@@ -436,7 +460,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
   };
 
   const paintIdx = (idx, fromRaf) => {
-    const a = nativePerfNow();
+    let a = nativePerfNow();
     let sameRafTurn = Boolean(fromRaf);
     let turnToken = null;
     if (sameRafTurn && seenAsyncSeek) {
@@ -459,6 +483,11 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     } else {
       res = window.seek(tSeek);
     }
+    if (sharedFrames) {
+      const waitFrom = nativePerfNow();
+      awaitRead(); // before this task ends and Blink can commit what seek() changed
+      a += nativePerfNow() - waitFrom; // the wait is not seek time
+    }
     if (res && typeof res.then === 'function') {
       const myEpoch = ctrl.epoch;
       busy = true;
@@ -470,6 +499,17 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       }
       res.then(() => {
         seekTotalMs += nativePerfNow() - a;
+        if (sharedFrames) {
+          nativeRAF(() => {
+            busy = false;
+            if (finished || myEpoch !== ctrl.epoch) return;
+            commitPaint(idx);
+            nextIdx = idx + 1;
+            lastProgress = nativePerfNow();
+            ensureRaf();
+          });
+          return;
+        }
         busy = false;
         if (finished || myEpoch !== ctrl.epoch) return;
         const stillSameRaf = sameRafTurn && (!turnToken || turnToken.active);
@@ -672,6 +712,8 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         reject(err instanceof Error ? err : new Error(String(err)));
         return;
       }
+    } else if (inRaf) {
+      awaitRead();
     }
     if (fromImmediate !== true) ensureRaf();
   }
@@ -683,6 +725,96 @@ let flushCompositeTransforms = null;
 // SEEK2MP4_TEST_SLOW_SEEK=<t seconds>:<ms> (tests only) delays the seek of the frame at time t by
 // ms of real time, so Blink runs rendering updates between that frame and the previous one.
 let testSlowSeek = null;
+
+// The frame marker has the highest z-index and sits at the end of <html>, so only the top layer
+// (dialogs, popovers, fullscreen), a view transition or an element added after it can be drawn above
+// it. Runs before every frame is committed:
+// - A modal dialog's ::backdrop covers the whole page, the marker row included, and its tint made the
+//   marker unreadable (the render stalled for 30 s and failed). So the marker joins the top layer too,
+//   above the dialog.
+// - Shared-memory capture (shm-frames.cjs) takes a frame once its marker is visible, which is only
+//   safe while the marker is drawn last and nothing is drawn without a main frame of this page. If
+//   something may be above it, or draws on its own (video, an animated image, a canvas in a worker, an
+//   iframe), ask the worker to go back to 'paint' events first. Returns true once it has asked.
+let keepMarkerOnTop = null;
+function installMarkerGuard(win) {
+  const { HEADER_BYTES, isAnimatedImage, hasAnimatedDataUrl } = require('./animated-image.cjs');
+  const doc = win.document;
+  const showPopover = win.HTMLElement && win.HTMLElement.prototype.showPopover;
+  let topLayerUsed = false;
+  let modalOpened = false;
+  const videos = doc.getElementsByTagName('video'); // live collections
+  const frames = doc.getElementsByTagName('iframe');
+  // Animated images: worker.cjs sees every file and HTTP request; data: and blob: URLs show up only here.
+  let animatedImage = false;
+  let cssChecked = false;
+  doc.addEventListener('load', (e) => {
+    const el = e.target;
+    const url = String((el && (el.currentSrc || (el.href && el.href.baseVal))) || '');
+    if ((url.startsWith('blob:') && isAnimatedBlob(url)) || (url.startsWith('data:') && hasAnimatedDataUrl(url))) animatedImage = true;
+  }, true);
+  // Synchronous, and before the page's own load handler, which often revokes the URL.
+  const isAnimatedBlob = (url) => {
+    try {
+      const xhr = new win.XMLHttpRequest();
+      xhr.open('GET', url, false);
+      xhr.overrideMimeType('text/plain; charset=x-user-defined');
+      xhr.send();
+      return isAnimatedImage(Uint8Array.from(xhr.responseText.slice(0, HEADER_BYTES), (c) => c.charCodeAt(0) & 255));
+    } catch {
+      return true; // cannot tell: use the safe path
+    }
+  };
+  const cssHasAnimatedImage = () => {
+    const inRules = (rules) => Array.from(rules).some((r) => (r.cssRules && r.cssRules.length > 0
+      ? inRules(r.cssRules)
+      : Boolean(r.style) && !(r instanceof win.CSSFontFaceRule) && hasAnimatedDataUrl(r.cssText)));
+    return Array.from(doc.styleSheets).some((s) => {
+      try { return inRules(s.cssRules); } catch { return false; } // cross-origin sheet
+    }) || Array.from(doc.querySelectorAll('[style*="data:image/"]')).some((el) => hasAnimatedDataUrl(el.getAttribute('style')));
+  };
+  const watch = (proto, name, onCall) => {
+    const orig = proto && proto[name];
+    if (typeof orig !== 'function') return;
+    proto[name] = function (...args) {
+      onCall();
+      return orig.apply(this, args);
+    };
+  };
+  const top = () => { topLayerUsed = true; };
+  const modal = () => { topLayerUsed = true; modalOpened = true; };
+  const elementProto = win.Element && win.Element.prototype;
+  const htmlProto = win.HTMLElement && win.HTMLElement.prototype;
+  watch(win.HTMLDialogElement && win.HTMLDialogElement.prototype, 'showModal', modal);
+  watch(htmlProto, 'showPopover', top);
+  watch(htmlProto, 'togglePopover', top);
+  watch(elementProto, 'requestFullscreen', top);
+  watch(elementProto, 'startViewTransition', top);
+  // Opened by an invoker button (popovertarget / commandfor) instead of a call.
+  win.addEventListener('beforetoggle', (e) => {
+    if (e.target && e.target.id === '__mk') return;
+    if (win.HTMLDialogElement && e.target instanceof win.HTMLDialogElement) modal(); else top();
+  }, true);
+  return (sharedFrames) => {
+    if (modalOpened && win.__mk) {
+      modalOpened = false;
+      const mk = win.__mk;
+      mk.popover = 'manual';
+      if (mk.matches(':popover-open')) mk.hidePopover();
+      showPopover.call(mk);
+    }
+    if (!sharedFrames) return false;
+    if (!cssChecked) {
+      cssChecked = true;
+      if (cssHasAnimatedImage()) animatedImage = true;
+    }
+    // activeViewTransition, not a wrapper: virtual-time.cjs restores document.startViewTransition.
+    if (!topLayerUsed && !doc.activeViewTransition && doc.documentElement.lastElementChild === win.__mk2
+      && !pageTransferredOffscreen && !animatedImage && videos.length === 0 && frames.length === 0) return false;
+    ipcRenderer.sendSync('seek2mp4-needs-paint');
+    return true;
+  };
+}
 
 if (typeof window !== 'undefined') {
   // Before any page script: set up the host environment Remotion bundles and HyperFrames
@@ -699,6 +831,7 @@ if (typeof window !== 'undefined') {
         flushCompositeTransforms = promoter.flush;
         window.__seek2mp4FlushCompositeTransforms = promoter.flush;
       }
+      if (window === window.top) keepMarkerOnTop = installMarkerGuard(window);
       if (pageCfg && typeof pageCfg === 'object' && pageCfg.testSlowSeek) {
         const [t, ms] = String(pageCfg.testSlowSeek).split(':').map(Number);
         if (Number.isFinite(t) && ms > 0) testSlowSeek = { t, ms };

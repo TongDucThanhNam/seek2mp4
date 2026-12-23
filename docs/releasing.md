@@ -10,7 +10,7 @@ Releases are automatic. A push to `main` whose `package.json` version is not on 
    npm version 0.2.1 --no-git-tag-version
    ```
 
-2. Add a `## 0.2.1 - YYYY-MM-DD` section at the top of [`CHANGELOG.md`](../CHANGELOG.md). The release fails without it, and the section becomes the GitHub release notes.
+2. Add a `## 0.2.1 - YYYY-MM-DD` section at the top of [`CHANGELOG.md`](../CHANGELOG.md). The release fails without it, and the section becomes the GitHub release notes. If the file has a `## Unreleased` section, rename that one: the workflow only reads the section named after the version, so anything left under `Unreleased` would be missing from the release notes.
 3. Check locally (optional; CI runs the same):
 
    ```bash

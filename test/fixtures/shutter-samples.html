@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<body style="margin:0;background:#000">
+<canvas id="c" width="320" height="64" style="display:block"></canvas>
+<script>
+  // One white 20 px column per 1/960 s, so each distinct subframe time lights its own column.
+  // 60 fps, 8 subframes, shutter 0.5: the samples are 1/960 s apart, so 8 columns should be
+  // equally bright (1/8 white).
+  const g = document.getElementById('c').getContext('2d');
+  const draw = (t) => {
+    const col = Math.round(t * 960) % 16;
+    g.fillStyle = '#000'; g.fillRect(0, 0, 320, 64);
+    g.fillStyle = '#fff'; g.fillRect(col * 20, 0, 20, 64);
+  };
+  if (new URLSearchParams(location.search).has('seek')) window.seek = draw;
+  else requestAnimationFrame(function loop(ms) { draw(ms / 1000); requestAnimationFrame(loop); });
+</script>
+</body>
+</html>

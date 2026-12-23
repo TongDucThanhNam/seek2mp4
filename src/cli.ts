@@ -70,7 +70,7 @@ Render options:
   --nvof                      Shorthand for --blur-mode optical-flow (NVIDIA hardware NVOF blur)
   --workers <n>               Parallel workers (default: hardware-aware cap from physical cores, VRAM, NVENC)
   --segment-seconds <sec|auto> Canonical segment length in seconds (default: 2 on the GPU backend; CPU
-                              backend: duration/6 within 1-2 s, or duration/12 with --subframes > 1);
+                              backend: duration/12 within 1-2 s; from 0.25 s with --subframes > 1);
                               auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes | fx-bridge | virtual-time (default: auto)
   --allow-static              Render a static page even if no animation driver is detected
@@ -312,6 +312,8 @@ function printStats(res: RenderResult): void {
   const widths = cols.map(([h], c) => Math.max(h.length, ...rows.map((r) => r[c].length)));
   const line = (cells: string[]) => cells.map((v, c) => v.padStart(widths[c])).join('  ');
   console.log(`GPU: ${res.gpuRenderer}`);
+  const shared = res.segmentStats.filter((s) => s.sharedMemory).length;
+  if (shared > 0) console.log(`Capture: shared memory for ${shared} of ${res.segmentStats.length} segments`);
   console.log(line(cols.map(([h]) => h)));
   for (const r of rows) console.log(line(r));
   // Segments are rendered back to back, so a worker's busy time is the sum of its segments.

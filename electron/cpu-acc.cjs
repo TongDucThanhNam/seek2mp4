@@ -14,6 +14,7 @@
 
 const MK = 8;
 const MAX_PENDING_YUV = 10;
+const STRIP_ROWS = 64; // even
 
 // PCG3D hash (Jarzynski & Olano, JCGT 2020), 32-bit unsigned arithmetic, as in the shaders.
 function pcg3d(x, y, z) {
@@ -169,6 +170,8 @@ const cpuGpuWebglLabel = () => (process.env.SEEK2MP4_CPU_WEBGL_ON_GPU === 'metal
 
 // ---- Kernels --------------------------------------------------------------------------------------
 // Both kernels expose: packBgra(bmp) -> YUV Buffer, accumulate(bmp, first), packSum() -> YUV Buffer.
+// packShared(frame) and accumulateShared(frame, first) do the same for a frame in shared memory
+// (shm-frames.cjs) and are done with it when they return.
 // The returned Buffer is only valid until the next pack call (callers copy it out right away).
 
 function createJsKernels(W, H, sub, ditherSeed) {
@@ -177,8 +180,16 @@ function createJsKernels(W, H, sub, ditherSeed) {
   for (let v = 0; v < div.length; v++) div[v] = Math.floor((v + (sub >> 1)) / sub);
   const sum = sub > 1 ? new Uint16Array(W * H * 3) : null;
   const out = Buffer.allocUnsafe(W * H + 2 * (W >> 1) * (H >> 1));
+  let loaded = null;
+  const load = (frame) => {
+    if (!loaded) loaded = Buffer.allocUnsafe(W * H * 4);
+    frame.readInto(loaded, 0, loaded.length, 0);
+    return loaded;
+  };
   return {
     kind: 'js',
+    packShared: (frame) => { packFromBgra(out, W, H, dither, load(frame)); return out; },
+    accumulateShared: (frame, first) => accumulate(sum, load(frame), W * H, first),
     packBgra: (bmp) => { packFromBgra(out, W, H, dither, bmp); return out; },
     accumulate: (bmp, first) => accumulate(sum, bmp, W * H, first),
     packSum: () => { packFromSum(out, W, H, dither, sum, div); return out; }
@@ -234,11 +245,27 @@ function createWasmKernels(W, H, sub, ditherSeed, interleavedDither) {
   for (let i = 0, d = 0; i < n; i++, d += 3) { dR[i] = dt[d]; dG[i] = dt[d + 1]; dB[i] = dt[d + 2]; }
   const out = Buffer.from(memory.buffer, pOut, yuvBytes);
   const bmpBytes = W * H * 4;
+  // A shared frame goes through a small strip that stays in the L2 cache, instead of being copied
+  // to memory whole and read back: 3.5 -> 2.3 ms per packed 1080x1920 frame, 2.4 -> 1.6 ms per
+  // accumulated subframe.
+  const eachStrip = (frame, fn) => {
+    for (let y = 0; y < H; y += STRIP_ROWS) {
+      const y1 = Math.min(H, y + STRIP_ROWS);
+      frame.readInto(u8, pSrc, (y1 - y) * W * 4, y * W * 4);
+      fn(y, y1);
+    }
+  };
+  const packStrip = (y, y1) => ex.pack_bgra(pOut, pSrc, pDR, pDG, pDB, W, H, y, y1);
   return {
     kind: 'wasm-simd',
+    packShared: (frame) => { eachStrip(frame, packStrip); return out; },
+    accumulateShared: (frame, first) => eachStrip(frame, (y, y1) => {
+      const o = y * W;
+      ex.accumulate(pSR + 2 * o, pSG + 2 * o, pSB + 2 * o, pSrc, (y1 - y) * W, first ? 1 : 0);
+    }),
     packBgra: (bmp) => {
       u8.set(bmp.subarray(0, bmpBytes), pSrc);
-      ex.pack_bgra(pOut, pSrc, pDR, pDG, pDB, W, H);
+      packStrip(0, H);
       return out;
     },
     accumulate: (bmp, first) => {
@@ -353,17 +380,29 @@ function createCpuAddon() {
     pendingYuv: e.pending.length, holdTex: false
   });
 
-  // bmp: BGRA Buffer of W x (H + 1) from NativeImage.toBitmap().
+  // A packed shared frame waits in the kernel's output for a free ring buffer. Copies it aside before
+  // the kernel is used again.
+  const settlePacked = (e) => {
+    const item = e.pending.length > 0 ? e.pending[e.pending.length - 1] : null;
+    if (!item || !item.packed) return;
+    e.pending.pop();
+    queueYuv(e, item.packed);
+  };
+
+  // bmp: BGRA Buffer of W x (H + 1) from NativeImage.toBitmap(), or a shared frame from
+  // shm-frames.cjs ({ marker, readInto(dst, off, len, pos), onRead(result) }): onRead runs as soon as
+  // the pixels have been read, so the page can start its next frame.
   const processTexture = (id, bmp) => {
     const e = engines.get(id);
     if (!e) return { status: 'ignore' };
     if (e.framesEncoded >= e.totalFrames) return { status: 'ignore' };
     const { W, H, sub } = e;
-    if (!bmp || bmp.length < W * (H + 1) * 4) {
+    const shared = Boolean(bmp && bmp.marker);
+    if (!bmp || (!shared && bmp.length < W * (H + 1) * 4)) {
       e.stats.rejectedStale++;
       return { status: 'stale' };
     }
-    const raw = decodeMarker(bmp, H * W * 4, e.stats);
+    const raw = shared ? decodeMarker(bmp.marker, 0, e.stats) : decodeMarker(bmp, H * W * 4, e.stats);
     if (raw < 0) { e.stats.rejectedStale++; return { status: 'stale' }; }
     const ep = (raw >>> 20) & 0xf;
     const fid = raw & 0xfffff;
@@ -382,19 +421,30 @@ function createCpuAddon() {
     }
     if (e.pending.length >= MAX_PENDING_YUV) return { status: 'need_drain' };
 
+    if (shared) settlePacked(e);
+    const t0 = performance.now();
     if (sub === 1) {
-      bmp.__held = true; // a pooled (macOS GPU capture) bitmap goes back after packBgra
-      e.pending.push({ yuv: null, bmp });
+      const packed = shared ? e.kernels.packShared(bmp) : null;
+      if (shared) e.stats.readMs += performance.now() - t0;
+      if (!shared) bmp.__held = true; // a pooled (macOS GPU capture) bitmap goes back after packBgra
+      e.pending.push({ yuv: null, bmp: shared ? null : bmp, packed });
       e.nextExpected++;
       e.framesEncoded++;
-      return ok(e, fid, true);
+      const res = ok(e, fid, true);
+      if (shared) bmp.onRead(res);
+      return res;
     }
-    const t0 = performance.now();
-    e.kernels.accumulate(bmp, e.subInFrame === 0);
+    if (shared) e.kernels.accumulateShared(bmp, e.subInFrame === 0);
+    else e.kernels.accumulate(bmp, e.subInFrame === 0);
     e.accumMask |= (1 << e.subInFrame);
     e.subInFrame++;
     e.nextExpected++;
     e.stats.accumMs += performance.now() - t0;
+    if (shared) {
+      const last = e.subInFrame === sub;
+      const frames = e.framesEncoded + (last ? 1 : 0);
+      bmp.onRead({ ...ok(e, fid, last), frames, done: frames >= e.totalFrames });
+    }
     let emitted = false;
     if (e.subInFrame === sub) {
       const want = sub >= 31 ? 0x7fffffff : ((1 << sub) - 1);
@@ -414,7 +464,9 @@ function createCpuAddon() {
     const e = engines.get(id);
     if (!e || e.pending.length === 0) return false;
     const item = e.pending.shift();
-    if (item.bmp) {
+    if (item.packed) {
+      item.packed.copy(buf, 0, 0, e.yuvBytes);
+    } else if (item.bmp) {
       const t0 = performance.now();
       e.kernels.packBgra(item.bmp).copy(buf, 0, 0, e.yuvBytes);
       e.stats.readMs += performance.now() - t0;

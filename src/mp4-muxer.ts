@@ -11,6 +11,8 @@ export interface AvccSegment {
   sampleSizes: Uint32Array | number[];
   /** 1-based indices within this segment of IDR keyframes (e.g. [1, 251]). */
   syncSamples: Uint32Array | number[];
+  /** Display position (0-based, within this segment) of each sample; absent when frames are not reordered. */
+  displayOrder?: Uint32Array | number[];
 }
 
 export interface AvccSegmentMeta {
@@ -18,6 +20,7 @@ export interface AvccSegmentMeta {
   pps: Buffer;
   sampleSizes: Uint32Array | number[];
   syncSamples: Uint32Array | number[];
+  displayOrder?: Uint32Array | number[];
   mdatBytes: number;
 }
 
@@ -59,6 +62,16 @@ export interface FaststartReserveOptions {
   audioSamples?: number;
   audioStsdBytes?: number;
   audioSttsEntries?: number;
+  /** Chunks the audio is split into (default 1). */
+  audioChunks?: number;
+  /** The encoder may reorder frames (B-frames): reserve room for a display time per frame. */
+  reorders?: boolean;
+}
+
+/** Consecutive audio samples stored together at a byte offset of the output file. */
+export interface AudioChunk {
+  samples: number;
+  offset: bigint;
 }
 
 export interface PatchFaststartHeaderOptions {
@@ -71,6 +84,10 @@ export interface PatchFaststartHeaderOptions {
   audioTrack?: ExtractedAudioTrack;
   /** Exact file byte offset where audioTrack.mdat was written (defaults to mdatDataStart + videoMdatBytes). */
   audioMdatOffset?: bigint;
+  /** File offset of each segment, when they are not stored back to back. */
+  videoOffsets?: bigint[];
+  /** Where the audio samples were written, when they are split into several chunks. */
+  audioChunks?: AudioChunk[];
 }
 
 export interface Fmp4InitOptions {
@@ -325,6 +342,34 @@ function buildStss(syncSamples: number[]): Buffer {
   return fullBox('stss', 0, 0, b);
 }
 
+/**
+ * Display times of reordered frames (B-frames): each frame's offset from its decode time, and the
+ * delay (in frames) that keeps every offset at or above zero. The edit list skips that delay again.
+ */
+function buildCtts(segments: AvccSegmentMeta[], sampleDelta: number): { ctts: Buffer; delay: number } | null {
+  let delay = 0;
+  for (const { displayOrder } of segments) {
+    if (displayOrder) for (let i = 0; i < displayOrder.length; i++) delay = Math.max(delay, i - displayOrder[i]);
+  }
+  if (delay === 0) return null;
+  const runs: Array<[number, number]> = [];
+  for (const seg of segments) {
+    for (let i = 0; i < seg.sampleSizes.length; i++) {
+      const offset = (seg.displayOrder ? seg.displayOrder[i] : i) - i + delay;
+      const last = runs[runs.length - 1];
+      if (last && last[1] === offset) last[0]++;
+      else runs.push([1, offset]);
+    }
+  }
+  const b = Buffer.allocUnsafe(4 + runs.length * 8);
+  b.writeUInt32BE(runs.length, 0);
+  runs.forEach(([count, offset], i) => {
+    b.writeUInt32BE(count, 4 + i * 8);
+    b.writeUInt32BE(offset * sampleDelta, 8 + i * 8);
+  });
+  return { ctts: fullBox('ctts', 0, 0, b), delay };
+}
+
 function buildStsc(chunkSampleCounts: number[]): Buffer {
   if (chunkSampleCounts.length === 0) {
     return fullBox('stsc', 0, 0, Buffer.alloc(4));
@@ -395,7 +440,7 @@ function buildAudioTkhd(trackId: number, duration: bigint): Buffer {
   return fullBox('tkhd', 1, 0x000003, b);
 }
 
-function buildAudioEdts(segmentDurationMovie: bigint, mediaTime: number): Buffer {
+function buildEdts(segmentDurationMovie: bigint, mediaTime: number): Buffer {
   const use64 = segmentDurationMovie > 0xffffffffn || mediaTime > 0x7fffffff || mediaTime < -0x80000000;
   if (!use64) {
     const b = Buffer.allocUnsafe(16);
@@ -452,7 +497,7 @@ function buildAudioTrak(
   audio: ExtractedAudioTrack,
   movieTimescale: number,
   videoMovieDuration: bigint,
-  audioChunkOffset: bigint,
+  audioChunks: AudioChunk[],
   useCo64: boolean
 ): Buffer {
   const playableTicks = audio.mediaDuration > BigInt(audio.primingDelay)
@@ -468,15 +513,15 @@ function buildAudioTrak(
     'stbl',
     audio.stsdBox,
     buildAudioStts(audio.sttsEntries),
-    buildStsc([audio.sampleSizes.length]),
+    buildStsc(audioChunks.map((c) => c.samples)),
     buildAudioStsz(audio.sampleSizes),
-    buildChunkOffsets([audioChunkOffset], useCo64)
+    buildChunkOffsets(audioChunks.map((c) => c.offset), useCo64)
   );
   const minf = box('minf', buildSmhd(), buildDinf(), stbl);
   const mdia = box('mdia', buildMdhd(audio.timescale, audio.mediaDuration), buildSoundHdlr(), minf);
   const tkhd = buildAudioTkhd(trackId, audioMovieDuration);
   if (audio.primingDelay > 0) {
-    return box('trak', tkhd, buildAudioEdts(audioMovieDuration, audio.primingDelay), mdia);
+    return box('trak', tkhd, buildEdts(audioMovieDuration, audio.primingDelay), mdia);
   }
   return box('trak', tkhd, mdia);
 }
@@ -500,8 +545,10 @@ export function computeFaststartReserve(opts: FaststartReserveOptions): number {
   const audioSamples = opts.audioSamples ? Math.max(0, Math.floor(opts.audioSamples)) : 0;
   const audioExtra = audioSamples > 0
     ? 1024 + (opts.audioStsdBytes ?? 256) + audioSamples * 4 + (opts.audioSttsEntries ?? 4) * 8
+      + ((opts.audioChunks ?? 1) - 1) * 20
     : 0;
-  const raw = 2048 + frames * 4 + maxSyncEntries * 4 + segs * 20 + audioExtra + 64;
+  const reorderExtra = opts.reorders ? frames * 8 + 64 : 0; // ctts + edit list
+  const raw = 2048 + frames * 4 + maxSyncEntries * 4 + segs * 20 + audioExtra + reorderExtra + 64;
   return Math.ceil(raw / 4096) * 4096;
 }
 
@@ -546,18 +593,24 @@ export function patchFaststartHeader(opts: PatchFaststartHeaderOptions): { total
   const videoMdatBytes = totalMdatBytes;
   const audioBytes = audioTrack && audioTrack.sampleSizes.length > 0 ? BigInt(audioTrack.mdat.length) : 0n;
   totalMdatBytes = videoMdatBytes + audioBytes;
-  const audioChunkOffset = opts.audioMdatOffset ?? (mdatDataStart + videoMdatBytes);
-  const useCo64 = mdatDataStart + totalMdatBytes > 0xffffffffn || (audioBytes > 0n && audioChunkOffset + audioBytes > 0xffffffffn);
-  const finalOffsets = relativeChunkOffsets.map((rel) => mdatDataStart + rel);
-  const stblChildren = stss
-    ? [stsd, stts, stss, stsc, stsz, buildChunkOffsets(finalOffsets, useCo64)]
-    : [stsd, stts, stsc, stsz, buildChunkOffsets(finalOffsets, useCo64)];
-  const stbl = box('stbl', ...stblChildren);
+  const audioChunks = opts.audioChunks
+    ?? [{ samples: audioTrack?.sampleSizes.length ?? 0, offset: opts.audioMdatOffset ?? (mdatDataStart + videoMdatBytes) }];
+  const useCo64 = mdatDataStart + totalMdatBytes > 0xffffffffn
+    || (audioBytes > 0n && !opts.audioChunks && audioChunks[0].offset + audioBytes > 0xffffffffn);
+  const finalOffsets = opts.videoOffsets ?? relativeChunkOffsets.map((rel) => mdatDataStart + rel);
+  const reorder = buildCtts(segments, sampleDelta);
+  const stbl = box(
+    'stbl', stsd, stts, ...(reorder ? [reorder.ctts] : []), ...(stss ? [stss] : []), stsc, stsz,
+    buildChunkOffsets(finalOffsets, useCo64)
+  );
   const minf = box('minf', buildVmhd(), buildDinf(), stbl);
   const mdia = box('mdia', buildMdhd(timescale, duration), buildHdlr(), minf);
-  const trak = box('trak', buildTkhd(width, height, duration), mdia);
+  const tkhd = buildTkhd(width, height, duration);
+  const trak = reorder
+    ? box('trak', tkhd, buildEdts(duration, reorder.delay * sampleDelta), mdia)
+    : box('trak', tkhd, mdia);
   const moov = audioTrack && audioTrack.sampleSizes.length > 0
-    ? box('moov', buildMvhd(timescale, duration, 3), trak, buildAudioTrak(2, audioTrack, timescale, duration, audioChunkOffset, useCo64))
+    ? box('moov', buildMvhd(timescale, duration, 3), trak, buildAudioTrak(2, audioTrack, timescale, duration, audioChunks, useCo64))
     : box('moov', buildMvhd(timescale, duration, 2), trak);
 
   // Always use 16-byte largesize mdat header so mdat payload starts at exact byte `reserveBytes`.
@@ -739,7 +792,7 @@ export function writeFaststartMp4(opts: FaststartMp4Options): number {
     const mdia = box('mdia', buildMdhd(timescale, duration), buildHdlr(), minf);
     const trak = box('trak', buildTkhd(width, height, duration), mdia);
     if (hasAudio && audioTrack) {
-      return box('moov', buildMvhd(timescale, duration, 3), trak, buildAudioTrak(2, audioTrack, timescale, duration, audioOffset, useCo64));
+      return box('moov', buildMvhd(timescale, duration, 3), trak, buildAudioTrak(2, audioTrack, timescale, duration, [{ samples: audioTrack.sampleSizes.length, offset: audioOffset }], useCo64));
     }
     return box('moov', buildMvhd(timescale, duration, 2), trak);
   };

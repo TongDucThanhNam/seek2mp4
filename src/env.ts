@@ -1,5 +1,4 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -69,8 +68,8 @@ export const CPU_BACKEND_METAL_WEBGL_ARGS = [
 /**
  * macOS GPU capture: Chromium rasterizes and composites on Metal and paints offscreen into an
  * IOSurface (Electron's shared texture); electron/mac-iosurface.node reads it from unified memory.
- * SEEK2MP4_MAC_GPU=0 goes back to software compositing. Setup can also persist a fallback when
- * the self-test cannot read a shared texture on this machine.
+ * The worker recognises this mode by --enable-gpu-rasterization on the CPU backend.
+ * SEEK2MP4_MAC_GPU=0 goes back to software compositing.
  */
 export const MAC_GPU_ARGS = [
   ...CPU_RASTER_ARGS,
@@ -82,25 +81,8 @@ export const MAC_GPU_ARGS = [
   '--disable-features=StatefulMemoryPressure'
 ];
 
-function setupDisabledMacGpu(env: NodeJS.ProcessEnv): boolean {
-  try {
-    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const statePath = env.SEEK2MP4_SETUP_STATE || path.join(
-      env.LOCALAPPDATA || process.platform === 'win32'
-        ? path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'seek2mp4')
-        : path.join(env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), 'seek2mp4'),
-      `setup-${createHash('sha256').update(root.toLowerCase()).digest('hex').slice(0, 12)}.json`
-    );
-    const state = JSON.parse(fs.readFileSync(statePath, 'utf8')) as { macGpuCapture?: boolean };
-    return state.macGpuCapture === false;
-  } catch {
-    return false;
-  }
-}
-
 export function macGpuCapture(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
   return platform === 'darwin' && env.SEEK2MP4_MAC_GPU !== '0' && env.SEEK2MP4_CPU_WEBGL !== 'swiftshader'
-    && !setupDisabledMacGpu(env)
     && fs.existsSync(fileURLToPath(new URL('../electron/mac-iosurface.node', import.meta.url)));
 }
 
@@ -215,6 +197,20 @@ export function shutterTimes(
   );
 }
 
+/**
+ * Virtual-time steps per output frame. The page clock moves on a fixed grid, and every shutterTimes()
+ * sample must have its own step: with one step per subframe, a shutter below 1 rounds several samples
+ * to the same step. Uses the coarsest grid that holds the samples exactly, up to 4 steps per subframe.
+ */
+export function virtualTimeSteps(subframes: number, shutter: number): number {
+  const sub = Math.max(1, Math.floor(Number(subframes)) || 1);
+  if (sub === 1) return 1;
+  for (let k = 1; k < 4; k++) {
+    if (Math.abs(k * shutter - Math.round(k * shutter)) < 1e-9) return sub * k;
+  }
+  return sub * 4;
+}
+
 export function electronDir(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
   return path.resolve(here, '..', 'electron');
@@ -313,6 +309,42 @@ export function resolveElectronBinary(): string {
     throw new Error('Could not locate Electron binary from installed electron package.');
   }
   return bin;
+}
+
+/**
+ * Asks the right process what the GPU can do. Windows gives every .exe its own default GPU (Settings >
+ * Display > Graphics), and seek2mp4 renders and encodes on the one Electron gets. With two GPUs this
+ * process can get the other one: on an Intel + NVIDIA laptop with the preference set for electron.exe
+ * only, node.exe planned QuickSync for an engine that ran on NVIDIA (issue #4). So with two or more
+ * GPUs Electron answers; with one GPU both get the same, and the extra process is saved.
+ * `fingerprint` is getGpuFingerprint(), which has one "dxgi:" line per hardware GPU.
+ */
+export function probeGpuCaps<T>(fingerprint: string, inThisProcess: () => T, inElectron: () => T | null): T {
+  const gpus = fingerprint.split('\n').filter((line) => line.startsWith('dxgi:')).length;
+  return (gpus > 1 ? inElectron() : null) ?? inThisProcess();
+}
+
+/**
+ * The native addon's raw getGpuCapabilities() from inside seek2mp4's own Electron, or null when that
+ * fails or the runtime is not downloaded yet (resolveElectronBinary() would start the download).
+ */
+export function gpuCapsInElectron(addonPath = path.join(packageRoot(), 'native', 'seek2mp4_gpu.node')): any {
+  const prefix = '__SEEK2MP4_EVENT__ ';
+  try {
+    if (!electronRuntimeStatus().installed) return null;
+    const out = execFileSync(resolveElectronBinary(), [path.join(electronDir(), 'gpu-caps.cjs'), addonPath], {
+      // Plain Node.js mode reads NODE_OPTIONS: keep a debugger's --require out of the probe.
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '' },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 15000
+    });
+    const line = out.split(/\r?\n/).find((l) => l.startsWith(prefix));
+    return line ? JSON.parse(line.slice(prefix.length)) : null;
+  } catch {
+    return null;
+  }
 }
 
 function findInPath(cmd: string): string | null {

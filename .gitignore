@@ -7,3 +7,6 @@ dist/
 test-results/
 .seek2mp4-setup.json
 bench/ai-pages/vendor/
+# macOS addons built from source on the Mac (scripts/build-mac-*.mjs); not shipped yet
+electron/mac-iosurface.node
+electron/mac-vt.node

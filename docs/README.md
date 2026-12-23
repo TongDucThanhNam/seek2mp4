@@ -22,5 +22,6 @@ Start with the [project README](../README.md). Each page below goes one level de
 | --- | --- |
 | [architecture.md](architecture.md) | Learn the process and thread model: orchestrator, Electron hosts, native addon, muxers |
 | [internals.md](internals.md) | See what each step of the direct NVIDIA pipeline does and which variable disables it |
-| [PERFORMANCE-RESEARCH.md](PERFORMANCE-RESEARCH.md) | Continue optimizing: the method used to find bottlenecks, every round from baseline to now, refuted hypotheses, current hardware ceilings (Vietnamese) |
+| [PERFORMANCE-RESEARCH.md](PERFORMANCE-RESEARCH.md) | Continue optimizing: an index of every experiment so far, by topic, with its result, the refuted ideas and the open work. Method, tools, hardware ceilings and one file per round are in [`research/`](research/) (Vietnamese) |
+| [research/machines.md](research/machines.md) | Tune seek2mp4 for one machine, old or new: reference numbers, steps, and which defaults were tuned on which hardware (Vietnamese) |
 | [../skills/seek2mp4/SKILL.md](../skills/seek2mp4/SKILL.md) | See what AI agents are told about seek2mp4 |

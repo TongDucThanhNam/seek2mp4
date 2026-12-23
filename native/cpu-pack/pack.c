@@ -49,44 +49,52 @@ static inline v128_t dither_u8(v128_t v, const int8_t *d) {
   return wasm_u8x16_sub_sat(wasm_u8x16_add_sat(v, pos), neg);
 }
 
-// Y of 4 pixels from i32 r, g, b.
-static inline v128_t luma4(v128_t r, v128_t g, v128_t b) {
-  v128_t y = wasm_i32x4_mul(r, wasm_i32x4_splat(KYR));
-  y = wasm_i32x4_add(y, wasm_i32x4_mul(g, wasm_i32x4_splat(KYG)));
-  y = wasm_i32x4_add(y, wasm_i32x4_mul(b, wasm_i32x4_splat(KYB)));
+// k0 * lane(2i) + k1 * lane(2i + 1) as i32, for non-negative i16 lanes (one pmaddwd per 4 results).
+static inline v128_t dot2(v128_t v, int k0, int k1) {
+  return wasm_i32x4_dot_i16x8(v, wasm_i32x4_splat((int)(((uint32_t)k1 << 16) | ((uint32_t)k0 & 0xffffu))));
+}
+
+// Y of 4 pixels from interleaved (r, g) and (b, g) u16 pairs. KYG does not fit in an i16, so half of
+// it goes into each product; 40254 is even, so the sum is exact.
+static inline v128_t luma4(v128_t rg, v128_t bg) {
+  const v128_t y = wasm_i32x4_add(dot2(rg, KYR, KYG / 2), dot2(bg, KYB, KYG / 2));
   return wasm_i32x4_shr(wasm_i32x4_add(y, wasm_i32x4_splat(Y_OFF)), 16);
+}
+
+static inline v128_t zip_lo8(v128_t a, v128_t b) {
+  return wasm_i8x16_shuffle(a, b, 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+}
+static inline v128_t zip_hi8(v128_t a, v128_t b) {
+  return wasm_i8x16_shuffle(a, b, 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
 }
 
 // 16 u8 r, g, b -> 16 u8 luma.
 static inline v128_t luma16(v128_t r, v128_t g, v128_t b) {
-  const v128_t rl = wasm_u16x8_extend_low_u8x16(r), rh = wasm_u16x8_extend_high_u8x16(r);
-  const v128_t gl = wasm_u16x8_extend_low_u8x16(g), gh = wasm_u16x8_extend_high_u8x16(g);
-  const v128_t bl = wasm_u16x8_extend_low_u8x16(b), bh = wasm_u16x8_extend_high_u8x16(b);
-  const v128_t y0 = luma4(wasm_u32x4_extend_low_u16x8(rl), wasm_u32x4_extend_low_u16x8(gl), wasm_u32x4_extend_low_u16x8(bl));
-  const v128_t y1 = luma4(wasm_u32x4_extend_high_u16x8(rl), wasm_u32x4_extend_high_u16x8(gl), wasm_u32x4_extend_high_u16x8(bl));
-  const v128_t y2 = luma4(wasm_u32x4_extend_low_u16x8(rh), wasm_u32x4_extend_low_u16x8(gh), wasm_u32x4_extend_low_u16x8(bh));
-  const v128_t y3 = luma4(wasm_u32x4_extend_high_u16x8(rh), wasm_u32x4_extend_high_u16x8(gh), wasm_u32x4_extend_high_u16x8(bh));
+  const v128_t rgl = zip_lo8(r, g), rgh = zip_hi8(r, g), bgl = zip_lo8(b, g), bgh = zip_hi8(b, g);
+  const v128_t y0 = luma4(wasm_u16x8_extend_low_u8x16(rgl), wasm_u16x8_extend_low_u8x16(bgl));
+  const v128_t y1 = luma4(wasm_u16x8_extend_high_u8x16(rgl), wasm_u16x8_extend_high_u8x16(bgl));
+  const v128_t y2 = luma4(wasm_u16x8_extend_low_u8x16(rgh), wasm_u16x8_extend_low_u8x16(bgh));
+  const v128_t y3 = luma4(wasm_u16x8_extend_high_u8x16(rgh), wasm_u16x8_extend_high_u8x16(bgh));
   return wasm_u8x16_narrow_i16x8(wasm_i16x8_narrow_i32x4(y0, y1), wasm_i16x8_narrow_i32x4(y2, y3));
 }
 
-static inline v128_t chroma4(v128_t R, v128_t G, v128_t B, int kr, int kg, int kb) {
-  v128_t c = wasm_i32x4_mul(R, wasm_i32x4_splat(kr));
-  c = wasm_i32x4_add(c, wasm_i32x4_mul(G, wasm_i32x4_splat(kg)));
-  c = wasm_i32x4_add(c, wasm_i32x4_mul(B, wasm_i32x4_splat(kb)));
+// 4 chroma samples from interleaved (R, G) and (B, 0) i16 pairs of 4-pixel sums (<= 1020).
+static inline v128_t chroma4(v128_t RG, v128_t B0, int kr, int kg, int kb) {
+  const v128_t c = wasm_i32x4_add(dot2(RG, kr, kg), dot2(B0, kb, 0));
   return wasm_i32x4_shr(wasm_i32x4_add(c, wasm_i32x4_splat(C_OFF)), 18);
 }
 
 // 16 pixels of two rows (u8 r, g, b) -> 8 U and 8 V, stored as 8 bytes each.
 static inline void chroma16(v128_t r0, v128_t g0, v128_t b0, v128_t r1, v128_t g1, v128_t b1,
                             uint8_t *u, uint8_t *v) {
+  const v128_t zero = wasm_i16x8_splat(0);
   const v128_t R = wasm_i16x8_add(wasm_u16x8_extadd_pairwise_u8x16(r0), wasm_u16x8_extadd_pairwise_u8x16(r1));
   const v128_t G = wasm_i16x8_add(wasm_u16x8_extadd_pairwise_u8x16(g0), wasm_u16x8_extadd_pairwise_u8x16(g1));
   const v128_t B = wasm_i16x8_add(wasm_u16x8_extadd_pairwise_u8x16(b0), wasm_u16x8_extadd_pairwise_u8x16(b1));
-  const v128_t Rl = wasm_u32x4_extend_low_u16x8(R), Rh = wasm_u32x4_extend_high_u16x8(R);
-  const v128_t Gl = wasm_u32x4_extend_low_u16x8(G), Gh = wasm_u32x4_extend_high_u16x8(G);
-  const v128_t Bl = wasm_u32x4_extend_low_u16x8(B), Bh = wasm_u32x4_extend_high_u16x8(B);
-  const v128_t U = wasm_i16x8_narrow_i32x4(chroma4(Rl, Gl, Bl, KUR, KUG, KUB), chroma4(Rh, Gh, Bh, KUR, KUG, KUB));
-  const v128_t V = wasm_i16x8_narrow_i32x4(chroma4(Rl, Gl, Bl, KVR, KVG, KVB), chroma4(Rh, Gh, Bh, KVR, KVG, KVB));
+  const v128_t RGl = wasm_i16x8_shuffle(R, G, 0, 8, 1, 9, 2, 10, 3, 11), RGh = wasm_i16x8_shuffle(R, G, 4, 12, 5, 13, 6, 14, 7, 15);
+  const v128_t Bl = wasm_i16x8_shuffle(B, zero, 0, 8, 1, 9, 2, 10, 3, 11), Bh = wasm_i16x8_shuffle(B, zero, 4, 12, 5, 13, 6, 14, 7, 15);
+  const v128_t U = wasm_i16x8_narrow_i32x4(chroma4(RGl, Bl, KUR, KUG, KUB), chroma4(RGh, Bh, KUR, KUG, KUB));
+  const v128_t V = wasm_i16x8_narrow_i32x4(chroma4(RGl, Bl, KVR, KVG, KVB), chroma4(RGh, Bh, KVR, KVG, KVB));
   wasm_v128_store64_lane(u, wasm_u8x16_narrow_i16x8(U, U), 0);
   wasm_v128_store64_lane(v, wasm_u8x16_narrow_i16x8(V, V), 0);
 }
@@ -117,15 +125,17 @@ static inline void tail_block(uint8_t *yr0, uint8_t *yr1, uint8_t *u, uint8_t *v
 
 // ---- exports ------------------------------------------------------------------------------------
 
-// BGRA bitmap (row stride W * 4) -> YUV420p.
+// Rows y0..y1 (both even) of a BGRA bitmap (row stride W * 4) -> the same rows of the W x H YUV420p
+// frame at out. src points at row y0, so a frame can be packed strip by strip from a small buffer.
 __attribute__((export_name("pack_bgra")))
 void pack_bgra(uint8_t *restrict out, const uint8_t *restrict src,
                const int8_t *restrict dR, const int8_t *restrict dG, const int8_t *restrict dB,
-               int W, int H) {
+               int W, int H, int y0, int y1) {
   const int hw = W >> 1;
   uint8_t *U = out + (size_t)W * H, *V = U + (size_t)hw * (H >> 1);
   const int W16 = W & ~15;
-  for (int y = 0; y < H; y += 2) {
+  src -= (size_t)y0 * W * 4;
+  for (int y = y0; y < y1; y += 2) {
     const size_t p0 = (size_t)y * W, p1 = p0 + W;
     uint8_t *u = U + (size_t)(y >> 1) * hw, *v = V + (size_t)(y >> 1) * hw;
     int x = 0;

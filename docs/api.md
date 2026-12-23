@@ -56,7 +56,7 @@ try {
 }
 ```
 
-Warm renders are byte-identical to cold ones. After more than about 1.5 s of idle time, the GPU clocks down, and the next render pays about 0.2–0.5 s to clock back up ([research, round 17](PERFORMANCE-RESEARCH.md#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu)).
+Warm renders are byte-identical to cold ones. After more than about 1.5 s of idle time, the GPU clocks down, and the next render pays about 0.2–0.5 s to clock back up ([research, round 17](research/rounds/r17.md)).
 
 ## `renderStream()`: live fragmented MP4
 
@@ -88,3 +88,5 @@ Reports:
 - how many NVENC engines the NVIDIA GPUs have (detected via `nvml.dll`).
 
 The default worker count scales to use every engine.
+
+On a machine with two GPUs, it starts seek2mp4's own Electron for a moment to ask: Windows picks the GPU per `.exe`, and renders run on Electron's, which can differ from your `node.exe`'s. After a successful `setup` the saved answer is used instead, until the GPUs or drivers change.

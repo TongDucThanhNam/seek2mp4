@@ -51,9 +51,9 @@ Nothing matches? The render fails with the signals it found instead of writing a
 | Windows 10/11, NVIDIA RTX 20 series or newer | GPU: D3D11 → Direct NVENC, frames never leave the GPU | Fastest: 5x Playwright without blur, 14.5x with 8-subframe blur |
 | Windows 10/11, Intel GPU | GPU: D3D11 → Direct QuickSync (the driver's Media Foundation encoder), frames never leave the GPU | Intel HD Graphics 630 (a 2017 iGPU): 3.9x Playwright without blur, 4.5x with 8-subframe blur ([details](docs/benchmarks.md#current-numbers-windows-with-an-intel-igpu-no-nvidia)). Newer Intel GPUs not measured yet |
 | Windows 10/11, AMD GPU | GPU capture, encode through ffmpeg (AMF, else libx264); `SEEK2MP4_MF=1` tries the direct path | Not measured yet |
-| Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–2.7x faster than Playwright on the same machine |
+| Linux, containers, CI, Colab (CPU runtime) | [Portable CPU backend](docs/cpu-backend.md): software compositor → WASM SIMD → ffmpeg libx264 | 1.5–3.4x faster than Playwright on the same machine |
 | Linux with an NVIDIA GPU that ffmpeg can reach (Colab T4/L4) | CPU capture, `h264_nvenc` through ffmpeg, WebGL on the GPU | Colab T4: 2.2x Playwright on a DOM page, 14x on a WebGL page |
-| macOS on Apple Silicon | Metal compositing and IOSurface capture; YUV and libx264 on the CPU. `--encoder vt` is opt-in and needs a hardware VideoToolbox encoder | Measured on one cloud VM, Apple M5 Pro (Virtual), macOS 26.6.2: `dom-motion` 6 s 1080x1920@60 took 1.84 s, against 48.55 s for Playwright with one browser and PNG screenshots. Not a physical Mac. `--encoder vt` failed on that VM with OSStatus -12903. Details and rejected options: [cpu-backend](docs/cpu-backend.md#macos) and [research round 62](docs/PERFORMANCE-RESEARCH.md) |
+| macOS on Apple Silicon | GPU capture: Metal compositing read from the IOSurface, ffmpeg libx264. `--encoder vt` (opt-in, addons built from source) encodes on the media engine | 1.4x to 1.9x faster than software compositing on an M4 ([numbers](docs/cpu-backend.md#macos-on-apple-silicon-gpu-capture)). `--encoder vt` not measured on a physical Mac yet |
 
 The CPU backend needs ffmpeg and cannot do `--nvof`, `--atlas` or live streaming (`-o -`); use `--subframes N` for motion blur and render to a file. Intel Macs have not been tested. A physical Apple Silicon Mac has not been measured in this repository; one external comment on PR #5 reported `--encoder vt` working on an M4 Max.
 
@@ -165,7 +165,7 @@ await render({ entry: 'page.html', output: 'out.mp4', width: 1080, height: 1920,
 
 | Feature | Option | Notes |
 | --- | --- | --- |
-| Encoder speed and quality | `--preset fast\|balanced\|quality`, `--qp N` | On the CPU backend: x264 `superfast` / `veryfast` / `medium` |
+| Encoder speed and quality | `--preset fast\|balanced\|quality`, `--qp N` | On the CPU backend: x264 `superfast` with lookahead (`fast` also skips subpixel motion search) or `medium` (`quality`) |
 | Motion blur | `--subframes N`, `--nvof` | `--nvof`: NVIDIA on Windows only |
 | Render one element | `--element <selector>` | At the element's own size ([player pages](docs/pages.md#player-pages-without-a-seek-api)) |
 | Drive a player | `--click <selector>`, `--query render=1` | Clicks before frame 0; adds a query string to local files |
@@ -180,7 +180,7 @@ The worker count is picked from the machine: physical cores, GPU memory and NVEN
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-dark.svg">
-  <img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-light.svg" alt="Speed-up over Playwright screenshots + ffmpeg on the same machine. Windows RTX 5060: DOM page 5.0x, 8-subframe blur 14.5x, blur with --nvof 31x. Windows Intel Core i3-7100T with HD 630 iGPU (Direct QuickSync): DOM page 3.9x, 8-subframe blur 4.5x. Linux VM 4 vCPU without GPU: canvas reel 1.5x, DOM page 1.6x, blur 2.4x. Colab CPU: DOM page 1.7x, blur 2.7x. Colab T4: DOM page 2.2x, WebGL page 14x." width="880">
+  <img src="https://raw.githubusercontent.com/TongDucThanhNam/seek2mp4/main/assets/readme/benchmark-light.svg" alt="Speed-up over Playwright screenshots + ffmpeg on the same machine. Windows RTX 5060: DOM page 5.0x, 8-subframe blur 14.5x, blur with --nvof 31x. Windows Intel Core i3-7100T with HD 630 iGPU (Direct QuickSync): DOM page 3.9x, 8-subframe blur 4.5x. Linux VM 4 vCPU without GPU: canvas reel 1.8x, DOM page 2.2x, blur 3.4x. Colab CPU: DOM page 1.7x, blur 2.7x. Colab T4: DOM page 2.2x, WebGL page 14x." width="880">
 </picture>
 
 The baseline is [`scripts/baseline-playwright.mjs`](scripts/baseline-playwright.mjs): 4–6 parallel headless browsers, each calling `window.seek(t)`, taking `page.screenshot()` and piping into its own ffmpeg. Wall times include start-up on both sides. The gap comes from where the frame travels: a screenshot is encoded to JPEG or PNG and sent over the DevTools protocol, while seek2mp4 hands the frame to the encoder directly (on Windows it never leaves the GPU).
@@ -215,7 +215,7 @@ The pixels are the same where that is free. Light DOM, WebGL and `<video>` pages
 <details>
 <summary><strong>Does it work without a GPU, in Docker or on Colab?</strong></summary>
 
-Yes, through the CPU backend, picked automatically on anything that is not Windows. It is slower than the Windows GPU path (a heavy 15 s 1080p60 canvas reel takes 22 s on a 4 vCPU VM against 7 s on an RTX 3060 Laptop) but still faster than screenshot loops on the same machine. Colab runtimes have one physical core, so expect 85–130 s for that reel there. See [CPU backend](docs/cpu-backend.md).
+Yes, through the CPU backend, picked automatically on anything that is not Windows. It is slower than the Windows GPU path (a heavy 15 s 1080p60 canvas reel takes 19 s on a 4 vCPU VM against 7 s on an RTX 3060 Laptop) but still faster than screenshot loops on the same machine. Colab runtimes have one physical core, so expect 85–130 s for that reel there. See [CPU backend](docs/cpu-backend.md).
 
 </details>
 

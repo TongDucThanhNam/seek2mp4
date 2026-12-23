@@ -33,8 +33,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `remotion` | `--composition`, `--props` | — | Remotion bundles: `{ composition, props }`. `--props` takes JSON or a `.json` file ([pages](pages.md#remotion)) |
 | `encoder` | `--encoder` | `'auto'` | `'auto'` (NVENC → QSV → AMF → x264), `'nvenc'`, `'qsv'`, `'amf'`, `'vt'` or `'x264'`. On Windows, NVENC and (on an Intel GPU) QSV are driven by the native engine: frames stay on the GPU and ffmpeg is not needed. QSV on other systems, AMF and x264 go through ffmpeg. `'vt'` is macOS only, opt-in, and requires a hardware VideoToolbox encoder; `auto` never picks it, so default output stays the libx264 bytes. On a Mac VM without that encoder, `--encoder vt` exits with the VideoToolbox OSStatus and writes no file |
 | `preset` | `--preset` | `'balanced'` | `'fast'` (NVENC P1, OFA fast / QSV `veryfast`, or speed 0 through Media Foundation / AMF `speed`), `'balanced'` (P2 + AQ / `medium`, or 50 / `balanced`), `'quality'` (P6 + AQ / `veryslow`, or 100 / `quality`) |
-| `qp` | `--qp` | `11` (NVENC), `14` (QSV, AMF) | Constant QP. Lower values mean larger files and higher quality. On NVENC, QP ≤ 12 also encodes faster than QP 13–14 ([research, round 15](PERFORMANCE-RESEARCH.md#vòng-15--trần-nvenc-phụ-thuộc-qp-qp-mặc-định-14--11)) |
-| `crf` | `--crf` | `16` | `libx264` CRF (fixed `-threads 2`) |
+| `qp` | `--qp` | `11` (NVENC), `14` (QSV, AMF) | Constant QP. Lower values mean larger files and higher quality. On NVENC, QP ≤ 12 also encodes faster than QP 13–14 ([research, round 15](research/rounds/r15.md)) |
+| `crf` | `--crf` | `16` | `libx264` CRF (fixed `-threads 3`, lookahead inside the encoding threads so that the same frames always give the same bytes) |
 | `audio` | `--audio` | `'none'` | `'auto'` (detect local `<video>`/`<audio>`), an explicit audio/video file path (`.mp4`/`.m4a`/`.mov` pass-through natively; `.mp3`/`.wav`/`.ogg`/etc. transcoded to AAC via FFmpeg when available, or clear error otherwise), or `'none'`. A bare `--audio` means `auto` and warns when it finds unsupported or JS-only audio (e.g. Howler) instead of silently writing silent video |
 | `loadTimeout` | `--load-timeout` | `30000` | Timeout in milliseconds for initial page load (`loadURL`) and `window.ready` (`document.fonts.ready` is capped at `min(10000, loadTimeout)` ms). Failed subresources (HTTP `>= 400` or network errors) emit warnings to stderr, `RenderResult.warnings`, and `--stats` |
 | `ffmpegPath` | `--ffmpeg` | `SEEK2MP4_FFMPEG` / `PATH` | Path to `ffmpeg` (needed for `--encoder x264`, `SEEK2MP4_MUX=ffmpeg`, or transcoding non-MP4 `--audio` files) |
@@ -74,7 +74,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_CACHE_DIR=<dir>\|off` | Chromium cache location, or disable it ([pages](pages.md#fonts-and-caching-between-renders)) |
 | `SEEK2MP4_SETUP_STATE=<path>` | Where `setup` stores its result (default `%LOCALAPPDATA%\seek2mp4\setup-<id>.json`, one per install folder) |
 | `SEEK2MP4_SKIP_SETUP_CHECK=1` | Let `render` start without a passed setup |
-| `SEEK2MP4_GPU_CAPS_CACHE=0` | Disable reusing cached GPU capabilities from the setup state file (forces a live ~230 ms D3D11/NVENC/NVML probe in `checkSetup()` and `getGpuCapabilities()`) |
+| `SEEK2MP4_GPU_CAPS_CACHE=0` | Disable reusing cached GPU capabilities from the setup state file (forces a live ~230 ms D3D11/NVENC/NVML probe in `checkSetup()` and `getGpuCapabilities()`; with two GPUs it runs in Electron, plus that process's start) |
 | `SEEK2MP4_DURATION_WORKER_CAP=0` | Disable the one-shot short-clip default worker cap (duration × subframes `<= 4 s → 1`, `<= 8 s → 2`) and always use the full hardware default |
 | `SEEK2MP4_DETACH_EXIT=0` | Make the one-shot CLI await full Electron OS teardown before exiting instead of returning right after the output MP4 is written and closed |
 | `SEEK2MP4_ASYNC_INIT=0` | Run native D3D11/NVENC `addon.init()` synchronously on Electron's main thread instead of overlapping `loadURL` via N-API async work |
@@ -98,15 +98,14 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_YUV_BACKLOG_MB=<n>` | While `SEEK2MP4_FF_OVERLAP` is above 0: the most frame data (MB, default 256) queued for ffmpeg before capture waits for the encoder |
 | `SEEK2MP4_ENCODER_PROBE_CACHE=0` | Trial-encode with h264_nvenc / h264_qsv / h264_amf on every render instead of reusing the result `setup` recorded for the same ffmpeg binary and GPU driver |
 | `SEEK2MP4_CPU_WASM=0` | CPU backend: use the JavaScript kernels instead of WASM SIMD (same bytes, slower) |
-| `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | CPU backend on Linux with an NVIDIA driver: WebGL on the GPU for every page, or never. Default: on the GPU for pages that use WebGL, once `setup` verified it. On macOS, `swiftshader` cannot start, and this value also turns Metal capture off |
-| `SEEK2MP4_MAC_GPU=0` | macOS: composite in software and capture a bitmap, instead of Metal compositing and IOSurface capture. Output bytes differ from the default Metal path |
-| `SEEK2MP4_VIDEO_DECODER=software` | Ask Chromium for software video decode. On a macOS VM this does not skip the first VideoToolbox decode wait |
+| `SEEK2MP4_SHM_CAPTURE=0` | CPU backend on Linux x64: take frames from Electron's `paint` events instead of Chromium's shared memory (same bytes, slower; [how it works](cpu-backend.md#shared-memory-capture-linux-x64)) |
+| `SEEK2MP4_CPU_WEBGL=nvidia\|swiftshader` | CPU backend on Linux with an NVIDIA driver: WebGL on the GPU for every page, or never. Default: on the GPU for pages that use WebGL, once `setup` verified it |
 | `SEEK2MP4_NVENC=ffmpeg` | Pipe YUV420p to ffmpeg `h264_nvenc` instead of Direct NVENC |
 | `SEEK2MP4_MF=0\|1` | Windows GPU path without NVIDIA: QuickSync (and AMF) through the GPU's Media Foundation H.264 encoder, which takes the frames straight from VRAM like Direct NVENC (Intel HD Graphics 630: `dom-motion` 12 s 12.9 → 6.4 s against `h264_qsv` through ffmpeg). On by default with an Intel GPU; `1` also turns it on for AMD (not measured yet), `0` encodes through ffmpeg again |
 | `SEEK2MP4_MF_LOWPOWER=0` | Direct QuickSync: encode on the GPU's main encoder instead of Intel's low-power fixed-function encoder (VDENC). Low power is the default when the driver supports it, because the main encoder searches motion on the same 3D engine Chromium draws with: on an HD Graphics 630 it was 12-18% faster and wrote about half the bytes at the same QP, 0.15 dB lower PSNR. Set `0` to compare, or if an Intel GPU gives wrong output with it |
 | `SEEK2MP4_GPU_RASTER=0\|1` | Windows GPU path: GPU rasterization in Chromium. Default on, except on Intel GPUs, where software rasterization was faster and avoided rare stray blocks on an HD Graphics 630 ([determinism](pages.md#determinism)); `1` turns it back on there |
 | `SEEK2MP4_SEED_RANDOM=0` | Disable the default deterministic seeded PRNG (`Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`) |
-| `SEEK2MP4_COOP_STEAL=0` | Turn off cooperative straggler rendering (an idle worker draws the second half of a slow segment and feeds it to the same encoder). Only on the GPU path with NVENC and real subframe blur; those frames can differ slightly from run to run ([determinism](pages.md#determinism)). It is already off on virtual-time and canvas 2D pages |
+| `SEEK2MP4_COOP_STEAL=0` | Turn off cooperative straggler rendering (an idle worker draws the second half of a slow segment and feeds it to the same encoder). Runs with Direct NVENC, with or without `--subframes`; with `--subframes`, those frames can differ slightly from run to run ([determinism](pages.md#determinism)). It is already off with `--nvof` and `--atlas`, on virtual-time pages and for segments that draw large canvas text (over about 160 px) |
 | `SEEK2MP4_COMPOSITE_SMOOTH_SCALE=0` | Disable the smooth-only exemption on `--composite-transforms`'s `1.25×` relative scale-up demotion guard (demotes smooth empty gradient/box-shadow/blur elements above `1.25×` promoted scale like text/sharp elements) |
 | `SEEK2MP4_VT_SYNC=0` | Always use the asynchronous virtual-time seek (one extra BeginMainFrame per frame). Escape hatch only: the synchronous path is byte-identical and up to 2x faster at 1 worker |
 | `SEEK2MP4_VT_FAST_FF=0` | Disable synchronous virtual-time fast-forward stepping and deferred Canvas 2D `fillStyle`/`strokeStyle` parsing/path skipping during fast-forward (output is byte-identical) |
@@ -119,8 +118,8 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_NVOF_DIRECT_COMP=0` | Keep the intermediate `<video>` composite texture for `--nvof` |
 | `SEEK2MP4_DEV_LOCK=1` | Hold the per-engine device lock across OFA/NVENC calls (debugging) |
 | `SEEK2MP4_NATIVE_VIDEO=0\|1` | Native NVDEC decoding of `<video>` pages |
-| `SEEK2MP4_MUX=direct\|memory\|ffmpeg` | Muxer (default `direct`) |
-| `SEEK2MP4_MUX_RAM_MB=512` | Shared-memory budget before tail segments spill to disk |
+| `SEEK2MP4_MUX=direct\|memory\|ffmpeg` | Muxer (default `direct`). On Linux, `ffmpeg` goes back to segment files joined by ffmpeg, which writes the video four times instead of once |
+| `SEEK2MP4_MUX_RAM_MB=512` | Memory for finished segments that wait for an earlier one, before they spill to disk |
 | `SEEK2MP4_CMAF_SEGMENT_SHM=0` | One shared-memory block per CMAF chunk instead of per segment |
 | `SEEK2MP4_ASYNC_PAINT=0\|1` | Asynchronous paint submission |
 | `SEEK2MP4_PAINT_RATE=<hz>` | Offscreen paint cadence |

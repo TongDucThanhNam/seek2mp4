@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
-import { electronDir, electronLaunchArgs, killProcessTree, resolveBackend, spawnGroupOptions, waitProcessGroupsExit } from './env.js';
+import { electronDir, electronLaunchArgs, killProcessTree, resolveBackend, spawnGroupOptions, virtualTimeSteps, waitProcessGroupsExit } from './env.js';
 import { defaultQpFor } from './qp.js';
 import type { AvccSegment } from './mp4-muxer.js';
 
@@ -36,6 +36,11 @@ export interface SegmentStats {
   markerDisagreements: number;
   /** Times the worker resized its window to restart a page compositor that stopped producing frames. */
   compositorKicks: number;
+  /**
+   * Linux x64 CPU backend: every frame of the segment was read straight from Chromium's shared memory.
+   * False when the worker used Electron's 'paint' events instead (same bytes, more CPU).
+   */
+  sharedMemory: boolean;
   /** Capture loop time, from the first seek to the last subframe accumulated. */
   runMs: number;
   /** Mean time the page's window.seek(t) call took per subframe. */
@@ -152,6 +157,8 @@ export interface PoolJobOptions {
   segments: SegmentJob[];
   directStream?: DirectStreamConfig;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
+  /** Takes each segment that arrives in memory, in completion order, instead of collecting them in avccSegments. */
+  onAvccSegment?: (index: number, seg: AvccSegment) => void;
   onLiveChunk?: (chunk: DirectChunkRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
@@ -184,6 +191,8 @@ export interface PoolOptions extends PersistentPoolOptions {
   directStream?: DirectStreamConfig;
   deferShutdown?: boolean;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
+  /** Takes each segment that arrives in memory, in completion order, instead of collecting them in avccSegments. */
+  onAvccSegment?: (index: number, seg: AvccSegment) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   signal?: AbortSignal;
 }
@@ -644,6 +653,7 @@ interface ActiveJobState {
   completedSegs: number;
   shutdownWhenIdle: boolean;
   onSegmentDone?: (seg: DirectSegmentRecord) => void;
+  onAvccSegment?: (index: number, seg: AvccSegment) => void;
   onLiveChunk?: (chunk: DirectChunkRecord) => void;
   onProgress?: (completedFrames: number, totalFrames: number) => void;
   resolve: (res: PoolJobResult) => void;
@@ -700,7 +710,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
   const vtSchedEnabled = process.env.SEEK2MP4_VT_SCHED !== '0';
   const vtContigEnabled = vtSchedEnabled && process.env.SEEK2MP4_VT_CONTIG !== '0';
-  const poolStepFps = (Number(opts.fps) || 60) * Math.max(1, Number(opts.subframes) || 1);
+  const vtSteps = virtualTimeSteps(opts.subframes ?? 1, opts.shutter ?? 0.5);
+  const poolStepFps = (Number(opts.fps) || 60) * vtSteps;
   const segStartStep = (seg: SegmentJob): number => (
     seg.times.length > 0 ? Math.round(seg.times[0] * poolStepFps) : seg.startFrame
   );
@@ -739,6 +750,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       ppsLen: number;
       sampleSizesLen: number;
       syncSamplesLen: number;
+      displayOrderLen: number;
       mdatLen: number;
       expectedTotal: number;
     } | null = null;
@@ -746,7 +758,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     sock.on('data', (chunk: Buffer) => {
       chunks.push(chunk);
       received += chunk.length;
-      if (!parsedHdr && received >= 56) {
+      if (!parsedHdr && received >= 60) {
         const hdrAll = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received);
         const tokenStr = hdrAll.subarray(0, 32).toString('ascii');
         if (tokenStr !== ipcToken) {
@@ -758,27 +770,42 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         const ppsLen = hdrAll.readUInt32LE(40);
         const sampleSizesLen = hdrAll.readUInt32LE(44);
         const syncSamplesLen = hdrAll.readUInt32LE(48);
-        const mdatLen = hdrAll.readUInt32LE(52);
+        const displayOrderLen = hdrAll.readUInt32LE(52);
+        const mdatLen = hdrAll.readUInt32LE(56);
         parsedHdr = {
           segIndex,
           spsLen,
           ppsLen,
           sampleSizesLen,
           syncSamplesLen,
+          displayOrderLen,
           mdatLen,
-          expectedTotal: 56 + spsLen + ppsLen + sampleSizesLen + syncSamplesLen + mdatLen
+          expectedTotal: 60 + spsLen + ppsLen + sampleSizesLen + syncSamplesLen + displayOrderLen + mdatLen
         };
       }
       if (parsedHdr && received >= parsedHdr.expectedTotal) {
         const full = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received);
-        let o = 56;
+        let o = 60;
         const sps = Buffer.from(full.subarray(o, o + parsedHdr.spsLen)); o += parsedHdr.spsLen;
         const pps = Buffer.from(full.subarray(o, o + parsedHdr.ppsLen)); o += parsedHdr.ppsLen;
         const sampleSizes = readUint32ArrayLE(full.subarray(o, o + parsedHdr.sampleSizesLen)); o += parsedHdr.sampleSizesLen;
         const syncSamples = readUint32ArrayLE(full.subarray(o, o + parsedHdr.syncSamplesLen)); o += parsedHdr.syncSamplesLen;
+        const displayOrder = parsedHdr.displayOrderLen > 0
+          ? readUint32ArrayLE(full.subarray(o, o + parsedHdr.displayOrderLen)) : undefined;
+        o += parsedHdr.displayOrderLen;
         const mdat = full.subarray(o, o + parsedHdr.mdatLen);
         if (activeJob && parsedHdr.segIndex >= 0 && parsedHdr.segIndex < activeJob.avccSegments.length) {
-          activeJob.avccSegments[parsedHdr.segIndex] = { sps, pps, sampleSizes, syncSamples, mdat };
+          const seg: AvccSegment = { sps, pps, sampleSizes, syncSamples, mdat, ...(displayOrder ? { displayOrder } : {}) };
+          if (activeJob.onAvccSegment) {
+            try {
+              activeJob.onAvccSegment(parsedHdr.segIndex, seg);
+            } catch (err) {
+              failPool(err instanceof Error ? err : new Error(String(err)));
+              return;
+            }
+          } else {
+            activeJob.avccSegments[parsedHdr.segIndex] = seg;
+          }
         }
         try { sock.end(Buffer.from([0x4b])); } catch {}
       }
@@ -1468,6 +1495,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
             staleCaptures: num(ev.rejectedStale),
             markerDisagreements: num(ev.markerDisagreements),
             compositorKicks: num(ev.compositorKicks),
+            sharedMemory: ev.sharedMemory === true,
             runMs: num(ev.runMs),
             seekAvgMs: num(ev.seekAvgMs),
             accumMs: num(ev.accumMs),
@@ -1629,6 +1657,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     compositeTransforms: opts.compositeTransforms !== false,
     blurMode: opts.blurMode || 'subframe',
     shutter: opts.shutter ?? 0.5,
+    vtSteps,
     encoder: opts.encoder || 'nvenc',
     preset: opts.preset || 'balanced',
     qp: opts.qp ?? defaultQpFor(opts.encoder || 'nvenc'),
@@ -1883,6 +1912,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         completedSegs: 0,
         shutdownWhenIdle: Boolean(jobOpts.shutdownWhenIdle),
         onSegmentDone: jobOpts.onSegmentDone,
+        onAvccSegment: jobOpts.onAvccSegment,
         onLiveChunk: jobOpts.onLiveChunk,
         onProgress: jobOpts.onProgress,
         resolve,
@@ -2014,6 +2044,7 @@ export async function runWorkerPool(opts: PoolOptions): Promise<PoolResult> {
       segments: opts.segments,
       directStream: opts.directStream,
       onSegmentDone: opts.onSegmentDone,
+      onAvccSegment: opts.onAvccSegment,
       onProgress: opts.onProgress,
       signal: opts.signal,
       shutdownWhenIdle: !deferShutdown

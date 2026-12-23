@@ -34,34 +34,31 @@ seek2mp4 bench --preset fast --warm 3 --segment-seconds auto
 
 ## Current numbers (RTX 3060 Laptop)
 
-Measured in rounds 16–18 (December 2026), at the current defaults: `balanced` = P2 + AQ, QP 11, 2 workers.
+Ryzen 5 5600H (6 cores), 1920x1080 at 60 fps, 15 s (900 frames), default settings: `balanced` (P2 + AQ), QP 11, 2 s segments. The default worker count on this machine is 4.
+
+| Page (`seek2mp4 bench --page <name>`) | Warm, `w=2` | Warm, `w=4` | Cold, `w=4` | Limited by | Same bytes for any worker count? |
+| --- | --- | --- | --- | --- | --- |
+| `canvas-reel` (default) | 5.96 s | **4.3–5.0 s** | 6.2–6.5 s | CPU: Skia draws the paths on `CrGpuMain` | Yes (1 render in 21 differed) |
+| `motion-dom` (748 DOM/SVG nodes) | 4.01 s | **2.5–2.8 s** | 4.2 s | Chromium raster | No, invisibly ([determinism](pages.md#determinism)) |
+| `effects` (blur, backdrop, masks, blending) | not measured | **3.5 s** | 4.6 s | Chromium raster and compositing | No, invisibly |
+| `webgl` (WebGL2 FBM, 6,400 triangles) | 1.14 s for a 10 s clip | **1.6 s** | not measured | NVENC and capture sync | Yes |
+| `dom-motion` (light DOM) | 0.78 s for a 10 s clip | **1.08 s** | 2.0 s | NVENC | Yes |
+
+Recorded in research rounds [36](research/rounds/r36.md), [37](research/rounds/r37.md), [38](research/rounds/r38.md), [39](research/rounds/r39.md) and [48](research/rounds/r48.md) (December 2026, 0.1.x, commits `a430f31` to `a1a43a0`), in separate sessions with up to about 20% background GPU load. The five pages have not been measured in one session since, nor with 0.2.x. The older table that this one replaces is under [History by version](#history-by-version).
+
+Other modes of the canvas reel, warm, from commit `5c9b24f` (before workers shared one queue; not measured again since):
 
 > **Until 0.1.3, `motion-reel` was a page that only played a pre-rendered `reel.mp4`.** Numbers measured on it are left out here; they measured video decode and encode, not page rendering. The research log keeps them.
 
-| Canvas reel (`seek2mp4 bench`, 15 s 1080p60, defaults) | Mode | Wall time | Realtime |
-| --- | --- | --- | --- |
-| `seek2mp4 bench` (`w=2`) | Cold | **7.1 s** | 2.1x |
-
-### Five-page benchmark corpus (RTX 3060 Laptop, Ryzen 5600H, commit `5c9b24f`)
-
-1920×1080 @ 60 fps, 15 s (900 frames), warm median of 3 runs, `balanced` (P2 + AQ, QP 11), `segmentSeconds=2`. Run locally with `seek2mp4 bench --page <name> --warm 3`.
-
-| Page | Ganesh w=1 / w=2 / w=4 | Graphite w=1 / w=2 / w=4 | Primary bottleneck | Byte-identical (`w=1 == w=2`)? |
-| --- | --- | --- | --- | --- |
-| `motion-dom` (748 DOM/SVG nodes) | 29.16 / 22.33 / 15.57 s | 33.96 / 24.09 / 17.07 s (−8 to −16%) | Chromium `CrGpuMain` OOP-Raster | No (min 50.95 dB, invisible) |
-| `effects` (1080p blur/backdrop/mask/blend) | 13.63 / 8.57 / 5.23 s | 10.81 / 7.33 / 4.74 s (+9 to +21%) | OOP-Raster + Viz 29 RenderPass | No (min 50.83 dB, invisible) |
-| `webgl` (WebGL2 FBM + 6,400 tris) | 2.16 / 1.68 / 1.64 s | 1.78 / 1.60 / 1.61 s (+18% at w=1) | NVENC + OSR sync | **Yes (100% SHA-256)** |
-| `canvas-reel` (`examples/motion-reel`) | 10.67 / 6.29 / 5.96 s | 3.92 / 2.34 / 2.12 s (2.7–2.8x, stray lines at S5) | `CrGpuMain` `internalDrawPath` + S5 straggler | No (min 53.55 dB, invisible) |
-| `dom-motion` (light DOM reference) | 1.47 / 1.12 / 1.08 s | 1.44 / 1.15 / 1.09 s (flat) | NVENC | **Yes (100% SHA-256)** |
-| `--warm 3` (`w=2`) | Warm renderer | **5.7–6.1 s** | 2.5–2.6x |
-| `--workers 4 --warm 3` | Warm renderer | **5.7 s** | 2.6x |
-| `--nvof --warm 3` | Warm renderer | **5.7 s** | 2.6x |
-| `--graphite --warm 3` (experimental) | Warm renderer | **2.2 s** | 6.8x |
-| `--subframes 8 --workers 4 --warm 2` | Warm renderer | 44.3 s | 0.34x |
+| Options | Wall time | Realtime |
+| --- | --- | --- |
+| `--nvof --warm 3` (`w=2`) | 5.7 s | 2.6x |
+| `--graphite --warm 3` (`w=2`, experimental) | 2.2 s | 6.8x |
+| `--subframes 8 --workers 4 --warm 2` | 44.3 s | 0.34x |
 
 The canvas reel is limited by Chromium's Skia Ganesh raster on Scene S5 (9,000 additive particles at `t=7.0–9.2 s`, ~45 ms/frame on `CrGpuMain`), not by seek2mp4. Multi-process workers (`shouldUseSharedHost` off by default for `w >= 2`) give each worker its own GPU process so light scenes no longer stall behind S5, cutting warm `w=2` time by ~40% (10.1 s → 5.7–6.1 s) without slowing `<video>` or DOM pages. `--nvof` motion blur adds almost nothing on top. `--graphite` switches Chromium to the Skia Graphite rasterizer, which draws S5 about 2.5x faster; it is opt-in because heavy canvas output is then not byte-repeatable and S5 shows a few stray lines. The original page accumulated 5 to 24 subframes per frame itself; seek2mp4 renders one instant per `seek(t)` and leaves blur to `--subframes` or `--nvof`.
 
-DOM motion page (`examples/dom-motion.html`):
+DOM motion page (`examples/dom-motion.html`), rounds 16–18, 2 workers:
 
 | Workload | Mode | Wall time | Realtime |
 | --- | --- | --- | --- |
@@ -164,7 +161,7 @@ Canvas reel (`seek2mp4 bench`, 15 s 1080p60), 3 cold runs each:
 - **What limits it now.** On `dom-motion` 12 s, no GPU engine is full (3D 59%, the encoder 56%); the 2-core CPU is (77% of its 4 threads: Chromium's GPU process and renderer about 80% of a thread each, seek2mp4 63%, the Windows kernel 48%). Most of the kernel time is Windows 11 rebuilding large memory pages after page faults in Chromium; on the canvas reel, Chromium's accelerated canvas 2D causes about 33,000 faults per second and the kernel uses close to a full thread. `--workers 2` stays slower on this CPU.
 - **Byte repeatability.** `dom-motion` 6 s gave the same bytes 5/5 and 12 s 2/3; the canvas reel gave three different files in three runs. Tracing the NV12 frames before the encoder showed 1 to 3 of its 900 frames differing between runs, with or without low power, so it comes from capture on this GPU ([determinism](pages.md#determinism)).
 - **x264 is faster than in 0.2.3** because the Windows GPU path now runs x264 at preset `veryfast` (`medium` before), as the Playwright baseline does; `--preset quality` keeps `medium`.
-- **0.2.7 gives up 8% of x264 speed for repeatable bytes.** libx264's lookahead thread made the same frames encode to different bytes now and then under load; 0.2.7 runs the lookahead in the encoding threads ([research round 59](PERFORMANCE-RESEARCH.md)). Interleaved A/B on this machine, 4 runs each: the 0.2.6 arguments took 9.17 s (9.09–9.24 s) and wrote three different files in four runs, 0.2.7 took 9.89 s (9.78–9.95 s) with the same bytes 4/4. Direct QuickSync, the default here, does not use libx264 (3.93 s in the same session).
+- **0.2.7 gives up 8% of x264 speed for repeatable bytes.** libx264's lookahead thread made the same frames encode to different bytes now and then under load; 0.2.7 runs the lookahead in the encoding threads ([research round 59](research/rounds/r59.md)). Interleaved A/B on this machine, 4 runs each: the 0.2.6 arguments took 9.17 s (9.09–9.24 s) and wrote three different files in four runs, 0.2.7 took 9.89 s (9.78–9.95 s) with the same bytes 4/4. Direct QuickSync, the default here, does not use libx264 (3.93 s in the same session).
 - **The CPU backend** (`SEEK2MP4_BACKEND=cpu`, 4 workers, 0.2.3) took 10.95 s on 6 s and 18.12 s on the 2 s blur clip.
 - **Checked:** all five AI-generated pages of `bench/ai-pages`, sizes from 640x360 to 1920x1080 (correct dimensions and frame counts, no decode errors), `renderStream()` and `-o -` (fMP4), CMAF chunks, the warm renderer and the daemon, `<video>` pages, and the frozen-page check (`STATIC_OUTPUT`). The Windows test suite runs these on Direct QuickSync.
 
@@ -178,15 +175,15 @@ Without Windows and Direct3D 11, seek2mp4 uses the [CPU backend](cpu-backend.md)
 
 | Canvas reel (`seek2mp4 bench`, 15 s 1080p60) | Workers | Encoder | Wall time | Realtime | Output | Playwright + ffmpeg, same machine |
 | --- | --- | --- | --- | --- | --- | --- |
-| Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU | 3 | libx264 | **21.9 s** (20.9–22.9 s, 6 runs) | 0.68x | 35.3 MB | 32.7 s with 6 browsers (32.0–33.0 s, 3 runs; 4 browsers: 35.0 s): seek2mp4 **1.49x** faster |
+| Cloud VM, 4 vCPU (Xeon 2.3 GHz), no GPU (`main` after 0.2.9) | 3 | libx264 | **19.4 s** (18.5–20.0 s, 3 runs; 0.2.9 in the same session: 20.4 s) | 0.77x | 37.2 MB | 34.9 s with 6 browsers (33.7–36.4 s, 3 runs): seek2mp4 **1.80x** faster |
 | Antigravity VM, 4 vCPU (Xeon 2.0 GHz), no GPU (0.2.2, `b2db578`) | 3 | libx264 | **35.6 s** (35.4–40.7 s, 3 runs) | 0.42x | 35.2 MB | 62.7 s with 6 browsers (61.6–63.3 s, 3 runs): seek2mp4 **1.76x** faster |
 | Google Colab, CPU runtime (2 vCPU = 1 core) | 1 | libx264 | **127 s** (124–132 s, 3 runs) | 0.12x | 35.2 MB | not run on the reel (on `dom-motion`: 1.7x, below) |
 | Google Colab, T4 runtime (2 vCPU = 1 core) | 2 | `h264_nvenc` (ffmpeg) | **84 s** (82.7–86.2 s, 3 runs) | 0.18x | 117.8 MB | not run on the reel (on `dom-motion`: 2.2x, below) |
-| For scale: RTX 3060 Laptop, Windows GPU path | 2 | Direct NVENC | 7.1 s | 2.1x | | |
+| For scale: RTX 3060 Laptop, Windows GPU path | 4 | Direct NVENC | 6.2–6.5 s | 2.3–2.4x | | |
 
-The Playwright baseline is [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (`window.seek(t)`, two animation frames, JPEG q90 screenshot, libx264 `veryfast` QP 14 per browser, then concat). It spends 55 ms per frame in `seek` and 88 ms in `page.screenshot()` on the VM, and writes a 104 MB file. The gain on the reel (1.5x) is smaller than on `dom-motion` (1.6x) because the reel's own drawing, which both pipelines pay, is a larger share of each frame.
+The Playwright baseline is [`scripts/baseline-playwright.mjs`](../scripts/baseline-playwright.mjs) (`window.seek(t)`, two animation frames, JPEG q90 screenshot, libx264 `veryfast` QP 14 per browser, then concat). It spends 55 ms per frame in `seek` and 88 ms in `page.screenshot()` on the VM, and writes a 104 MB file. The gain on the reel (1.8x) is smaller than on `dom-motion` (2.2x) because the reel's own drawing, which both pipelines pay, is a larger share of each frame.
 
-- **The reel is the hard case for a CPU.** It draws 9,000 particles, a 3D mesh and type on canvas 2D every frame, and Chromium rasterizes all of it in software: `seek2mp4 bench` reports 24 ms of page drawing per frame on the VM and 90 ms on Colab's single core, before any copy or encode. Pages with less to draw per frame are much closer to realtime: `dom-motion` (1080x1920@60) renders 6 s in 4.85 s on the VM.
+- **The reel is the hard case for a CPU.** It draws 9,000 particles, a 3D mesh and type on canvas 2D every frame, and Chromium rasterizes all of it in software: `seek2mp4 bench` reports 24 ms of page drawing per frame on the VM and 90 ms on Colab's single core, before any copy or encode. Pages with less to draw per frame are much closer to realtime: `dom-motion` (1080x1920@60) renders 6 s in 3.7 s on the VM.
 - **Colab is one physical core** with two hyperthreads, whatever the runtime. The T4 removes libx264 from that core (127 s to 84 s) but cannot take the page drawing or the frame copies: capture stays on the CPU on Linux. A second worker on the T4 is within run-to-run noise of one (1 worker: 82.9–87.3 s, 8 runs).
 - **NVENC files are larger** at the default constant QP 11 (118 MB against 35 MB for libx264 CRF 16 on this reel). Pass `--qp` for smaller files.
 - Until this round `seek2mp4 bench` picked its worker count with the Windows GPU formula, so on Linux it ran fewer workers than `render` would (2 instead of 3 on the VM, ~5% slower; 1 instead of 2 on the T4). It now leaves the choice to `render()`.
@@ -201,6 +198,16 @@ QP on the RTX 5060 desktop with 0.1.0 (same method as the 0.2.2 table above):
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Wall time | 1.46 s | **1.42 s** | 1.47 s | 1.48 s | 1.67 s | 1.94 s | 1.81 s |
 | File size | 23.4 MiB | 11.4 MiB | 9.4 MiB | 8.1 MiB | 6.5 MiB | 2.4 MiB | 1.6 MiB |
+
+Five pages on the RTX 3060 Laptop at commit `5c9b24f` (0.1.7, round 24), 15 s, warm median of 3 runs, before the shared queue (round 28) and cached layers for moving elements (rounds 28–30). It is still the only comparison of Ganesh and Graphite at 1, 2 and 4 workers on this machine:
+
+| Page | Ganesh w=1 / w=2 / w=4 | Graphite w=1 / w=2 / w=4 | Primary bottleneck | Byte-identical (`w=1 == w=2`)? |
+| --- | --- | --- | --- | --- |
+| `motion-dom` (748 DOM/SVG nodes) | 29.16 / 22.33 / 15.57 s | 33.96 / 24.09 / 17.07 s (−8 to −16%) | Chromium `CrGpuMain` OOP-Raster | No (min 50.95 dB, invisible) |
+| `effects` (1080p blur/backdrop/mask/blend) | 13.63 / 8.57 / 5.23 s | 10.81 / 7.33 / 4.74 s (+9 to +21%) | OOP-Raster + Viz 29 RenderPass | No (min 50.83 dB, invisible) |
+| `webgl` (WebGL2 FBM + 6,400 tris) | 2.16 / 1.68 / 1.64 s | 1.78 / 1.60 / 1.61 s (+18% at w=1) | NVENC + OSR sync | **Yes (100% SHA-256)** |
+| `canvas-reel` (`examples/motion-reel`) | 10.67 / 6.29 / 5.96 s | 3.92 / 2.34 / 2.12 s (2.7–2.8x, stray lines at S5) | `CrGpuMain` `internalDrawPath` + S5 straggler | No (min 53.55 dB, invisible) |
+| `dom-motion` (light DOM reference) | 1.47 / 1.12 / 1.08 s | 1.44 / 1.15 / 1.09 s (flat) | NVENC | **Yes (100% SHA-256)** |
 
 These rows were measured on the same RTX 3060 Laptop under Core v3 to v4.2, at the old defaults (balanced = P4, QP 14). Each round's before/after is in the [performance research](PERFORMANCE-RESEARCH.md).
 
@@ -263,7 +270,7 @@ RTX 5060 desktop, Playwright 1.66 (Chromium 161), `examples/dom-motion.html` at 
 | seek2mp4 0.1.1, cold (Playwright 1.66 with Chromium 160 then: 4.50 s, 13.75 s, 27.56 s) | 1.07 s (4.2x) | 2.25 s (12.2x); `--nvof` 1.18 s (23x) |
 | seek2mp4 0.1.1, warm renderer (2 workers, QP 11) | 0.43 s | 0.44 s with `--nvof` |
 
-- **Why 8-subframe blur got slower in 0.2.2, and the fix:** since 0.2.0 a one-shot render of a clip up to 8 s long starts at most 2 workers, because each extra worker costs 150–200 ms of driver start-up ([round 38](PERFORMANCE-RESEARCH.md), measured without blur). The cap did not count subframes, so this 6 s clip with 8 captures per frame ran on 2 workers instead of 3. The cap now counts capture work (duration × subframes; `--nvof` counts 1). Re-measured on this machine with `main` at `68ee119`, installed from GitHub (3 runs each): `--subframes 8` starts 3 workers and takes 1.96, 1.92 and 1.92 s, faster than 0.1.1 (2.25 s); without blur and with `--nvof` it still starts 2 workers and takes 0.88–0.91 s, with the same bytes as 0.2.2.
+- **Why 8-subframe blur got slower in 0.2.2, and the fix:** since 0.2.0 a one-shot render of a clip up to 8 s long starts at most 2 workers, because each extra worker costs 150–200 ms of driver start-up ([round 38](research/rounds/r38.md), measured without blur). The cap did not count subframes, so this 6 s clip with 8 captures per frame ran on 2 workers instead of 3. The cap now counts capture work (duration × subframes; `--nvof` counts 1). Re-measured on this machine with `main` at `68ee119`, installed from GitHub (3 runs each): `--subframes 8` starts 3 workers and takes 1.96, 1.92 and 1.92 s, faster than 0.1.1 (2.25 s); without blur and with `--nvof` it still starts 2 workers and takes 0.88–0.91 s, with the same bytes as 0.2.2.
 - **8-subframe blur and worker counts:** three 0.2.2 runs (2 workers, 3 segments) gave three different files (2,616,737 to 2,619,588 bytes). With `main` at `68ee119`, 3 runs each: 1 worker and 3 workers both gave `befb0182cf30…` every time, while 2 workers gave `8ec3731c6d51…` twice and `90c6627e660a…` once. The 2-worker files differ only in the tail of the last segment (frames 318 or 319 to 359; 59.4 dB on average, 48.7 dB on the worst frame between two runs, 46.1 dB against the 3-worker file): the frames that the idle worker renders for the slow one (`SEEK2MP4_COOP_STEAL`). Without blur and with `--nvof` the bytes are the same on every run. See [determinism](pages.md#determinism).
 
 - **Where Playwright's time goes:** `page.screenshot()` costs 44 ms per capture as JPEG and 205 ms as PNG, against 10.6 ms for the seek and two animation frames. seek2mp4 never copies a frame off the GPU.
@@ -278,9 +285,9 @@ On Linux and other cloud machines without the Mac Metal path, seek2mp4 uses the 
 
 | Machine | Clip | Playwright + ffmpeg | seek2mp4 | Speed-up |
 | --- | --- | --- | --- | --- |
-| Cloud VM, 4 vCPU, no GPU | 6 s | 7.61 s (6 browsers) | 4.85 s | 1.57x |
-| | 12 s | 14.08 s | 8.67 s | 1.62x |
-| | 2 s, 8-subframe blur | 17.00 s | 7.23 s | 2.35x |
+| Cloud VM, 4 vCPU, no GPU (`main` after 0.2.9) | 6 s | 8.01 s (6 browsers) | 3.72 s (0.2.9: 5.19 s) | 2.15x |
+| | 12 s | 15.69 s | 6.95 s (0.2.9: 9.66 s) | 2.26x |
+| | 2 s, 8-subframe blur | 17.38 s | 5.06 s (0.2.9: 7.36 s) | 3.43x |
 | Antigravity VM, 4 vCPU (Xeon 2.0 GHz), no GPU | 6 s | 13.9–16.6 s (6 browsers; 4 browsers: 14.7–15.1 s) | 9.1–10.3 s | 1.46x |
 | | 12 s | 26.8–27.6 s | 15.3–16.5 s (`bench`) | 1.72x |
 | | 2 s, 8-subframe blur | 31.7–32.8 s | 13.1–14.2 s | 2.40x |
@@ -299,7 +306,6 @@ Measured on 22 December 2026 on one cloud VM, not a physical Mac: Apple M5 Pro (
 | --- | --- | --- |
 | `dom-motion` 6 s, 1080x1920 at 60 fps, 2 workers | 1.84 s | 48.55 s, one browser, PNG; 6.84 s, four browsers, JPEG |
 | `dom-motion` 3 s, 540x960 at 30 fps, 2 workers | 0.84 s | |
-| Local H.264 `<video>` page, 2 s, after setup recorded no hardware decode | 0.94–0.98 s, five runs | |
 
 `--encoder vt` wrote no file on this VM (OSStatus -12903). A 100x target against the one-browser PNG baseline would be 0.49 s for the 6 s clip; 1.84 s is about 26x, not 100x.
 
@@ -340,7 +346,7 @@ RTX 3060 Laptop, Ryzen 5 5600H, 1920x1080 @ 60 fps, 6 s (360 frames), `--subfram
 
 ## Measuring fairly
 
-- Compare warm runs, or leave the same pause before every run. After more than about 1.5 s idle, the GPU clocks down and the next render pays 0.2–0.5 s ([round 17](PERFORMANCE-RESEARCH.md#vòng-17--tầng-sâu-nút-nvenc-và-dvfs-của-gpu)).
+- Compare warm runs, or leave the same pause before every run. After more than about 1.5 s idle, the GPU clocks down and the next render pays 0.2–0.5 s ([round 17](research/rounds/r17.md)).
 - Check that nothing else uses the GPU: `nvidia-smi pmon -c 1`.
 - Laptops should be on AC power with Windows power mode set to Best performance.
-- The canonical command list with reference numbers is in [section 9 of the performance research](PERFORMANCE-RESEARCH.md).
+- The canonical command list with reference numbers is in the [research checklists](research/checklists.md); reference numbers per machine are in [machines](research/machines.md) (both Vietnamese).

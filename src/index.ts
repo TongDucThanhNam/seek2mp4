@@ -27,8 +27,10 @@ import {
   electronLaunchArgs,
   ensureElectronRuntime,
   GPU_RASTER_ARGS,
+  gpuCapsInElectron,
   killProcessTree,
   macGpuCapture,
+  probeGpuCaps,
   spawnGroupOptions,
   waitProcessGroupsExit,
   resolveBackend,
@@ -37,7 +39,6 @@ import {
   resolveFfmpeg,
   shutterTimes
 } from './env.js';
-import { withMacVideoDecodeArgs } from './mac-video-decode.js';
 import {
   buildFmp4InitSegment,
   buildFmp4MediaSegment,
@@ -61,6 +62,7 @@ import {
   type SegmentJob,
   type SegmentStats
 } from './pool.js';
+import { createSegmentWriter, type SegmentWriter } from './stream-mux.js';
 
 export type EncoderChoice = 'auto' | 'nvenc' | 'qsv' | 'amf' | 'vt' | 'x264';
 export type SeekMode = 'auto' | 'custom' | 'media' | 'remotion' | 'hyperframes' | 'fx-bridge' | 'virtual-time';
@@ -441,19 +443,19 @@ function validateOptions(opts: RenderOptions): void {
  * Default segment length on the CPU backend. Each segment starts with an IDR frame, so segment
  * boundaries must not depend on the worker count or the output would differ between machines
  * (README: byte-identical across worker counts). 2 s segments left workers idle on short clips
- * (2 s sub=8: 13.5 s on one worker vs 7.1 s split), so the clip is cut into a fixed number of
- * pieces instead: 6 for sub=1 (balances 1, 2, 3 and 6 workers), 12 with subframe blur, where a
- * frame costs `sub` captures and per-segment overhead (~60 ms) matters less. A segment is never
- * longer than 2 s, nor shorter than max(0.25, 1/sub) s: 1 s without blur, where frames are cheap.
- * So a 2 s clip is 2 segments at sub=1 and 8 at sub=4; 12 s and longer is 2 s segments. Pass
- * segmentSeconds: 'auto' to split by worker count instead (~6-9% faster, smaller file, output then
- * depends on the worker count).
+ * (2 s sub=8: 13.5 s on one worker vs 7.1 s split), so the clip is cut into 12 pieces instead
+ * (balances 1, 2, 3, 4 and 6 workers). A segment is never longer than 2 s, nor shorter than
+ * max(0.25, 1/sub) s: 1 s without blur, where frames are cheap. So a 2 s clip is 2 segments at
+ * sub=1 and 8 at sub=4; 24 s and longer is 2 s segments. Until 0.2.3 sub=1 used 6 pieces: on the
+ * 15 s canvas reel, whose middle costs ~4x the rest per frame, two 2 s segments then kept two
+ * workers busy to the end while the third ran dry (21.0 s, against 19.0 s with 12 pieces and +1.6%
+ * file size; dom-motion 12 s: same time, -15% size). Pass segmentSeconds: 'auto' to split by worker
+ * count instead (output then depends on the worker count).
  */
 export function cpuCanonicalSegmentSeconds(duration: number, subframes: number): number {
   const sub = Math.max(1, Math.floor(subframes) || 1);
-  const pieces = sub > 1 ? 12 : 6;
   const minLen = Math.max(0.25, 1 / sub);
-  return Math.min(2, Math.max(minLen, duration / pieces));
+  return Math.min(2, Math.max(minLen, duration / 12));
 }
 
 /**
@@ -529,7 +531,7 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
     W: opts.width ?? 640,
     H: opts.height ?? 360,
     sub: 1,
-    chromiumArgs: backend === 'cpu' ? withMacVideoDecodeArgs(cpuBackendArgs(), url) : GPU_RASTER_ARGS,
+    chromiumArgs: backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS,
     userDataDir,
     parentPid: process.pid
   }));
@@ -651,7 +653,7 @@ function probeLiveGpuCapabilities(): GpuCapabilities {
   const addon = tryLoadNativeAddonNode();
   if (addon && typeof addon.getGpuCapabilities === 'function') {
     try {
-      const c = addon.getGpuCapabilities();
+      const c = probeGpuCaps(getGpuFingerprint({ fresh: true }), () => addon.getGpuCapabilities(), () => gpuCapsInElectron());
       const caps: GpuCapabilities = {
         gpuRenderer: String(c.gpuRenderer || ''),
         nvencAvailable: Boolean(c.nvencAvailable),
@@ -715,11 +717,12 @@ export function getGpuCapabilities(options?: { live?: boolean }): GpuCapabilitie
 
 export function computeDefaultWorkers(input: DefaultWorkersInput): number {
   if (input.backend === 'cpu') {
-    // CPU backend: each worker is a single-threaded capture loop (Electron main thread ~14 ms per
-    // 1080x1920 paint) plus compositor, renderer and libx264 (3 threads), so throughput scales with cores
-    // until they saturate. Measured on 4 cores, dom-motion 1080x1920: sub=1 best at 3 workers
-    // (x264 needs the spare core), sub=8 best at 4. No NVENC or GPU start-up cost to amortize, so
-    // there is no short-clip cap; render() splits short clips evenly ('auto' segments) instead.
+    // CPU backend: each worker is a single-threaded capture loop (Electron main thread) plus
+    // compositor, renderer and libx264 (3 threads), so throughput scales with cores until they saturate.
+    // Measured on 4 cores, dom-motion 1080x1920, with shared-memory capture: sub=1 best at 3 workers
+    // (3.9 s; 4 workers 4.5 s), sub=8 best at 4. The canvas reel (15 s) is the same at 3 and 4. No
+    // NVENC or GPU start-up cost to amortize, so there is no short-clip cap; short clips are cut into
+    // shorter segments instead (cpuCanonicalSegmentSeconds).
     const logical = Math.max(1, Number(input.logicalCores) || 1);
     // Leave a core for libx264 only when it runs on the CPU. A hardware encoder through ffmpeg
     // (h264_nvenc on a Colab/cloud NVIDIA GPU, QSV, AMF) frees it: simulated on 2 cores with a
@@ -1037,26 +1040,36 @@ export function buildFfmpegArgs(
     const q = Math.max(1, Math.min(100, 100 - 2 * qp));
     codecArgs = ['-c:v', 'h264_videotoolbox', '-allow_sw', '0', '-q:v', String(q), '-bf', '0', '-profile:v', 'high'];
   } else {
-    // libx264 competes with page compositing for the same cores, and 'medium' (~19 ms per
-    // 1080x1920 frame on 2 threads) was the slowest stage of the whole pipeline, on the CPU backend
-    // and on Windows without a hardware encoder alike (an Intel i3-7100T took 32.6 ms per frame).
-    // --preset picks the trade-off: veryfast is ~2.9x faster at ~52 dB PSNR (vs ~55 dB).
     // sync-lookahead=0: x264's lookahead thread decides the frame types and QPs of the last
     // rc-lookahead frames of a segment depending on when it sees the end of input, so under CPU
     // load the same frames occasionally encoded to different bytes (0.1-0.5% of encodes of a
     // 30-frame segment on GitHub's Linux runners; one macroblock 10 frames before the segment end).
     // That broke byte-identical output across worker counts. The lookahead now runs inside the
     // encoding threads (30000 of 30000 encodes identical under load) and the third thread makes up
-    // for the lookahead thread it replaces: pure encode is 5-11% slower than before, a whole render
-    // on the CPU backend is unchanged (libx264 is not its bottleneck), file size is unchanged.
-    const x264Preset = preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast';
-    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '3', '-x264-params', 'sync-lookahead=0'];
+    // for the lookahead thread it replaces: pure encode is 5-11% slower than before, file size is
+    // unchanged.
+    let x264Preset = preset === 'fast' ? 'superfast' : preset === 'quality' ? 'medium' : 'veryfast';
+    let x264Params = 'sync-lookahead=0';
+    // On the CPU backend libx264 competes with page compositing for the same cores and is the
+    // largest single stage. 'superfast' alone turns off macroblock-tree rate control and lookahead,
+    // which costs 4-6x the bits; with both back on (10 frames) it beats 'veryfast'. Same source
+    // frames, 8 clips (DOM, blur, SVG film, canvas reel, slides, Lottie, three.js, CSS effects):
+    // 13-40% less CPU per frame, size -28% to +7%, PSNR -0.20 to +0.29 dB.
+    if (backend === 'cpu' && preset !== 'quality') {
+      x264Preset = 'superfast';
+      x264Params += ':mbtree=1:rc-lookahead=10' + (preset === 'fast' ? ':subme=0' : '');
+    }
+    codecArgs = ['-c:v', 'libx264', '-preset', x264Preset, '-crf', String(crf), '-threads', '3', '-x264-params', x264Params];
   }
 
+  // A pipe cannot be rewound to write the index first, so the segment is sent as fragments.
+  const containerArgs = outputPath === 'pipe:1'
+    ? ['-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4']
+    : ['-movflags', '+faststart'];
   return [
     ...inputArgs, ...codecArgs,
     '-pix_fmt', outPixFmt, '-colorspace', 'bt709', '-color_primaries', 'bt709',
-    '-color_trc', 'bt709', '-color_range', 'tv', '-movflags', '+faststart', outputPath
+    '-color_trc', 'bt709', '-color_range', 'tv', ...containerArgs, outputPath
   ];
 }
 
@@ -1413,6 +1426,34 @@ function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: num
   return estMb <= ramLimitMb;
 }
 
+/**
+ * Whether ffmpeg hands its segments over in memory and seek2mp4 writes the MP4 itself, once, while
+ * rendering (src/stream-mux.ts). Joining segment files with ffmpeg writes the video four times: each
+ * segment and the output, and `+faststart` rewrites both. Linux only for now; SEEK2MP4_MUX=ffmpeg
+ * keeps the files. A segment travels as one buffer, so very long ones (over 2 GB at 4 bits per
+ * pixel, about 8 s of 4K at 60 fps) stay on files.
+ */
+export function shouldStreamFfmpegSegments(
+  segmentSeconds: number, width: number, height: number, fps: number,
+  env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform
+): boolean {
+  if (platform !== 'linux' || String(env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
+  return segmentSeconds * fps * width * height / 2 < 2 ** 31;
+}
+
+function createJobSegmentWriter(
+  segments: SegmentJob[],
+  job: { outputPath: string; width: number; height: number; fps: number; encoder: ResolvedEncoder; tmpDir: string; audioTrack?: ExtractedAudioTrack | null }
+): SegmentWriter {
+  return createSegmentWriter({
+    outputPath: job.outputPath, width: job.width, height: job.height, fps: job.fps,
+    segmentFrames: segments.map((s) => s.frames), audioTrack: job.audioTrack,
+    reorders: job.encoder === 'x264' || job.encoder === 'nvenc',
+    maxWaitingBytes: (Number(process.env.SEEK2MP4_MUX_RAM_MB) || 512) * 1024 * 1024,
+    spillDir: job.tmpDir
+  });
+}
+
 function prepareDirectMp4File(outputPath: string, reserveBytes: number): void {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const fd = fs.openSync(outputPath, 'w');
@@ -1627,6 +1668,8 @@ function buildSegments(params: {
   ffmpegBin: string;
   tmpDir: string;
   useMemoryMux: boolean;
+  /** ffmpeg writes each segment to a pipe instead of a file (shouldStreamFfmpegSegments). */
+  streamSegments?: boolean;
   /** The native engine encodes (Direct NVENC or Media Foundation); default: encoder === 'nvenc'. */
   directEncode?: boolean;
 }): { totalFrames: number; segments: SegmentJob[] } {
@@ -1665,7 +1708,8 @@ function buildSegments(params: {
       outputPath: segOut,
       ...(segH264 ? { rawH264Path: segH264 } : {}),
       ffmpegArgs: params.ffmpegBin
-        ? buildFfmpegArgs(params.ffmpegBin, params.width, params.height, params.fps, params.encoder, params.qp, params.crf, segOut, params.preset)
+        ? buildFfmpegArgs(params.ffmpegBin, params.width, params.height, params.fps, params.encoder, params.qp, params.crf,
+            params.streamSegments ? 'pipe:1' : segOut, params.preset)
         : []
     });
   }
@@ -1985,6 +2029,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       ?? (resolveBackend() === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
     const segmentSeconds = resolveSegmentSeconds(segmentSecondsOpt, options.duration, rc.requestedWorkers);
     const useMemoryMux = shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
+    const streamSegments = shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
     let detached = false;
     try {
@@ -1993,7 +2038,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         autoWorkers: segmentSecondsOpt === 'auto' ? rc.requestedWorkers : undefined,
         blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
         width: options.width, height: options.height, encoder: rc.encoder,
-        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux,
+        preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin: rc.ffmpegBin, tmpDir, useMemoryMux, streamSegments,
         directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
       });
 
@@ -2018,6 +2063,13 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         };
       }
 
+      const writer = streamSegments
+        ? createJobSegmentWriter(segments, {
+            outputPath: outPath, width: options.width, height: options.height, fps: options.fps,
+            encoder: rc.encoder, tmpDir, audioTrack
+          })
+        : null;
+
       const verifyCachedGpu = rc.usedCachedGpuCaps && resolveBackend() === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
       let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
       try {
@@ -2026,13 +2078,15 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           subframes: rc.subframes, seekMode: seekModeWire(options.seek, options.remotion, options.allowStatic, options), loadTimeout: options.loadTimeout, atlas: Boolean(options.atlas),
           compositeTransforms: options.compositeTransforms !== false,
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
-          ditherSeed: DITHER_SEED, chromiumArgs: withMacVideoDecodeArgs(chromiumArgsFor(options), url), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
+          ditherSeed: DITHER_SEED, chromiumArgs: chromiumArgsFor(options), childEnv: cpuWebglPlan(options)?.env, workers: effectiveWorkers,
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
           expectedGpuRenderer: verifyCachedGpu ? rc.gpuCaps.gpuRenderer : undefined,
           expectedDirectNvenc: verifyCachedGpu ? useDirect : undefined,
+          onAvccSegment: writer?.push,
           onProgress: options.onProgress, signal: options.signal
         });
       } catch (err) {
+        writer?.abort();
         if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
         if (attempt === 0 && rc.usedCachedGpuCaps && isWorkerGpuMismatchError(err)) {
           invalidateGpuCapsCache();
@@ -2058,6 +2112,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
             width: options.width, height: options.height, fps: options.fps,
             outputPath: outPath, audioTrack
           });
+        } else if (writer) {
+          muxRes = { muxer: 'direct-stream', ...writer.finish() };
         } else {
           muxRes = await muxOutput({
             avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
@@ -2068,6 +2124,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           });
         }
       } catch (err) {
+        writer?.abort();
         muxErr = err;
       }
 
@@ -2226,7 +2283,6 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   });
   assertBackendSupports(options);
 
-  // No withMacVideoDecodeArgs here: later jobs can load other pages into the same Chromium.
   const initialUrl = options.entry ? resolveEntryUrl(options.entry, options.query) : '';
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
@@ -2311,6 +2367,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
       }
+      const streamSegments = format === 'mp4'
+        && shouldStreamFfmpegSegments(Math.min(segmentSeconds, job.duration), options.width, options.height, options.fps);
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
       const audioWarnings: string[] = [];
@@ -2322,13 +2380,14 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const outPath = path.resolve(job.output);
       let fmp4Fd: number | null = null;
       let fmp4Emitter: ReturnType<typeof createFmp4LiveEmitter> | null = null;
+      let writer: SegmentWriter | null = null;
       try {
         const { totalFrames, segments } = buildSegments({
           duration: job.duration, fps: options.fps, segmentSeconds,
           autoWorkers: job.segmentSeconds === 'auto' && format !== 'fmp4' ? rc.requestedWorkers : undefined,
           blurMode: rc.blurMode, subframes: rc.subframes, shutter: rc.shutter,
           width: options.width, height: options.height, encoder: rc.encoder,
-          preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux,
+          preset: rc.preset, qp: rc.qp, crf: rc.crf, ffmpegBin, tmpDir: jobTmpDir, useMemoryMux, streamSegments,
           directEncode: hasDirectEncoder(rc.encoder, rc.gpuCaps)
         });
         const jobTag = crypto.randomBytes(6).toString('hex');
@@ -2359,9 +2418,16 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             maxShmBytes: maxTailShmBytes(rc.encoder), estBytesPerFrame
           };
         }
+        if (streamSegments) {
+          writer = createJobSegmentWriter(segments, {
+            outputPath: outPath, width: options.width, height: options.height, fps: options.fps,
+            encoder: rc.encoder, tmpDir: jobTmpDir, audioTrack
+          });
+        }
         const res = await pool.runJob({
           url: jobUrl, seekMode: seekModeWire(job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic, { element: job.element ?? options.element, click: job.click ?? options.click }), loadTimeout: job.loadTimeout ?? options.loadTimeout, segments, directStream,
           onSegmentDone: fmp4Emitter ? (rec) => fmp4Emitter!.pushSegment(rec) : undefined,
+          onAvccSegment: writer?.push,
           onProgress: job.onProgress, signal: job.signal, shutdownWhenIdle: false
         });
         let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number };
@@ -2375,6 +2441,8 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
               headEndOffset: res.headEndOffset, reserveBytes,
               width: options.width, height: options.height, fps: options.fps, outputPath: outPath, audioTrack
             });
+          } else if (writer) {
+            muxRes = { muxer: 'direct-stream', ...writer.finish() };
           } else {
             muxRes = await muxOutput({
               avccSegments: res.avccSegments, segments, segmentStats: res.stats,
@@ -2415,6 +2483,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           poolStats: computePoolTelemetry(res.stats, usedWorkers),
           ...(warnings.length > 0 ? { warnings } : {})
         };
+      } catch (err) {
+        writer?.abort();
+        throw err;
       } finally {
         fmp4Emitter?.dispose();
         try { fs.rmSync(jobTmpDir, { recursive: true, force: true }); } catch {}

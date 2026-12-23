@@ -8,8 +8,9 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
-import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, resolveBackend } from '../dist/env.js';
+import { chromiumArgsFor, createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
+import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, resolveBackend, resolveElectronBinary } from '../dist/env.js';
+import { runWorkerPool } from '../dist/pool.js';
 
 // The portable CPU backend (non-Windows, or SEEK2MP4_BACKEND=cpu) has no D3D11 atlas, no native
 // HLSL accumulator and no NVOF. Tests of those GPU-only paths skip there with this reason.
@@ -21,8 +22,10 @@ const GPU_ONLY = 'needs the Windows Direct3D 11 GPU backend (running on the port
 const harnessElectronArgs = () => (resolveBackend() === 'cpu' ? [...electronLaunchArgs('cpu'), ...cpuBackendArgs()] : []);
 import { packageVersion } from '../dist/setup.js';
 
+const { shmCaptureSupported } = createRequire(import.meta.url)('../electron/shm-frames.cjs');
 // The encoder that writes the MP4 itself from VRAM on this machine, or null.
 const directEncoderOf = (caps) => (caps.nvencAvailable ? 'nvenc' : nativeMfEncoder(caps));
+
 const W = 540;
 const H = 960;
 const FPS = 30;
@@ -537,6 +540,17 @@ describe('seek2mp4 render integration', () => {
     const base = { entry: motionHtml, width: W, height: H, fps: FPS, duration: 1 };
     await assert.rejects(render({ ...base, output: path.join(tmpDir, 'cpu-atlas.mp4'), subframes: 8, atlas: true }), /--atlas needs the Windows GPU backend/);
     await assert.rejects(render({ ...base, output: path.join(tmpDir, 'cpu-nvof.mp4'), blurMode: 'optical-flow' }), /optical-flow.*needs the Windows GPU backend/);
+  });
+
+  it('fails with a clear message when neither the engine nor ffmpeg encodes a segment (issue #4)', async () => {
+    // The parent passes no ffmpeg command when it expects the engine to encode. If it was wrong about the
+    // GPU, the worker dropped every frame, reported success, and render() ended in "ENOENT ... seg-0000.mp4".
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'no-encoder-'));
+    await assert.rejects(runWorkerPool({
+      electronBin: resolveElectronBinary(), url: pathToFileURL(indexHtml).href, width: W, height: H, fps: FPS, subframes: 1,
+      encoder: 'x264', ditherSeed: 1, chromiumArgs: chromiumArgsFor({}), workers: 1, tmpDir: dir,
+      segments: [{ index: 0, startFrame: 0, frames: 2, times: [0, 1 / FPS], outputPath: path.join(dir, 'seg-0000.mp4'), ffmpegArgs: [] }]
+    }), /"x264" encoder did not start on ".+", and this render was started without ffmpeg/);
   });
 
   it('supports async window.seek(t) returning a Promise', async () => {
@@ -3094,3 +3108,193 @@ describe('player pages: --element renders one element, and --seek auto presses a
     }
   });
 });
+
+describe('modal dialogs', () => {
+  it('a page that opens a <dialog> with showModal() renders (its backdrop used to hide the frame marker and stall the render)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-dialog-'));
+    try {
+      const entry = path.join(dir, 'dialog.html');
+      fs.writeFileSync(entry, `<!doctype html><style>body{margin:0;background:#fff}dialog{border:0;background:#f00;width:100px;height:100px}
+        dialog::backdrop{background:rgba(0,0,0,.5)}</style><dialog></dialog><script>
+        window.seek = (t) => { const d = document.querySelector('dialog'); if (t >= 0.5 && !d.open) d.showModal(); if (t >= 1 && d.open) d.close(); };
+      </script>`);
+      const hashes = [];
+      for (const workers of [1, 2]) {
+        const output = path.join(dir, `w${workers}.mp4`);
+        await render({ entry, output, width: 320, height: 320, fps: 30, duration: 1.5, segmentSeconds: 0.5, workers, seekMode: 'custom' });
+        hashes.push(sha256File(output));
+        const px = (sec, x, y) => [...execFileSync(ffmpegBin, ['-v', 'error', '-ss', String(sec), '-i', output, '-frames:v', '1',
+          '-vf', `crop=2:2:${x}:${y}`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { windowsHide: true }).subarray(0, 3)];
+        const near = (got, want, what) => assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= 12), `${what}: ${got}`);
+        near(px(0.2, 10, 10), [255, 255, 255], 'before the dialog');
+        near(px(0.8, 10, 10), [128, 128, 128], 'backdrop over the page');
+        near(px(0.8, 160, 160), [255, 0, 0], 'dialog');
+        near(px(1.2, 10, 10), [255, 255, 255], 'after close()');
+      }
+      assert.equal(hashes[0], hashes[1], 'w=1 and w=2 must give the same bytes');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('shared-memory capture (Linux x64 CPU backend)', { skip: !(cpuBackend && shmCaptureSupported({})) && 'only on the Linux x64 CPU backend' }, () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  let dir;
+  before(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-shm-')); });
+  after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const run = async (name, entry, opts, shm = true) => {
+    const output = path.join(dir, name + '.mp4');
+    if (!shm) process.env.SEEK2MP4_SHM_CAPTURE = '0';
+    try {
+      const res = await render({ entry, output, width: 540, height: 960, fps: 30, segmentSeconds: 0.5, ...opts });
+      return { output, res, hash: sha256File(output), used: res.segmentStats.map((s) => s.sharedMemory) };
+    } finally {
+      delete process.env.SEEK2MP4_SHM_CAPTURE;
+    }
+  };
+  const same = (a, b, what) => {
+    if (a.hash !== b.hash) assert.fail(what + '\n' + explainMismatch(a.output, a.res, b.output, b.res));
+  };
+
+  it('is used for every segment and gives the same bytes as paint events, with and without motion blur', async () => {
+    // The page works out frame N + 1 while frame N is still being read; an async seek changes the DOM
+    // over several tasks meanwhile, and none of that may show up in frame N.
+    const asyncSeek = path.join(dir, 'async.html');
+    fs.writeFileSync(asyncSeek, `<!doctype html><style>body{margin:0;background:#123}div{position:absolute;width:90px;height:90px;background:#fb3}</style>
+      <div id="a"></div><div id="b" style="top:300px"></div><script>
+      window.seek = async (t) => {
+        a.style.transform = 'translate(' + (t * 250).toFixed(2) + 'px,' + (t * 300).toFixed(2) + 'px)';
+        await new Promise((r) => setTimeout(r, 3));
+        b.style.transform = 'translate(' + (t * 250).toFixed(2) + 'px,0)';
+        await fetch('data:,x');
+        document.body.style.background = 'rgb(' + Math.round(t * 90) + ',40,60)';
+      };
+    </script>`);
+    const pages = [
+      ['dom', path.join(repoRoot, 'examples', 'dom-motion.html')],
+      ['canvas', path.join(repoRoot, 'examples', 'canvas.html')],
+      ['async', asyncSeek]
+    ];
+    for (const [name, entry] of pages) {
+      for (const subframes of name === 'dom' ? [1, 4] : [2]) {
+        const id = `${name}-${subframes}`;
+        const paint = await run(id + '-paint', entry, { duration: 1.5, subframes, workers: 2 }, false);
+        assert.ok(paint.used.every((u) => u === false), `${id}: SEEK2MP4_SHM_CAPTURE=0 must use paint events`);
+        for (const workers of [1, 3]) {
+          const shared = await run(`${id}-w${workers}`, entry, { duration: 1.5, subframes, workers });
+          assert.ok(shared.used.every(Boolean), `${id} w=${workers}: expected shared memory for every segment, got ${shared.used}`);
+          same(paint, shared, `${id} w=${workers}: shared-memory capture changed the output`);
+        }
+      }
+    }
+  });
+
+  // Anything drawn above the frame marker could still be missing when the marker becomes visible, so
+  // those pages must go back to paint events by themselves.
+  const COVERS = {
+    dialog: 'document.querySelector("dialog").showModal()',
+    popover: 'document.querySelector("[popover]").showPopover()',
+    'element after the marker': '{ const d = document.createElement("div"); d.className = "late"; document.documentElement.append(d); }',
+    'view transition': 'document.startViewTransition(() => { document.body.style.background = "#246"; })'
+  };
+  for (const [name, code] of Object.entries(COVERS)) {
+    it(`switches to paint events by itself when the page draws above the marker: ${name}`, async () => {
+      const file = name.replace(/\W+/g, '-');
+      const entry = path.join(dir, file + '.html');
+      fs.writeFileSync(entry, `<!doctype html><style>
+        body { margin: 0; background: #123 } #b { position: absolute; width: 90px; height: 90px; background: #fb3 }
+        dialog, [popover] { width: 300px; height: 300px; background: #3bf; border: 0 }
+        .late { position: fixed; inset: 200px 100px; background: #f36; z-index: 2147483647 }
+        ::view-transition-group(*), ::view-transition-old(*), ::view-transition-new(*) { animation: none !important }
+      </style><div id="b"></div><dialog>modal</dialog><div popover="manual">popover</div><script>
+        let covered = false;
+        window.seek = (t) => {
+          document.getElementById('b').style.transform = 'translate(' + (t * 200).toFixed(2) + 'px,' + (t * 300).toFixed(2) + 'px)';
+          if (t >= 0.7 && !covered) { covered = true; ${code}; }
+        };
+      </script>`);
+      const opts = { duration: 1.5, workers: 1, seekMode: 'custom' };
+      const paint = await run(file + '-paint', entry, opts, false);
+      const shared = await run(file + '-shm', entry, opts);
+      assert.deepEqual(shared.used, [true, false, false], 'shared memory until the cover appears (0.7 s), paint events from then on');
+      same(paint, shared, 'the switch to paint events changed the output');
+    });
+  }
+
+  // Something the page's own frames do not drive keeps redrawing the whole picture: blue at the bottom,
+  // almost opaque red above it. Read during such a redraw, a frame would show blue rows.
+  const GIF = (() => {
+    const frame = (lzw) => [0x21, 0xf9, 4, 0, 2, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, lzw, 1, 0];
+    return Buffer.from([...Buffer.from('GIF89a'), 1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255,
+      0x21, 0xff, 11, ...Buffer.from('NETSCAPE2.0'), 3, 1, 0, 0, 0, ...frame(0x44), ...frame(0x4c), 0x3b]);
+  })();
+  const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  const data = (type, buf) => `data:image/${type};base64,${buf.toString('base64')}`;
+  const REDRAWS = {
+    'CSS animation': [true, '<div class="over" style="inset:-50%;background:rgba(0,255,0,.004);animation:r 1s linear infinite"></div>'],
+    'static images': [true, `<img class="over" src="one.png"><img class="over" src="${data('png', PNG)}">
+      <img class="over" id="i"><script>fetch('${data('png', PNG)}').then((r) => r.blob()).then((b) => { i.src = URL.createObjectURL(b); })</script>`],
+    'GIF file': [false, '<img class="over" src="two.gif">'],
+    'GIF with another extension in CSS': [false, '<div class="over" style="background:url(two.png)"></div>'],
+    'GIF data URL in a stylesheet': [false, `<style>#g { background: url(${data('gif', GIF)}) }</style><div class="over" id="g"></div>`],
+    'GIF blob revoked on load': [false, `<img class="over" id="i"><script>i.onload = () => URL.revokeObjectURL(i.src);
+      fetch('${data('gif', GIF)}').then((r) => r.blob()).then((b) => { i.src = URL.createObjectURL(b); })</script>`],
+    iframe: [false, '<iframe class="over" srcdoc="x"></iframe>']
+  };
+  for (const [name, [shared, layer]] of Object.entries(REDRAWS)) {
+    it(`never reads a half-drawn frame, and uses ${shared ? 'shared memory' : 'paint events'}: ${name}`, async () => {
+      fs.writeFileSync(path.join(dir, 'one.png'), PNG);
+      for (const f of ['two.gif', 'two.png']) fs.writeFileSync(path.join(dir, f), GIF);
+      const file = 'redraw-' + name.replace(/\W+/g, '-');
+      const entry = path.join(dir, file + '.html');
+      fs.writeFileSync(entry, `<!doctype html><style>
+        body { margin: 0; background: #00f; overflow: hidden } .c { position: fixed; inset: 0; will-change: transform; background: rgba(255,0,0,.996) }
+        .over { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; opacity: .004; will-change: transform } @keyframes r { to { transform: rotate(360deg) } }
+      </style><div class="c"></div>${layer}<div class="c" style="background:rgba(255,0,0,.5)"></div>
+      <script>window.seek = (t) => { document.body.dataset.t = t; }</script>`);
+      const { output, used } = await run(file, entry, { width: 1080, height: 1920, fps: 60, duration: 1, workers: 2, seekMode: 'custom', allowStatic: true });
+      assert.deepEqual(used, [shared, shared]);
+      const u = execFileSync(ffmpegBin, ['-v', 'error', '-i', output, '-vf', 'extractplanes=u', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+        { maxBuffer: 1 << 28, windowsHide: true });
+      assert.equal(u.length, 540 * 960 * 60);
+      const blue = u.findIndex((v) => v > 140);
+      assert.equal(blue, -1, `blue shows through in frame ${Math.floor(blue / (540 * 960))}`);
+    });
+  }
+
+  it('switches to paint events without losing a frame when a GIF is added during the render', async () => {
+    fs.writeFileSync(path.join(dir, 'late.gif'), GIF);
+    const entry = path.join(dir, 'late-gif.html');
+    fs.writeFileSync(entry, `<!doctype html><body><script>
+      window.seek = (t) => {
+        document.body.style.background = 'rgb(' + Math.round(t * 120) + ',40,60)';
+        if (t >= 0.7 && !document.images.length) { const i = new Image(); i.src = 'late.gif'; i.style.opacity = 0; document.body.append(i); }
+      };
+    </script>`);
+    const opts = { duration: 1.5, workers: 1, seekMode: 'custom' };
+    const paint = await run('late-gif-paint', entry, opts, false);
+    const shared = await run('late-gif', entry, opts);
+    assert.deepEqual([shared.used[0], shared.used[2]], [true, false]);
+    assert.equal(shared.res.segmentStats.reduce((n, s) => n + s.rewinds, 0), 0);
+    same(paint, shared, 'the switch to paint events changed the output');
+  });
+
+  it('a warm renderer goes back to shared memory on the next page', async () => {
+    const covered = path.join(dir, 'covered.html');
+    fs.writeFileSync(covered, '<!doctype html><body><dialog>x</dialog><script>window.seek = (t) => { document.body.style.background = `rgb(${Math.round(t * 99)},0,0)`; const d = document.querySelector("dialog"); if (!d.open) d.showModal(); };</script>');
+    const plain = path.join(repoRoot, 'examples', 'dom-motion.html');
+    const base = { width: 540, height: 960, fps: 30, duration: 1, segmentSeconds: 0.5 };
+    const renderer = await createRenderer({ ...base, entry: covered, workers: 1 });
+    try {
+      const first = await renderer.render({ ...base, entry: covered, output: path.join(dir, 'warm1.mp4') });
+      const second = await renderer.render({ ...base, entry: plain, output: path.join(dir, 'warm2.mp4') });
+      assert.deepEqual(first.segmentStats.map((s) => s.sharedMemory), [false, false]);
+      assert.deepEqual(second.segmentStats.map((s) => s.sharedMemory), [true, true]);
+    } finally {
+      await renderer.close();
+    }
+  });
+});
+
