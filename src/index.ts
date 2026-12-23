@@ -2211,7 +2211,8 @@ function resolveRuntimeConfig(opts: {
     if (opts.format === 'webm') {
       encoder = 'vp9';
     } else {
-      const hasPrVt = probeCache()?.proresVt ?? probeProresVideotoolbox(ffmpegBin);
+      // A "yes" from setup is tried again: the hardware encoder can be gone since, and every segment would fail.
+      const hasPrVt = probeCache()?.proresVt !== false && probeProresVideotoolbox(ffmpegBin);
       if (encChoice === 'vt' && !hasPrVt) {
         throw new Error('Encoder "vt" (prores_videotoolbox with alpha) is unavailable on this machine.');
       }
