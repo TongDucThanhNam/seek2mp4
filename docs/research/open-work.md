@@ -34,6 +34,8 @@
 | Đo A100 và L4 trên Colab | Vòng 51 mới đo runtime CPU và T4; A100 không có NVENC | Xác nhận A100 encode bằng libx264 |
 | Compositor GPU tất định trên Linux NVIDIA | Chế độ GL đầy đủ nhanh hơn (`dom` 2 s: 4,9 s so với 7,3 s) nhưng ~4% frame mất canvas WebGL (vòng 51); cần tìm chỗ đua giữa WebGL và compositor trong viz | Trang không WebGL trên T4 nhanh ~1,5× |
 | Capture GPU trên Linux (dmabuf / shared texture + Vulkan/EGL) | Hiện Linux luôn capture bằng CPU kể cả khi có GPU NVIDIA | Mang đường zero-copy sang server Linux có GPU; cần kiểm tra Electron có hỗ trợ OSR shared texture trên Linux không |
+| Đo WebGL trên T4 trước và sau vòng 69 | Bộ cờ `gl-egl` của đường NVIDIA cũng làm capture shared memory chờ 3 s; bản sửa chưa chạy trên GPU NVIDIA | Bớt ~3–6 s mỗi worker nếu đúng |
+| Servo trên GPU thật, trang `motion-dom` (vòng 70) | WebRender vẽ lại cả trang trên GPU mỗi frame, đúng chỗ Chromium yếu | So với 1,67 s cho 900 frame trên RTX 5060 khi ấm (vòng 54); chậm hơn thì đóng hướng này |
 | Đo lại Colab (CPU và T4) với vòng 61 | Số Colab trong tài liệu là của 0.2.1. Colab là Linux x64 nên cả đường shared memory lẫn cấu hình x264 mới đều áp dụng | Trên T4, hai bản copy là khâu lớn nhất (30 ms/frame, vòng 52), nên có thể lợi nhiều hơn máy 4 vCPU. Chưa đo |
 | Chạy `npm test` của vòng 61 trên Windows có GPU | `preload.cjs` và `worker.cjs` là code dùng chung với đường GPU, mà CI không có máy Windows nào | Xác nhận không hồi quy; xác nhận bản sửa `showModal()` trên đường GPU |
 | Đọc vùng nhớ của viz bằng addon native (`mmap` + `memcpy`) thay cho `/proc/self/mem` | 1,15 → 0,48 ms mỗi lần đọc 8 MB trong bài đo C (vòng 61) | 2–3% trên Linux; đổi lại phải build và phát hành addon cho Linux |

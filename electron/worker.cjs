@@ -31,7 +31,8 @@ const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
 // electron/cpu-acc.cjs stands in for the D3D11 addon; everything downstream (marker protocol,
 // segments, ffmpeg) is shared with the Windows GPU backend.
 const cpuBackend = cfg.backend === 'cpu';
-if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl')) {
+const glEglWebgl = cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=gl-egl');
+if (glEglWebgl) {
   process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = process.env.SEEK2MP4_CPU_WEBGL_VENDOR || '1';
 }
 if (cpuBackend && (cfg.chromiumArgs || []).includes('--use-angle=metal')) process.env.SEEK2MP4_CPU_WEBGL_ON_GPU = 'metal';
@@ -46,7 +47,10 @@ const macVt = macGpu && cfg.encoder === 'vt';
 const arcCapture = cpuBackend && process.platform === 'linux' && (cfg.chromiumArgs || []).includes('--use-angle=vulkan');
 const gpuEngine = macVt || arcCapture;
 // Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
-const shmCapture = cpuBackend && !arcCapture && shmCaptureSupported();
+// Not with WebGL on another driver (env.ts CPU_BACKEND_GPU_WEBGL_ARGS): there Electron goes on sending
+// 'paint' after stopPainting(). When such an event delivers a frame first, the engine calls the shared
+// copy stale and the page waits 3 s for it (round 69).
+const shmCapture = cpuBackend && !arcCapture && !glEglWebgl && shmCaptureSupported();
 const macSurface = macGpu && !macVt ? require('./mac-iosurface.node') : null;
 
 app.setPath('userData', cfg.userDataDir);

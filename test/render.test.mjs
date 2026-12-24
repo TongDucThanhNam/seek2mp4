@@ -3358,6 +3358,57 @@ describe('modal dialogs', () => {
   });
 });
 
+const mesaEgl = process.platform === 'linux' && cpuBackend
+  && ['/usr/lib/x86_64-linux-gnu', '/usr/lib/aarch64-linux-gnu', '/usr/lib64'].some((d) => fs.existsSync(path.join(d, 'libEGL_mesa.so.0')));
+
+describe('WebGL on Mesa llvmpipe (SEEK2MP4_CPU_WEBGL=llvmpipe)', { skip: !mesaEgl && 'needs the Linux CPU backend and libEGL_mesa.so.0' }, () => {
+  it('repeats byte for byte, shows the same picture as SwiftShader, and never waits for a shared frame', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-llvmpipe-'));
+    const prev = process.env.SEEK2MP4_CPU_WEBGL;
+    try {
+      const entry = path.join(dir, 'gl.html');
+      fs.writeFileSync(entry, `<!doctype html><style>body{margin:0;background:#123}canvas{display:block}div{position:absolute;top:0;width:60px;height:60px;background:#fb3}</style>
+        <canvas id="c" width="320" height="320"></canvas><div id="d"></div><script>
+        const gl = c.getContext('webgl');
+        const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; };
+        const p = gl.createProgram();
+        gl.attachShader(p, sh(gl.VERTEX_SHADER, 'attribute vec2 a; uniform float t; void main() { float s = sin(t), k = cos(t); gl_Position = vec4(mat2(k, s, -s, k) * a * 0.8, 0, 1); }'));
+        gl.attachShader(p, sh(gl.FRAGMENT_SHADER, 'precision mediump float; uniform float t; void main() { gl_FragColor = vec4(gl_FragCoord.xy / 320.0, 0.5 + 0.5 * sin(t), 1); }'));
+        gl.linkProgram(p); gl.useProgram(p);
+        gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 0, 1]), gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        window.seek = (t) => {
+          gl.uniform1f(gl.getUniformLocation(p, 't'), t * 2); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3);
+          d.style.transform = 'translateX(' + t * 200 + 'px)';
+        };
+      </script>`);
+      const run = async (name, mode, workers) => {
+        process.env.SEEK2MP4_CPU_WEBGL = mode;
+        const output = path.join(dir, name + '.mp4');
+        const res = await render({ entry, output, width: 320, height: 320, fps: 30, duration: 1, segmentSeconds: 0.5, workers, crf: 4 });
+        return { output, res, hash: sha256File(output) };
+      };
+      const one = await run('w1', 'llvmpipe', 1);
+      const two = await run('w2', 'llvmpipe', 2);
+      if (one.hash !== two.hash) assert.fail('w=1 and w=2 differ\n' + explainMismatch(one.output, one.res, two.output, two.res));
+      assert.match(one.res.gpuRenderer, /Mesa llvmpipe/);
+      assert.ok(one.res.segmentStats.every((s) => s.sharedMemory === false), 'this mode must use paint events');
+      const slowest = Math.max(...one.res.segmentStats.flatMap((s) => s.frameMs ?? []));
+      assert.ok(slowest < 2500, `a frame took ${slowest} ms: the 3 s wait for a shared frame is back`);
+
+      const soft = await run('sw', 'swiftshader', 1);
+      const cmp = spawnSync(ffmpegBin, ['-hide_banner', '-nostats', '-i', one.output, '-i', soft.output, '-lavfi', 'psnr', '-f', 'null', '-'],
+        { windowsHide: true, encoding: 'utf8' });
+      const worst = /min:(inf|[\d.]+)/.exec(cmp.stderr)?.[1];
+      assert.ok(worst === 'inf' || Number(worst) >= 40, `the picture differs from SwiftShader: lowest frame ${worst} dB`);
+    } finally {
+      if (prev === undefined) delete process.env.SEEK2MP4_CPU_WEBGL; else process.env.SEEK2MP4_CPU_WEBGL = prev;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('shared-memory capture (Linux x64 CPU backend)', { skip: !(cpuBackend && shmCaptureSupported({})) && 'only on the Linux x64 CPU backend' }, () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   let dir;

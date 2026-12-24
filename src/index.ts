@@ -2333,6 +2333,9 @@ function resolveRuntimeConfig(opts: {
     process.stderr.write(`seek2mp4: SEEK2MP4_ARC=1 is ignored for this render: ${plan.reason}. Using the CPU backend.\n`);
   }
   const arc = plan?.device ? { device: plan.device } : null;
+  if (backend === 'cpu' && process.platform === 'linux' && process.env.SEEK2MP4_CPU_WEBGL === 'llvmpipe' && !findLinuxGpuWebgl()) {
+    process.stderr.write('seek2mp4: SEEK2MP4_CPU_WEBGL=llvmpipe is ignored: libEGL_mesa.so.0 is missing (Debian/Ubuntu: apt-get install libegl-mesa0). WebGL runs on SwiftShader.\n');
+  }
   const ensureFfmpeg = () => {
     if (!ffmpegBin) ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
     return ffmpegBin;
@@ -2420,11 +2423,15 @@ function resolveRuntimeConfig(opts: {
 
 /**
  * Chromium switches for a render: GPU raster (plus Skia Graphite when asked for) on the Windows GPU
- * backend, software compositing on the CPU backend with WebGL on SwiftShader (Linux), Metal (macOS)
- * or a verified NVIDIA GPU (Linux).
+ * backend, software compositing on the CPU backend with WebGL on SwiftShader (Linux), Metal (macOS),
+ * a verified NVIDIA GPU (Linux) or the driver SEEK2MP4_CPU_WEBGL names (Linux).
  */
 const WEBGL_HINT = /\bwebgl2?\b|experimental-webgl|WebGL2?RenderingContext|\bTHREE\.|three(?:\.module)?(?:\.min)?\.js|\bPIXI\b|pixi(?:\.min)?\.js|babylon|regl|twgl/i;
 const SCRIPT_REF = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']|\bimport\s*(?:[^'"]*?\bfrom\s*)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/gi;
+
+function isLocalEntry(entry: string | undefined): entry is string {
+  return Boolean(entry) && !/^https?:\/\//i.test(entry!);
+}
 
 /**
  * Whether a local page uses WebGL, from its HTML and the local scripts it loads (followed through
@@ -2432,7 +2439,7 @@ const SCRIPT_REF = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']|\bimport\s*(?:[^'
  * count as not using WebGL.
  */
 export function pageUsesWebgl(entry: string | undefined): boolean {
-  if (!entry || /^https?:\/\//i.test(entry)) return false;
+  if (!isLocalEntry(entry)) return false;
   let start: string;
   try {
     start = /^file:\/\//i.test(entry) ? fileURLToPath(entry) : path.resolve(entry);
@@ -2469,7 +2476,8 @@ export function pageUsesWebgl(entry: string | undefined): boolean {
  * when setup verified it with this exact driver build and the page uses WebGL: it composites in
  * software either way, and on pages without WebGL keeping the GPU process on SwiftShader was faster
  * (Colab T4, dom-motion 15 s vs 23-25 s). SEEK2MP4_CPU_WEBGL=nvidia|mesa|gpu forces it,
- * =swiftshader turns it off.
+ * =swiftshader turns it off. =llvmpipe (Mesa on the CPU) skips local pages without WebGL for the same
+ * reason; a URL or a warm renderer without an entry cannot be looked into, so there it is used.
  */
 export function cpuWebglPlan(
   options: { entry?: string } = {},
@@ -2481,6 +2489,7 @@ export function cpuWebglPlan(
   if (!plan) return null;
   const mode = process.env.SEEK2MP4_CPU_WEBGL;
   if (mode === 'nvidia' || mode === 'mesa' || mode === 'gpu') return plan;
+  if (mode === 'llvmpipe') return isLocalEntry(options.entry) && !pageUsesWebgl(options.entry) ? null : plan;
   return isCpuWebglVerified(plan.key) && pageUsesWebgl(options.entry) ? plan : null;
 }
 

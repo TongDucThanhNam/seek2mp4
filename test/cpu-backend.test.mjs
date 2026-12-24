@@ -9,7 +9,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { buildFfmpegArgs, computeDefaultWorkers, cpuCanonicalSegmentSeconds, createRenderer, render, resolveEncoderChoice, resolveFfmpeg, resolveOutputFormat, shouldStreamFfmpegSegments } from '../dist/index.js';
 import { createSegmentWriter } from '../dist/stream-mux.js';
-import { CPU_BACKEND_ARGS, electronLaunchArgs, electronSpawnEnv, findLinuxGpuWebgl, findMesaWebgl, findVaapiDevice, resolveBackend } from '../dist/env.js';
+import { CPU_BACKEND_ARGS, electronLaunchArgs, electronSpawnEnv, findLinuxGpuWebgl, findLlvmpipeWebgl, findMesaWebgl, findVaapiDevice, resolveBackend } from '../dist/env.js';
 
 const require = createRequire(import.meta.url);
 const cpuAcc = require('../electron/cpu-acc.cjs');
@@ -583,6 +583,51 @@ describe('VA-API, Mesa WebGL, and alpha encoder selection', () => {
     assert.equal(findMesaWebgl({ SEEK2MP4_CPU_WEBGL: 'nvidia' }, 'linux'), null);
     assert.equal(findLinuxGpuWebgl({ SEEK2MP4_CPU_WEBGL: 'swiftshader' }, 'linux'), null);
     assert.notEqual(findLinuxGpuWebgl({}, 'linux')?.vendor, 'mesa', 'Mesa only on request');
+  });
+
+  it('SEEK2MP4_CPU_WEBGL=llvmpipe uses Mesa on the CPU without a render node, and only when asked', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-llvmpipe-'));
+    try {
+      fs.writeFileSync(path.join(dir, 'libEGL_mesa.so.0'), '');
+      const env = { SEEK2MP4_CPU_WEBGL: 'llvmpipe', LD_LIBRARY_PATH: dir };
+      assert.equal(findLlvmpipeWebgl(env, 'win32'), null);
+      assert.equal(findLlvmpipeWebgl(env, 'darwin'), null);
+      for (const mode of [undefined, 'swiftshader', 'nvidia', 'mesa', 'gpu']) {
+        assert.equal(findLlvmpipeWebgl({ ...env, SEEK2MP4_CPU_WEBGL: mode }, 'linux'), null, String(mode));
+        assert.notEqual(findLinuxGpuWebgl({ ...env, SEEK2MP4_CPU_WEBGL: mode }, 'linux')?.vendor, 'llvmpipe', String(mode));
+      }
+      const plan = findLinuxGpuWebgl({ ...env, SEEK2MP4_VAAPI_DEVICE: '/nonexistent' }, 'linux');
+      assert.equal(plan?.vendor, 'llvmpipe', 'no render node is needed');
+      assert.equal(plan.libDir, dir);
+      assert.equal(plan.env.LIBGL_ALWAYS_SOFTWARE, '1', 'never the GPU, so the bytes do not depend on it');
+      assert.equal(plan.env.GALLIUM_DRIVER, 'llvmpipe');
+      assert.equal(plan.env.SEEK2MP4_CPU_WEBGL_VENDOR, 'llvmpipe');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('llvmpipe leaves local pages without WebGL on SwiftShader, which draws them about 2x faster', { skip: process.platform !== 'linux' && 'Linux only' }, async () => {
+    const { chromiumArgsFor } = await import('../dist/index.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-llvmpipe-'));
+    const prev = { mode: process.env.SEEK2MP4_CPU_WEBGL, ld: process.env.LD_LIBRARY_PATH };
+    try {
+      fs.writeFileSync(path.join(dir, 'libEGL_mesa.so.0'), '');
+      fs.writeFileSync(path.join(dir, 'gl.html'), '<canvas id=c></canvas><script>c.getContext("webgl")</script>');
+      fs.writeFileSync(path.join(dir, 'dom.html'), '<div>hi</div>');
+      process.env.SEEK2MP4_CPU_WEBGL = 'llvmpipe';
+      process.env.LD_LIBRARY_PATH = dir;
+      const angle = (entry) => chromiumArgsFor({ entry }, 'cpu', 'linux').find((a) => a.startsWith('--use-angle='));
+      assert.equal(angle(path.join(dir, 'gl.html')), '--use-angle=gl-egl');
+      assert.equal(angle(path.join(dir, 'dom.html')), '--use-angle=swiftshader-webgl');
+      assert.equal(angle('https://example.com/a.html'), '--use-angle=gl-egl', 'a URL cannot be looked into');
+      assert.equal(angle(undefined), '--use-angle=gl-egl', 'nor can a warm renderer without an entry');
+    } finally {
+      for (const [k, v] of [['SEEK2MP4_CPU_WEBGL', prev.mode], ['LD_LIBRARY_PATH', prev.ld]]) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -150,3 +150,6 @@
 | Các lần chép frame qua CPU là thứ làm Mac chậm | Ba lần chép trong tiến trình chính cộng lại ~0,2 ms/frame, đổi màu ~0,8 ms; x264 ~5 ms | [r63](rounds/r63.md) |
 | Chỉ cần encoder phần cứng là Mac nhanh lên nhiều lần | Bỏ hẳn việc nén chỉ nhanh hơn 1,37–1,47× trên máy ảo M6; sau đó nghẽn ở Chromium và Electron. Mac thật chưa đo | [r63](rounds/r63.md) |
 | Thêm frame trong ống (6), nhịp paint 1440 Hz, hoặc hàng đợi YUV 192 MB giúp Mac nhanh hơn | Chậm hơn ~6%; không đổi ngoài nhiễu; chậm hơn 2–6% dù hết khựng ở frame 20 | [r63](rounds/r63.md) |
+| Chạy WebGL qua Mesa thì trang nào cũng lợi | Trang không WebGL chậm đi 1,8–2,0×, byte y hệt (`dom-motion` 2 s: 2,81 so với 5,09 s) | [r69](rounds/r69.md) |
+| Sau `stopPainting()`, Electron không gửi `paint` nữa | Đúng với SwiftShader, sai với `--use-angle=gl-egl`: `paint` nhận frame trước, đường shared memory chờ đủ 3 s | [r69](rounds/r69.md) |
+| Thay Chromium bằng Servo thì backend CPU nhanh hơn hẳn | 1,1–1,3× ở trang nhẹ, chậm 1,7× ở `motion-dom`, và sai hình ở `mask-image`, `background-clip: text` | [r70](rounds/r70.md) |

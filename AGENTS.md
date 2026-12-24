@@ -104,7 +104,7 @@ Keep the numbers honest:
 | `<video>` pages | Own demuxer with sequential decode, `VideoFrame` | | r02, r19, r42 |
 | Repeatable bytes | 240 Hz for canvas to canvas, x264 `sync-lookahead=0` | Cheap syncs on the shared texture; heavy DOM still differs invisibly | r12, r34, r55, r59, r60 |
 | Intel iGPU | Direct QuickSync, low-power encoder | 2 workers on 2 cores, tuning the ffmpeg path | r56–r58 |
-| Linux, macOS, Colab | Reading Chromium's shared memory, x264 `superfast` with mbtree back on | malloc tuning, huge pages, lockstep capture | r50–r53, r61–r63 |
+| Linux, macOS, Colab | Reading Chromium's shared memory, x264 `superfast` with mbtree back on, WebGL on Mesa llvmpipe (option) | malloc tuning, huge pages, lockstep capture, Servo instead of Chromium | r50–r53, r61–r63, r69, r70 |
 | Baseline, Playwright | | "It's Chromium's limit" was wrong by 2–3x | r00, r08 |
 
 ## Index: performance research

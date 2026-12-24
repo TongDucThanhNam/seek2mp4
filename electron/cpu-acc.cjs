@@ -163,15 +163,17 @@ function accumulate(sum, bmp, nPix, first) {
 const CPU_RENDERER_LABEL = 'CPU (Chromium software compositor, SwiftShader WebGL)';
 const CPU_NVIDIA_WEBGL_LABEL = 'CPU (Chromium software compositor, NVIDIA WebGL)';
 const CPU_MESA_WEBGL_LABEL = 'CPU (Chromium software compositor, Mesa WebGL)';
+const CPU_LLVMPIPE_WEBGL_LABEL = 'CPU (Chromium software compositor, Mesa llvmpipe WebGL)';
 const CPU_METAL_WEBGL_LABEL = 'CPU (Chromium software compositor, Metal WebGL)';
 const cpuWebglOnGpu = () => {
   const v = process.env.SEEK2MP4_CPU_WEBGL_ON_GPU;
-  return v === '1' || v === 'nvidia' || v === 'mesa' || v === 'metal';
+  return v === '1' || v === 'nvidia' || v === 'mesa' || v === 'llvmpipe' || v === 'metal';
 };
 const cpuGpuWebglLabel = () => {
   const v = process.env.SEEK2MP4_CPU_WEBGL_ON_GPU;
   if (v === 'metal') return CPU_METAL_WEBGL_LABEL;
   if (v === 'mesa') return CPU_MESA_WEBGL_LABEL;
+  if (v === 'llvmpipe') return CPU_LLVMPIPE_WEBGL_LABEL;
   return CPU_NVIDIA_WEBGL_LABEL;
 };
 const currentCpuRendererLabel = () => (cpuWebglOnGpu() ? cpuGpuWebglLabel() : CPU_RENDERER_LABEL);
