@@ -250,7 +250,7 @@ const C={paper:hex('#F2EDE3'),white:hex('#FBF8F2'),ink:hex('#16161D'),ink2:hex('
 // The numbers on screen. They come from docs/benchmarks.md; pass your own with ?pw=27.77&s2m=1.92&gpu=RTX 5060
 const N={pw:+Q.get('pw')||27.77,s2m:+Q.get('s2m')||1.92,gpu:Q.get('gpu')||'RTX 5060',shots:2880};
 buildLabels([['gpu','GPU','A',250],['draw','DRAW','A',110],['enc','ENCODE','A',120],['ENC','ENCODER','A',150],['shot','page.screenshot()','M',84],['dev','DevTools','A',110],['stdin','ffmpeg -i -','M',90],['ff','ffmpeg','A',150],['play','PLAYWRIGHT','A',100],
-  ['npx','npx -y seek2mp4 setup','M',120],['url','github.com/TongDucThanhNam/seek2mp4','M',72],['fine1','Playwright: 6 browsers, JPEG screenshots, NVENC. Start-up included.','M',44],['fine2','6 s at 1080x1920@60, 8 samples per frame. Same page, same '+N.gpu+' PC.','M',44],['vs2','seek2mp4','M',84],['q8','--subframes 8','M',100]]);
+  ['npx','npx -y seek2mp4 setup','M',120],['url','github.com/TongDucThanhNam/seek2mp4','M',72],...(W/H<1?['6 s at 1080x1920@60, 8 samples/frame.','Same page, same '+N.gpu+' PC.','Playwright: 6 browsers, JPEG, NVENC.','Start-up included.'].map((s,i)=>['f'+i,s,'M',60]):[['fine1','Playwright: 6 browsers, JPEG screenshots, NVENC. Start-up included.','M',44],['fine2','6 s at 1080x1920@60, 8 samples per frame. Same page, same '+N.gpu+' PC.','M',44]]),['vs2','seek2mp4','M',84],['q8','--subframes 8','M',100]]);
 const GY=.6, DX=-1.7, EX=1.7, PX=-14;          // top of the board; the two bays stand 3.4 units apart
 const clipJS=(u,v,T)=>{const x=(u-.5)*1.7778,y=v-.5,a=T*2.2;let c=mix3([.016,.040,.62],[.045,.11,1],smooth((y+.4)/.9));if(hypot(x-cos(a)*.46,y-.10-sin(a*2)*.13)<.2)c=[1,.12,.02];if(y<-.12+.075*sin(x*4.2-T*2.6+1))c=V.mul(C.lime,.92);if(y<-.27+.07*sin(x*3.4+T*3.2))c=C.paper;return c};
 const HERO=.62;                         // the instant shown on the frame we follow
@@ -320,12 +320,14 @@ function shock(t,t0,o,R,r,col=C.ink){ const a=(t-t0)/.5;if(a<=0||a>=1)return;pus
 function say(str,size,t,t0,t1,col=C.ink,o={}){ const n=str.length,d=o.depth||size*.17; text(str,size,d,col,o.m||{r:.3},(i)=>{const a=(t-t0-i*(o.gap??.022))/(o.dur||.42),b=t1?(t-t1-i*.008)/.2:0;if(a<=0||b>=1)return 0;const k=E.outB(min(1,a),o.over??2.2),q=1-E.outC(min(1,a)),x=b>0?E.inC(b):0;at(0,q*(o.from??-.7)*size-x*size*.9,0);rx(-q*1.7-x*1.4);sc(1,max(.02,k*(1-x*.6)),1);return 1},o.align??0,o.font||'A',o.tr||0) }
 // ───────────────────────────── timeline (120 bpm: a beat is half a second) ─────────────────────────────
 const DUR=38, POV=4.0;
+// On a tall screen the words go above the machines instead of beside them, and the camera has its own list of shots. Same story, same timing.
+const TV=W/H<1; function stack(x,y,z,pitch,rows){ for(const[s,size,t,t0,t1,col,o]of rows){push();at(x,y,z);say(s,size,t,t0,t1,col||C.ink,{align:.5,...o});pop();y-=pitch} }
 const arc=(a,b,h,u)=>{const p=mix3(a,b,u);p[1]+=h*4*u*(1-u);return p};
 const hang=x=>x<.5?.5*(1-pow(1-2*x,1.75)):.5+.5*pow(2*x-1,1.75); // fast, weightless in the middle, fast
 const tubeEnd=TUBE[TUBE.length-1],pipeEnd=PIPE[PIPE.length-1];
 // Where the frame is, from the moment it leaves its bay (5.0) to the moment it reaches the encoder (14.5).
-const LENS2=[-14.45,1.5,-4.85]; // just in front of the camera in the press shot: the print covers the lens, and the cut hides behind it
-function heroPos(t){ if(t<5.04)return[DX,GY+.95,2.7]; if(t<5.36)return[DX,GY+.52,mix(2.75,2.05,E.outB((t-5.04)/.32,1.2))]; if(t<5.62)return mix3([DX,GY+.52,2.05],[DX,GY+1.0,-.15],E.inQ((t-5.36)/.26)); if(t<6.25)return arc(LENS2,[PX,1.05,-11],1.0,E.outQ((t-5.62)/.63)*.6+.4*(t-5.62)/.63); if(t<7.75)return[PX,1.05,-11];
+const LENS2=TV?[-12.71,2.62,-4.27]:[-14.45,1.5,-4.85]; // just in front of the camera in the press shot: the print covers the lens, and the cut hides behind it
+function heroPos(t){ if(t<5.04)return[DX,GY+.95,2.7]; if(t<5.36)return[DX,GY+.52,mix(2.75,2.05,E.outB((t-5.04)/.32,1.2))]; if(t<5.62)return mix3([DX,GY+.52,2.05],TV?[DX,2.15,-2.22]:[DX,GY+1.0,-.15],E.inQ((t-5.36)/.26)); if(t<6.25)return arc(LENS2,[PX,1.05,-11],1.0,E.outQ((t-5.62)/.63)*.6+.4*(t-5.62)/.63); if(t<7.75)return[PX,1.05,-11];
   if(t<8.2)return arc([PX,1.2,-11],[-4.7,3.0,-12],2.6,(t-7.75)/.45); if(t<8.45)return[-4.7,mix(3.0,1.15,E.inQ((t-8.2)/.25)),-12]; if(t<9.8)return along(TUBE,(t-8.45)/1.35); if(t<10.2)return mix3(tubeEnd,PIPE[0],E.inQ((t-9.8)/.4)); if(t<11.25)return along(PIPE,(t-10.2)/1.05);
   if(t<11.75)return arc(pipeEnd,[12.6,1.75,-11],1.5,(t-11.25)/.5); if(t<12.5)return[12.6,1.35,-11]; if(t<14.28)return arc([12.6,1.5,-11],[EX,GY+2.62,0],7.0,hang((t-12.5)/1.78)); return[EX,mix(GY+2.62,GY+.86,E.inQ(inv(14.28,14.5,t))),0] }
 // The cord is the frame's own path, laid down as it goes.
@@ -338,8 +340,8 @@ function cord(t,r=.045,e=.55,all=false){ if(t<TP0)return;const run=(a,b,tip)=>{c
 
 // ───────────────────────────── act one: the trip ─────────────────────────────
 function theFrame(t){ const p=heroPos(t); if(t<5.05||t>=14.5)return; push();at(...p);
-  if(t<5.62){const u=inv(5.36,5.62,t);ry(PI);rx(-PI/2*(1-smooth(u*1.15)));sc(.82);print(HERO)}
-  else if(t<6.25){const u=inv(5.62,6.25,t);rx(-smooth(u)*PI/2-E.ioQ(u)*TAU);rz(sin(u*PI)*.25);print(HERO)}
+  if(t<5.62){const u=inv(5.36,5.62,t);ry(PI);rx(-PI/2*(1-smooth(u*1.15)));sc(TV?mix(.82,2.6,E.inQ(inv(5.46,5.6,t))):.82);print(HERO)}
+  else if(t<6.25){const u=inv(5.62,6.25,t);rx(-smooth(u)*PI/2-E.ioQ(u)*TAU);rz(sin(u*PI)*.25);if(TV)sc(mix(2.6,1,smooth(inv(5.64,5.84,t))));print(HERO)}
   else if(t<7){const b=thump(t,6.25,.10,4,9);at(0,abs(b),0);rx(-PI/2);rz(.06);sc(1+abs(b)*.6,1,1);print(HERO)}
   else if(t<7.75){const k=t-7,s=1+thump(t,7.25,.35,4,8),j=inv(7.5,7.75,t);at(0,.24+.04*sin(k*40)*exp(-k*6)-E.inQ(j)*.08*(1-j),.1);rx(-.55*(1-inv(7.2,7.5,t)));sc(1.25*(k<.25?1.35:1),1.25*(k<.25?.35:s),1.25);brick(HERO)}
   else if(t<8.45){const u=inv(7.75,8.3,t);rx(u*7);rz(u*4);sc(1.15*(1-.45*inv(8.2,8.45,t)));brick(HERO)}
@@ -352,11 +354,12 @@ function theFrame(t){ const p=heroPos(t); if(t<5.05||t>=14.5)return; push();at(.
   pop() }
 function act1(t){ // 0 – 5.62: drawn on the GPU, sent looking for the encoder, photographed
   const p=.44+t*.40,pov=t>=POV; board(); if(!pov){push();at(DX,GY+.68,0);rasterTile(HERO,min(1.31,p),.9);pop(); drawBay(p<1.12?clamp(-1.05+p*2.05,-1.05,1.08):mix(1.08,1.16,smooth((p-1.12)*6)),p<1.12?1:max(0,1-(p-1.12)*8))}
-  push();at(-4.78,1.36,2.2);ry(.58);const x=2.2;push();at(0,1.02,0);say('Your GPU',.455,t,-1.6,x);pop();push();at(0,.51,0);say('just drew',.455,t,-1.3,x+.03);pop();say('this frame.',.455,t,-1.0,x+.06);pop();
+  const x=2.2;if(TV){push();at(DX-1.98,2.45,.35);push();at(0,1.44,0);say('Your GPU',.64,t,-1.6,x);pop();push();at(0,.72,0);say('just drew',.64,t,-1.3,x+.03);pop();say('this frame.',.64,t,-1.0,x+.06);pop()}
+  else{push();at(-4.78,1.36,2.2);ry(.58);push();at(0,1.02,0);say('Your GPU',.455,t,-1.6,x);pop();push();at(0,.51,0);say('just drew',.455,t,-1.3,x+.03);pop();say('this frame.',.455,t,-1.0,x+.06);pop()}
   if(!pov){roadSign(E.outB(inv(2.35,2.8,t),2.4)*(1-E.inC(inv(4.0,4.15,t)))); push();at(-5.9,3.12,1.5);say('Next stop:',.66,t,2.5,3.95,C.ink,{align:.5});pop()}
-  if(t>3.9&&t<TP0){const u=E.outB(inv(4.0,4.4,t),1.5),f=t<5?0:exp(-(t-5)*13),r=thump(t,5,.10,4,9);push();at(DX,GY+.93+(1-u)*3.2,3.0+r);rx(-r*.7+(1-u)*-.5);rz(sin(t*4)*.012+(1-u)*.3);photoCam({flash:f,zoom:smooth(inv(4.45,4.85,t)),iris:t<4.96?.0:exp(-(t-5)*9),led:(t*6)%1<.5?1:.15});pop();
+  if(t>3.9&&t<TP0){const u=E.outB(inv(4.0,4.4,t),1.5),f=t<5?0:exp(-(t-5)*13),r=thump(t,5,.10,4,9);push();at(DX,GY+.93+(1-u)*3.2,3.0+r);rx(-r*.7+(1-u)*-.5);rz(sin(t*4)*.012+(1-u)*.3);if(TV)sc(1.45);photoCam({flash:f,zoom:smooth(inv(4.45,4.85,t)),iris:t<4.96?.0:exp(-(t-5)*9),led:(t*6)%1<.5?1:.15});pop();
     if(f>.002){S.flash=max(S.flash,min(1,f*1.05));S.pts.push({p:[DX,GY+1.5,2.2],r:9,c:V.mul([1,.97,.9],18*f)})}
-    push();at(DX,2.53,2.75);ry(PI);say('Screenshot it.',.44,t,4.12,5.3,C.ink,{align:.5});pop()} }
+    push();at(DX,TV?3.66:2.53,2.75);ry(PI);if(TV)stack(0,0,0,.6,[['Screenshot',.53,t,4.12,5.3],['it.',.53,t,4.34,5.3]]);else say('Screenshot it.',.44,t,4.12,5.3,C.ink,{align:.5});pop()} }
 const DROP=20, waveR=(t,t0=DROP)=>t<t0?0:46*pow((t-t0)/1.35,1.35), hitT=(d,t0=DROP)=>t0+1.35*pow((d+2.4)/46,1/1.35);
 function toss(t,cx,cz,fn){ const a=t-hitT(hypot(cx,cz));if(a<=0)return fn();if(a>.75)return;push();at(cx,a*26+a*a*20,cz+a*3);rx(a*(2.5+rnd(cx+40)*3));rz(a*(rnd(cx+41)-.5)*7);at(-cx,0,-cz);fn();pop() }
 function trip(t){ // 5.5 – 14.5: every machine the frame has to go through
@@ -366,6 +369,7 @@ function trip(t){ // 5.5 – 14.5: every machine the frame has to go through
   const b=t<10.2||t>11.4?-1:(t-10.2)/1.05*1.04; toss(t,6.4,-11.1,()=>pipe(b,max(0,thump(t,10.12,1,1.6,6))));
   const lever=t<11.75?0:t<12.5?E.outC(inv(11.75,11.9,t)):1-E.outB(inv(12.5,12.62,t)); toss(t,12.6,-11,()=>toaster(lever,t<11.75||t>13.4?0:t<12.5?smooth((t-11.8)/.5):exp(-(t-12.5)*3.5),1-thump(t,11.78,.14,3.5,7)+thump(t,12.5,.22,3.2,6))); shock(t,12.5,[12.6,2.0,-11],2.6,.07,C.org); if(t>11.8&&t<13.2)S.pts.push({p:[12.6,2.5,-11],r:4,c:V.mul([1,.35,.08],1.6*(t<12.5?smooth((t-11.8)/.5):exp(-(t-12.5)*4)))});
   theFrame(t);
+  if(TV){stack(PX,6.05,-10.8,1,[['Crush it.',.98,t,6.0,7.62]]);stack(-.55,5.7,-11.4,1.08,[['Spell it',1.12,t,8.4,9.95],['out.',1.12,t,8.58,9.95]]);stack(6.35,5.05,-11.9,.96,[['Squeeze',1,t,9.95,11.35],['it.',1,t,10.11,11.35]]);stack(12.5,4.3,-11.6,.92,[['Un-crush',.94,t,11.6,12.68],['it.',.94,t,11.8,12.68]]);return}
   push();at(-11.5,3.05,-11.2);say('Crush it.',1.16,t,6.0,7.62);pop();
   push();at(-3.0,4.35,-11.2);say('Spell it out.',.80,t,8.4,9.95);pop();
   push();at(3.2,3.65,-12.8);say('Squeeze it.',1.0,t,9.95,11.35);pop();
@@ -374,11 +378,13 @@ function trip(t){ // 5.5 – 14.5: every machine the frame has to go through
 // ───────────────────────────── act two: the reveal ─────────────────────────────
 function arrive(t){ board(); const next=t>14.6; push();at(DX,GY+.68,0);rasterTile(HERO+.05,next?1.4:0,.9);pop(); drawBay(1.16,0);
   const k=thump(t,14.47,1,3.4,7); encoder(E.outB(inv(14.5,14.8,t))*TAU/12+ (t>17?floor((t-17)/.5+1)*TAU/12:0),max(0,k)+ (t>17?0:0),1);
-  push();at(2.5,9.55,-6.6);ry(.16);push();at(0,.86,0);say('Ship it',.82,t,12.95,14.05);pop();say('back.',.82,t,13.15,14.08);pop();
-  push();at(-1.36,3.36,.5);say('The encoder was',.52,t,15.0,17.0,C.ink,{align:.5});pop();push();at(-1.36,2.78,.5);say('next door.',.52,t,15.45,17.0,C.ink,{align:.5});pop();
+  if(TV){stack(7.1,11.35,-6.2,1.04,[['Ship it',1.08,t,12.95,14.05],['back.',1.08,t,13.15,14.08]]);stack(0,3.84,.5,1.02,[['The encoder was',.505,t,15,17],['next door.',.86,t,15.45,17]])}
+  else{push();at(2.5,9.55,-6.6);ry(.16);push();at(0,.86,0);say('Ship it',.82,t,12.95,14.05);pop();say('back.',.82,t,13.15,14.08);pop();
+  push();at(-1.36,3.36,.5);say('The encoder was',.52,t,15.0,17.0,C.ink,{align:.5});pop();push();at(-1.36,2.78,.5);say('next door.',.52,t,15.45,17.0,C.ink,{align:.5});pop()}
   const d=E.outC(inv(15.7,16.1,t))*(1-inv(17,17.2,t)); if(d>0){push();at(-.03,GY+.62,.25);for(const s of[-1,1]){push();at(s*.60*d,0,0);for(const q of[-1,1]){push();rz(q*.75);at(-s*.1,0,0);lo(.13,.032,.032,.012,C.org,{e:.35});pop()}pop()}lo(.60*d,.032,.032,.012,C.org,{e:.35});pop()} }
 function swarm(t0){ const t=min(t0,19.5),gone=1-E.inC(inv(19.72,20.02,t0));if(gone<=0)return;const n=56,k=inv(17.1,18.3,t),iA=pathIdx(7),iB=pathIdx(12.5),tA=pathIdx(8.3),tB=pathIdx(11.3);for(let i=0;i<n;i++){if(i/n>k)continue;const s=((i/n+(t-17)*.05)%1+1)%1,x=pathAt(s),j=min(PATH.length-2,floor(x)),p=mix3(PATH[j],PATH[j+1],x-j);if(x>tA&&x<tB)continue;push();at(...p);if(x<iA||x>iB){rx(-1.0);rz((rnd(i,41)-.5)*.5);sc(.8*gone);print(HERO+i*.03)}else{ry(i);rx(i*2);sc(gone);brick(HERO+i*.03)}pop()} }
-function reveal(t){ push();at(-10.6,.02,-6.9);rx(-PI/2);say('One down.',2.1,t,17.5,19.3,C.ink,{from:0,depth:.26});pop();push();at(-9.1,.02,-4.6);rx(-PI/2);say('2,879 to go.',1.62,t,18.0,19.3,C.org,{from:0,depth:.26});pop() }
+function reveal(t){ if(TV){const o={from:0,depth:.4};for(const[s,z,q,a,c]of[['One down.',-20.2,4.9,17.5,C.ink],['2,879 to go.',8.2,3.25,18,C.org]]){push();at(-.4,.02,z);rx(-PI/2);say(s,q,t,a,19.3,c,{align:.5,...o});pop()}return}
+  push();at(-10.6,.02,-6.9);rx(-PI/2);say('One down.',2.1,t,17.5,19.3,C.ink,{from:0,depth:.26});pop();push();at(-9.1,.02,-4.6);rx(-PI/2);say('2,879 to go.',1.62,t,18.0,19.3,C.org,{from:0,depth:.26});pop() }
 // ───────────────────────────── act three: delete the trip ─────────────────────────────
 // The floor is a grid of two-sided tiles. A wave turns them over; whatever stands on them is thrown.
 const WAVEB=6.5;
@@ -394,6 +400,7 @@ function deleted(t){ delKey(t); // 19.5: select everything between the two bays;
     for(const x of[x0,(x0+X)/2,X])for(const z of[z0,(z0+Z)/2,Z])if(x!==(x0+X)/2||z!==(z0+Z)/2){push();at(x,.16,z);box(.34,.05,.34,.05,C.blue,o);at(0,.03,0);box(.23,.05,.23,.04,C.white,{e:.9,ns:1});pop()}}
   if(t>DROP+.15&&t<26){ // the cord lets go of the loop and snaps straight
     const k=E.inQ(inv(DROP+.15,DROP+.62,t)),a=t-DROP-.62,v=a>0?.55*exp(-a*4.6)*cos(a*46):0,pts=[];const st=t<DROP+.62?3:12;for(let i=0;i<PATH.length;i+=st){const s=i/(PATH.length-1),q=straight(s),p=t<DROP+.62?mix3(PATH[i],q,k):q;pts.push([p[0],p[1]+v*sin(PI*s),p[2]+v*.35*sin(PI*s)])}pts.push(straight(1));tube(pts,mix(.11,.05,k),8,C.lime,{r:.3,e:mix(.55,2.6,k)});S.pts.push({p:[0,GY+.9,.6],r:5.5,c:V.mul(C.lime,1.5*k)}) }
+  if(TV){for(const[s,z,q,a,b,c,m]of[['So we deleted',-9.4,3.5,20.42,21.75,C.paper,1.05],['the trip.',-3.8,5.5,20.68,21.8,C.lime,1]]){push();at(-.4,.02,z);rx(-PI/2);say(s,q,t,a,b,c,{align:.5,from:0,depth:.4,gap:.018,m:{r:.3,e:m}});pop()}return}
   push();at(-10.4,.02,-7.7);rx(-PI/2);say('So we deleted',2.5,t,20.42,21.75,C.paper,{from:0,depth:.3,gap:.018,m:{r:.3,e:1.05}});pop();push();at(-10.4,.02,-4.5);rx(-PI/2);say('the trip.',2.5,t,20.68,21.8,C.lime,{from:0,depth:.3,m:{r:.3,e:1.0}});pop() }
 
 // ───────────────────────────── act four: next door ─────────────────────────────
@@ -410,22 +417,24 @@ function direct(t){ board(); drawBay(-1.05+2.1*((emitted(t+.06)%1+1)%1),1); cons
   for(let k=max(0,floor(c)-14);k<min(n,c+1);k++){const u=(t-EMIT[k])/.26;if(u<=0||u>=1)continue;const x=mix(DX,EX-.2,E.ioQ(u));push();at(x,GY+.68,.06);liveTile(picT(k),1.2,.9);pop()}
   encoder(c*TAU/18,.45*pulse*(c<16?1:.35),1); S.pts.push({p:[0,GY+1.2,1.6],r:6,c:V.mul(C.lime,.9)}); 
   const m=ceil1(emitted(t-.3));for(let k=0;k<m;k++){const f=frameOnReel(k,t);if(f.s<=0||f.s>125)continue;push();at(...f.p);const a=atan2(-f.d[2],f.d[0]);ry(a);rz(-.0);sc(min(1,f.s*2.2+.1));filmFrame(picT(k));pop()}
+  if(TV){const o={m:{r:.3,e:1.05}},l={m:{r:.3,e:1}};stack(DX,GY+2.27,.3,.52,[['Drawn',.5,t,22.35,23.75,C.paper,o],['here.',.5,t,22.45,23.75,C.paper,o]]);stack(EX+.05,GY+2.64,.3,.52,[['Encoded',.5,t,22.8,23.75,C.lime,l],['here.',.5,t,22.95,23.75,C.lime,l]]);push();ry(-.55+(min(t,25.4)-24)*.30);stack(0,8,1,1.36,[['It never leaves',1.2,t,24.15,25.6,C.paper,o],['the GPU.',1.2,t,24.48,25.6,C.paper,o]]);pop();return}
   push();at(DX,GY+1.72,.3);say('Drawn here.',.335,t,22.35,23.75,C.paper,{align:.5,m:{r:.3,e:1.05}});pop();push();at(EX+.18,GY+2.05,.3);say('Encoded here.',.335,t,22.8,23.75,C.lime,{align:.5,m:{r:.3,e:1.0}});pop();
   const A=-.55+(min(t,25.4)-24)*.30;push();ry(A);at(0,6.7,1);say('It never leaves the GPU.',.98,t,24.15,25.6,C.paper,{align:.5,m:{r:.3,e:1.05}});pop() }
 const ceil1=Math.ceil;
 // ───────────────────────────── act five: eight moments, one frame ─────────────────────────────
 const BR=.55, BALL=u=>[mix(-.78,.78,u),1.16+.46*sin(PI*u),0], SUN0=(()=>{const a=picT(KDIVE)*2.2;return[cos(a)*.46,.10+sin(a*2)*.13]})();
-const SLAM=27.5, FZ=(i,k)=>-i*1.2*k, FX=(i,k)=>i*2.35*k;
+const SLAM=27.5, FZ=(i,k)=>-i*1.2*k, FX=(i,k)=>i*(TV?.5:2.35)*k, FY=(i,k)=>TV?i*1.1*k:0;
 const spread=t=>t<SLAM-.18?1+.10*smooth(inv(SLAM-.5,SLAM-.18,t)):t<SLAM?mix(1.10,0,E.inC((t-SLAM+.18)/.18)):0;
 // A coloured field: floor, backdrop and bounce light all take the colour.
 function world2(col,o={}){ push();at(0,-.5,0);put(MB.floor,300,.5,90,0,col,{r:.9,k:0,p:2,q:[o.grid??.07,0,0,0]});pop();S.floor=col;const m=c=>mix3(c,V.mul(col,.32),.6);S.gnd=m(S.gnd);S.e2=m(S.e2);S.e1=mix3(S.e1,V.mul(col,.6),.45);S.sunC=V.mul(S.sunC,1.02) }
 function frameBox(w,h,d,c,o){ for(const s of[-1,1]){boxAt(0,s*h,0,w+.055,.055,d,.03,c,o);boxAt(s*w,0,0,.055,h+.055,d,.03,c,o)} }
 function blurWorld(t){ world2(C.blue); const k=spread(t),one=t>=SLAM,j=thump(t,SLAM,.09,6,8);
-  for(let i=one?7:0;i<8;i++){const a=one?1:E.outB(inv(26.42+i*.085,26.42+i*.085+.3,t),1.8);if(a<=0)continue;push();at(FX(i,k),1.45,FZ(i,k));sc(a*(one?1+j:1));frameBox(1.78,1.0,.06,C.white,{r:.3,e:.06});pop()}
-  if(!one){for(let i=0;i<8;i++){const b=26.40+i*.085;if(t<b&&i>0)break;const p=BALL(i/7);push();at(p[0]+FX(i,k),p[1],FZ(i,k));sc(i?E.outB(inv(b,b+.22,t),1.6):1);ball(BR,C.org,{r:.16});pop()}}
+  for(let i=one?7:0;i<8;i++){const a=one?1:E.outB(inv(26.42+i*.085,26.42+i*.085+.3,t),1.8);if(a<=0)continue;push();at(FX(i,k),1.45+FY(i,k),FZ(i,k));sc(a*(one?1+j:1));frameBox(1.78,1.0,.06,C.white,{r:.3,e:.06});pop()}
+  if(!one){for(let i=0;i<8;i++){const b=26.40+i*.085;if(t<b&&i>0)break;const p=BALL(i/7);push();at(p[0]+FX(i,k),p[1]+FY(i,k),FZ(i,k));sc(i?E.outB(inv(b,b+.22,t),1.6):1);ball(BR,C.org,{r:.16});pop()}}
   else for(let q=0;q<4;q++){const p=BALL(SUBF+(q+.5-2)/4/SPP);push();at(p[0],p[1],0);ball(BR,C.org,{r:.2,p:7,q:[q/4,(q+1)/4,0,0]});pop()}
-  push();at(1.55,.02,3.0);ry(-.06);say('8 moments.',.92,t,26.62,27.36,C.white,{m:{r:.3,e:.25}});pop();
-  push();at(-1.78,2.57,0);say('1 frame.',.84,t,27.58,28.8,C.white,{gap:.016,depth:.14,m:{r:.3,e:.25}});pop();
+  if(TV){const o={m:{r:.3,e:.25}};stack(1.5,9.75,-3.6,1,[['8 moments.',1.02,t,26.62,27.36,C.white,o]]);stack(0,2.62,0,1,[['1 frame.',.82,t,27.58,28.8,C.white,{gap:.016,depth:.14,...o}]])}
+  else{push();at(1.55,.02,3.0);ry(-.06);say('8 moments.',.92,t,26.62,27.36,C.white,{m:{r:.3,e:.25}});pop();
+  push();at(-1.78,2.57,0);say('1 frame.',.84,t,27.58,28.8,C.white,{gap:.016,depth:.14,m:{r:.3,e:.25}});pop()}
   const q=E.outB(inv(27.85,28.15,t));if(q>0){push();at(0,.40,.13);sc(q);boxAt(0,0,0,1.12,.19,.04,.07,C.ink,{r:.3});at(0,-.055,.045);label('q8',.12,C.lime,{e:.9});pop()}
   camera(t);S.fog=[0,-2,18,40] }
 
@@ -443,11 +452,13 @@ function timeWorld(t){ world2(C.org,{grid:.05});
     for(let x=1.5;x<h-2;x+=7.2){push();at(x+2.6,.36,-.325);label('play',.24,C.paper,{e:.1});pop()} }
   else finalNumber(t);
   camera(t);S.fog=[CAM.q[0],0,22,46] }
-// The digits land one by one, then the word pushes them up from below.
+// The digits land one by one, then the word pushes them up from below. On a tall screen they land on a block that carries the small print.
+const PB=TV?3.5:0;
 function finalNumber(t){ const s=(N.pw/N.s2m).toFixed(1)+'\u00d7',Z=3.9,wn=strWidth(s)*Z,fz=min(2.5,wn/strWidth('faster')),up=E.outB(inv(T14+.5,T14+.8,t),1.5),lift=up*(fz*.80+.10);
-  push();at(EXO,.02+lift,-.2);text(s,Z,.85,C.ink,{r:.26},i=>{const b=T14+i*.09,a=inv(b,b+.15,t);if(a<=0)return 0;at(0,(1-E.inQ(a))*7,0);const q=thump(t,b+.15,.12,4,8)+thump(t,T14+.8,.03,5,9);sc(1+q*.6,1-q,1);return 1},.5);pop();
-  if(up>0){push();at(EXO,.02,-.2);text('faster',fz,.6,C.paper,{r:.3,e:.12},()=>{sc(1,max(.02,up),1);return 1},.5);pop()}
-  const f=E.outC(inv(T14+.75,T14+1.05,t));if(f>0){push();at(EXO,.05,3.5);rx(-.95);sc(1,f,1);label('fine1',.178,C.ink,{e:0});at(0,.42,0);label('fine2',.178*min(1,1.06*LAB.fine1.a/LAB.fine2.a),C.ink,{e:0});pop()} }
+  push();at(EXO,.02+lift+PB,-.2);text(s,Z,.85,C.ink,{r:.26},i=>{const b=T14+i*.09,a=inv(b,b+.15,t);if(a<=0)return 0;at(0,(1-E.inQ(a))*7,0);const q=thump(t,b+.15,.12,4,8)+thump(t,T14+.8,.03,5,9);sc(1+q*.6,1-q,1);return 1},.5);pop();
+  if(up>0){push();at(EXO,.02+PB,-.2);text('faster',fz,.6,C.paper,{r:.3,e:.12},()=>{sc(1,max(.02,up),1);return 1},.5);pop()}
+  const f=E.outC(inv(T14+.75,T14+1.05,t));if(TV){boxAt(EXO,PB/2,-.2,6.45,PB/2,.95,.14,C.ink,{r:.3});if(f>0)for(let i=0;i<4;i++){push();at(EXO,2.65-i*.72,.765);sc(1,f,1);label('f'+i,.37,C.paper,{e:.65});pop()}}
+  else if(f>0){push();at(EXO,.05,3.5);rx(-.95);sc(1,f,1);label('fine1',.178,C.ink,{e:0});at(0,.42,0);label('fine2',.178*min(1,1.06*LAB.fine1.a/LAB.fine2.a),C.ink,{e:0});pop()} }
 
 // ───────────────────────────── act seven: sign-off ─────────────────────────────
 function endWorld(t){ const u=t-T15,r=waveR(t,T15),a0=u-.12;
@@ -461,10 +472,11 @@ function endWorld(t){ const u=t-T15,r=waveR(t,T15),a0=u-.12;
     const f=inv(1.05,1.42,u);if(f>0){const h=(1-E.inQ(f))*5.2,q=thump(u,1.42,.32,4.4,8);push();at(EXO+x,Y+h+.16+(f>=1?v*.0:0),.12);sc(1+max(0,q)*.7,1-q,1+max(0,q)*.7);ball(.27,C.org,{r:.16});pop();
       const b=E.outB(inv(1.55,1.8,u));if(b>0){push();at(EXO+clamp(x,x0+1.05,x1-1.05),Y-.62,.2);sc(b);text('seek('+(DUR*inv(1.62,DUR-T15-.12,RQ-T15)).toFixed(1)+')',.46,.06,C.org,{r:.3,e:.05},null,.5);pop()}}}
   const p=E.outB(inv(1.0,1.35,u),1.4);
-  if(p>0){push();at(EXO,.02,2.5);rx(-.42);sc(1,p,1);boxAt(0,.62,0,4.75,.62,.07,.14,C.ink,{r:.24});
+  if(p>0){push();at(EXO,.02,TV?3.4:2.5);rx(-.42);sc(1,p,1);boxAt(0,.62,0,4.75,.62,.07,.14,C.ink,{r:.24});
     push();at(0,.76,.075);const m='npx -y seek2mp4 setup',c=RQ-T15,n=floor(clamp((c-1.25)/.6)*m.length+1e-6),h=.33,wd=600/730*h;labelFrom('npx',h,C.lime,n/m.length);const cx=-LAB.npx.a*h/LAB.npx.cap/2+n*wd;if(((c*2)%1)<.6||n<m.length)boxAt(cx+.15,h*.02+.04,.01,.08,h*.62,.006,.004,C.lime,{e:1,ns:1});pop();
     const f=smooth(inv(1.8,2.1,u));if(f>0){push();at(0,.19-.05*(1-f),.075);sc(1,f,1);label('url',.24,C.paper,{e:.75});pop()}pop()}
-  push();at(EXO,4.28,-.2);say('This film is one HTML file.',.72,t,T15+1.9,null,C.ink,{align:.5,gap:.014});pop();
+  if(TV)stack(EXO,6.0,-.2,1.42,[['This film is',1.3,t,T15+1.9,null,C.ink,{gap:.014}],['one HTML file.',1.3,t,T15+2.1,null,C.ink,{gap:.014}]]);
+  else{push();at(EXO,4.28,-.2);say('This film is one HTML file.',.72,t,T15+1.9,null,C.ink,{align:.5,gap:.014});pop()}
   camera(t);S.fog=[EXO,0,20,44] }
 // A label revealed from the left, for typing.
 function labelFrom(id,h,col,f){const L=LAB[id],hh=h/L.cap/2,hw=hh*L.a;if(f<=0)return;push();at(-hw+hw*f,0,0);put(MB.quad,hw*f,hh,1,0,col,{r:.6,k:.3,e:.9,p:4,ns:1,q:[L.u[0],L.u[1],L.u[0]+(L.u[2]-L.u[0])*f,L.u[3]]});pop()}
@@ -500,7 +512,37 @@ const SHOTS=[
  [T14,T14,t=>({p:[EXO-.9+(t-T14)*.4,2.9,14.1-(t-T14)*.35],q:[EXO,2.3,0],f:[EXO,2,.3],fov:35,ap:.06,R:10})],
  [T15-.05,T15+.6,t=>({p:[EXO+1.2-(t-T15)*.3,3.1,14.0-(t-T15)*.16],q:[EXO,2.38,0],f:[EXO,2,.4],fov:35,ap:.05,R:10}),E.ioC,.4],
 ];
-function camera(t){ let c=null; const v=x=>x.slice(); for(const[a,b,f,es,lift]of SHOTS){ if(c&&t<=a)break; const d=f(t);d.f=d.f||v(d.q);d.roll=d.roll||0;if(!c){c=d;continue} const w=(es||E.ioC)(b>a?inv(a,b,t):1); if(w>=1){c=d;continue} c={p:mix3(c.p,d.p,w),q:mix3(c.q,d.q,w),f:mix3(c.f,d.f,w),fov:mix(c.fov,d.fov,w),ap:mix(c.ap,d.ap,w),R:mix(c.R,d.R,w),roll:mix(c.roll,d.roll,w)};c.p[1]+=sin(PI*w)*(lift||0) }
+// The same shots for a tall screen. tv(target, turn, tilt, distance, half the width it must show).
+const tv=(q,az,el,d,hw,o)=>({p:[q[0]+sin(az)*cos(el)*d,q[1]+sin(el)*d,q[2]+cos(az)*cos(el)*d],q,fov:2*Math.atan(hw/d*9/16)*180/PI,ap:.05,R:8,...o});
+const TALL=[
+ [0,0,t=>tv([DX+.12,2.2,.2],.34-t*.035,.16,8.2-t*.12,2.45,{f:[DX,1.5,.2],ap:.03,R:6})],
+ [2.2,2.85,t=>tv([-5.9,2.3,1.5],.2-(t-2.5)*.03,-.05,6.8-(t-2.5)*.1,2.5,{R:7}),E.ioC,.2],
+ [3.72,4.12,t=>tv([DX,2.25,3],PI,-.02,5.9-(t-4)*.05,2.35,{f:[DX,1.6,2.55],ap:.03,R:5}),E.ioQ,.5],
+ [TP0,TP0,t=>tv([PX,3.2,-11],.2+(t-6)*.03,-.06,7.4-(t-6)*.12,2.95,{f:[PX,1.4,-10.4]})],
+ [7.72,8.3,t=>tv([-4.5+(t-8)*.3,2.7,-12],-.06,.02,7.8,2.7,{f:[-4.5,1.9,-11.4]}),E.ioC,.6],
+ [8.45,9.05,t=>tv([-.55+(t-9)*.25,3.35,-11.8],.08,-.02,7.8,2.95,{f:[-.4,2.4,-11.4]})],
+ [9.7,10.25,t=>tv([5.95+(t-10)*.65,2.9,-11.2],-.1+(t-10)*.08,.05,7.6,3.2,{f:[6+(t-10)*2.2,1.7,-11]})],
+ [11.15,11.65,t=>tv([12.7,2.65,-11],.14-(t-12)*.05,-.03,7.2,2.95,{f:[12.6,1.6,-10.4]})],
+ [12.5,13,t=>{const h=heroPos(min(t,14)),k=inv(13.4,14,t);return tv([h[0],h[1]+1.15-k*.9,h[2]],-.05,k*.1,6.4,3,{f:h,R:10})},E.ioC,0],
+ [13.8,14.24,t=>tv([EX,2.35,0],.6-(t-14.4)*.03,.14,6.4,2.15,{f:[EX,1.9,.4],ap:.045,R:6})],
+ [14.85,15.55,t=>tv([0,2.5,-.1],(t-16)*.012,.03,9.6,3.3,{f:[0,1.6,.5],ap:.045,R:7}),E.ioC,.1],
+ [16.85,17.85,t=>tv([-.4,0,-.6],0,1.08,27+(t-18)*.3,16.8,{ap:.12,R:20}),E.ioC,0],
+ [21.45,22.25,t=>tv([.05,1.95,0],-.36+(t-22)*.07,.06,7.6,3.3,{f:[0,1.35,.3],ap:.035}),E.ioC,0],
+ [23.5,24.9,t=>{const a=-.55+(t-24)*.3;return tv([0,4.3,0],a,.07+(t-24)*.03,15.4,7,{f:[sin(a)*1.6,4,cos(a)*1.6],ap:.03,R:11})},E.ioC,0],
+ // into the sun on one frame of the film; it turns out to be the ball
+ [25.25,26,t=>{const f=frameOnReel(KDIVE,t),q=[f.p[0]+f.d[0]*.5513*SUN0[0]+f.n[0]*.024,f.p[1]+.544*SUN0[1],f.p[2]+f.d[2]*.5513*SUN0[0]+f.n[2]*.024];return{p:V.add(q,V.mul(f.n,.235)),q,fov:38,ap:.004,R:8}},E.ioC,0],
+ [26,26,t=>{const b=BALL(0);return{p:[b[0],b[1],BR*2.42],q:b,f:[...b],fov:38,ap:.01,R:7}}],
+ [26.1,26.85,t=>tv([1.5+(t-27)*.5,4.2,-3],-.1+(t-27)*.08,.02,14,4.9,{f:[0,1.6,0],ap:.045,R:11})],
+ [27.34,27.66,t=>tv([0,1.95,0],-.09+(t-28)*.07,.03,6.6-(t-28)*.3,2.45,{f:[0,1.4,0],ap:.04,R:7}),E.inC,0],
+ SHOTS[18],
+ [29,29,t=>tv([.35+(t-29)*1.15,1.6,0],-.3+(t-29)*.1,.16,7.2,3,{f:[1.2,.9,.3]})],
+ [29.5,29.85,t=>{const h=barHead(t),w=max(3,h/2+1.3);return tv([max(.92,h/2),1.6,0],-.28,.16,2.4*w,w,{f:[max(1.2,h/2),1,.2]})},E.ioC,0], // step back so both bars stay in view while the gap opens
+ [30.1,30.5,t=>{const h=barHead(t);return tv([h-2,1.6,-.5],-.34,.17,7.4,3.4,{f:[h,1.2,-.4],R:9})},E.ioQ,0],
+ [31.1,31.55,t=>tv([N.pw-2.4,1.7,-.5],.62-(t-31.5)*.06,.2,8.6,3.6,{f:[N.pw,1.4,-.4],R:9}),E.ioC,.3],
+ [T14,T14,t=>({p:[EXO-.9+(t-T14)*.4,5.2,14.1-(t-T14)*.35],q:[EXO,4.0,0],f:[EXO,4,.5],fov:34,ap:.05,R:10})],
+ [T15-.05,T15+.6,t=>({p:[EXO+1.2-(t-T15)*.3,3.4,14-(t-T15)*.16],q:[EXO,2.9,0],f:[EXO,2,.4],fov:34,ap:.05,R:10}),E.ioC,.4],
+];
+function camera(t){ let c=null; const v=x=>x.slice(); for(const[a,b,f,es,lift]of TV?TALL:SHOTS){ if(c&&t<=a)break; const d=f(t);d.f=d.f||v(d.q);d.roll=d.roll||0;if(!c){c=d;continue} const w=(es||E.ioC)(b>a?inv(a,b,t):1); if(w>=1){c=d;continue} c={p:mix3(c.p,d.p,w),q:mix3(c.q,d.q,w),f:mix3(c.f,d.f,w),fov:mix(c.fov,d.fov,w),ap:mix(c.ap,d.ap,w),R:mix(c.R,d.R,w),roll:mix(c.roll,d.roll,w)};c.p[1]+=sin(PI*w)*(lift||0) }
   const s=sway(t,.03*min(1,V.len(V.sub(c.q,c.p))/9)),j=jolt(t);c.p=V.add(c.p,s);c.p[1]+=j;c.q[1]+=j*.6;c.roll+=j*.12; const dir=V.norm(V.sub(c.q,c.p));c.foc=max(.5,V.dot(V.sub(c.f,c.p),dir));c.sc=mix3(c.f,c.q,.5);Object.assign(CAM,c) }
 
 // ───────────────────────────── the film, as a pure function of time ─────────────────────────────
