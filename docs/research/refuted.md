@@ -150,3 +150,6 @@
 | Các lần chép frame qua CPU là thứ làm Mac chậm | Ba lần chép trong tiến trình chính cộng lại ~0,2 ms/frame, đổi màu ~0,8 ms; x264 ~5 ms | [r63](rounds/r63.md) |
 | Chỉ cần encoder phần cứng là Mac nhanh lên nhiều lần | Bỏ hẳn việc nén chỉ nhanh hơn 1,37–1,47× trên máy ảo M6; sau đó nghẽn ở Chromium và Electron. Mac thật chưa đo | [r63](rounds/r63.md) |
 | Thêm frame trong ống (6), nhịp paint 1440 Hz, hoặc hàng đợi YUV 192 MB giúp Mac nhanh hơn | Chậm hơn ~6%; không đổi ngoài nhiễu; chậm hơn 2–6% dù hết khựng ở frame 20 | [r63](rounds/r63.md) |
+| Báo cho x264 biết khối nào không đổi (`mb_info`) thì encode rẻ theo phần đổi | 7% khối đổi mỗi frame mà chỉ bớt 0–15% CPU: frame đứng yên hoàn toàn vẫn tốn 11–12 ms | [r68](rounds/r68.md) |
+| Vòng chờ rAF và React của adapter Remotion làm backend CPU chậm | Bỏ hẳn: output trùng byte, wall trong nhiễu. Đường GPU chưa đo | [r68](rounds/r68.md) |
+| Bỏ `--disable-partial-raster` giúp trang đổi ít nhanh hơn (backend CPU) | Trong nhiễu, và đổi byte | [r68](rounds/r68.md) |
