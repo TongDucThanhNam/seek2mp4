@@ -1497,6 +1497,8 @@ function readHyperframesEntry(entry: string, project?: HyperframesProject | null
 }
 
 const MIXER_TIMEOUT_MS = 10 * 60 * 1000;
+// A film with a hundred cuts: Windows takes 32767 characters on a command line.
+const MAX_GRAPH_CHARS = 24000;
 
 /** Runs electron/hf-audio.cjs; returns the ffmpeg arguments that read its result. */
 function runHyperframesMixer(
@@ -1549,7 +1551,9 @@ function mixHyperframesAudio(
   for (const w of plan.warnings) warn(w);
   if (plan.clips.length === 0) return undefined;
   const texts = opts?.project?.texts ?? [];
-  const mixer = mixerFor(plan, texts);
+  let mixer = mixerFor(plan, texts);
+  const graph = mixer === 'ffmpeg' ? mixArgs(plan, durationSec) : [];
+  if (graph.join(' ').length > MAX_GRAPH_CHARS) mixer = 'node';
   const key = `hyperframes|${durationSec}|` + JSON.stringify([plan.groups, plan.master, mixer === 'electron' ? [texts, opts?.variables] : 0, plan.clips.map((c) => {
     if (/^https?:/i.test(c.file)) return [c];
     const st = fs.statSync(c.file);
@@ -1561,7 +1565,7 @@ function mixHyperframesAudio(
   const dir = mixer === 'ffmpeg' ? null : fs.mkdtempSync(path.join(opts?.tmpDir || os.tmpdir(), 'seek2mp4-mix-'));
   let track: ExtractedAudioTrack;
   try {
-    const input = dir ? runHyperframesMixer(plan, durationSec, dir, ff, mixer === 'electron', texts.some(scriptsVolume) ? opts?.page : undefined, warn) : mixArgs(plan, durationSec);
+    const input = dir ? runHyperframesMixer(plan, durationSec, dir, ff, mixer === 'electron', texts.some(scriptsVolume) ? opts?.page : undefined, warn) : graph;
     track = encodeAudioTrack(input, what, durationSec, ff, opts);
   } finally {
     if (dir) { try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch { /* Chromium may still hold a file; the system's temp cleanup gets it */ } }

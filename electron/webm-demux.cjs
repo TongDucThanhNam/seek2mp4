@@ -18,18 +18,18 @@ const ID = {
 };
 const TOP_LEVEL = new Set([ID.Info, ID.Tracks, ID.Cluster, 0x114d9b74, 0x1c53bb6b, 0x1941a469, 0x1043a770, 0x1254c367]);
 
-const isMatroska = (u8) => u8.length > 4 && u8[0] === 0x1a && u8[1] === 0x45 && u8[2] === 0xdf && u8[3] === 0xa3;
+const isMatroska = ({ length, byte }) => length > 4 && byte(0) === 0x1a && byte(1) === 0x45 && byte(2) === 0xdf && byte(3) === 0xa3;
 
 const two = (n) => String(n).padStart(2, '0');
 
 // Profile and bit depth stand in the first bits of a VP9 keyframe. The level is only a hint to the
 // decoder: 5.1 fits every video a page plays.
-function vp9Codec(u8, at) {
-  const profile = ((u8[at] >> 5) & 1) | (((u8[at] >> 4) & 1) << 1);
+function vp9Codec(u8) {
+  const profile = ((u8[0] >> 5) & 1) | (((u8[0] >> 4) & 1) << 1);
   if (profile < 2) return `vp09.${two(profile)}.51.08`;
   // marker 2, profile 2, (reserved 1 for profile 3), show_existing 1, type 1, show 1, resilient 1, sync 24
   const bit = (profile === 3 ? 9 : 8) + 24;
-  const twelve = (u8[at + (bit >> 3)] >> (7 - (bit & 7))) & 1;
+  const twelve = (u8[bit >> 3] >> (7 - (bit & 7))) & 1;
   return `vp09.${two(profile)}.51.${twelve ? 12 : 10}`;
 }
 
@@ -38,23 +38,23 @@ const isVpxKey = (vp8, first) => (vp8 ? (first & 1) === 0
     && ((first >> ((((first >> 4) & 3) === 3) ? 2 : 3)) & 1) === 0);
 
 // Returns null for a file it cannot read, { unsupported } for a codec the caller does not know.
-// configCodec(box, bytes): the codec string of an avcC / hvcC / av1C record.
-function parseWebmVideoTrack(buf, configCodec) {
-  const u8 = new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
-  if (!isMatroska(u8)) return null;
-  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+// source: see media-file.cjs. configCodec(box, bytes): the codec string of an avcC / hvcC / av1C record.
+function parseWebmVideoTrack(source, configCodec) {
+  if (!isMatroska(source)) return null;
+  const { byte } = source;
+  const copy = (s, e) => Uint8Array.from(source.bytes(s, e - s));
 
   const vint = (o, keepMarker) => {
-    const first = u8[o];
+    const first = byte(o);
     if (!first) return null;
     const len = Math.clz32(first) - 23;
     let v = keepMarker ? first : first & (0xff >> len);
     let unknown = !keepMarker && v === (0xff >> len);
     for (let i = 1; i < len; i++) {
-      v = v * 256 + u8[o + i];
-      if (u8[o + i] !== 0xff) unknown = false;
+      v = v * 256 + byte(o + i);
+      if (byte(o + i) !== 0xff) unknown = false;
     }
-    return o + len <= u8.length ? { v, len, unknown } : null;
+    return o + len <= source.length ? { v, len, unknown } : null;
   };
   // cb(id, start, end) returning false ends the walk.
   const walk = (start, end, cb) => {
@@ -76,8 +76,8 @@ function parseWebmVideoTrack(buf, configCodec) {
       o = e;
     }
   };
-  const uint = (s, e) => { let v = 0; for (let i = s; i < e; i++) v = v * 256 + u8[i]; return v; };
-  const float = (s, e) => (e - s === 4 ? dv.getFloat32(s) : e - s === 8 ? dv.getFloat64(s) : 0);
+  const uint = (s, e) => { let v = 0; for (let i = s; i < e; i++) v = v * 256 + byte(i); return v; };
+  const float = (s, e) => { const dv = new DataView(copy(s, e).buffer); return e - s === 4 ? dv.getFloat32(0) : e - s === 8 ? dv.getFloat64(0) : 0; };
 
   let scale = 1e6; // ns per tick
   let duration = 0;
@@ -89,8 +89,8 @@ function parseWebmVideoTrack(buf, configCodec) {
     walk(s, e, (id, a, b) => {
       if (id === ID.TrackNumber) t.number = uint(a, b);
       else if (id === ID.TrackType) t.type = uint(a, b);
-      else if (id === ID.CodecID) t.codecId = String.fromCharCode(...u8.subarray(a, b)).replace(/\0+$/, '');
-      else if (id === ID.CodecPrivate) t.priv = u8.slice(a, b);
+      else if (id === ID.CodecID) t.codecId = String.fromCharCode(...copy(a, b)).replace(/\0+$/, '');
+      else if (id === ID.CodecPrivate) t.priv = copy(a, b);
       else if (id === ID.DefaultDuration) t.frameNs = uint(a, b);
       else if (id === ID.ContentEncodings) t.encoded = true;
       else if (id === ID.Video) {
@@ -118,9 +118,10 @@ function parseWebmVideoTrack(buf, configCodec) {
     const number = vint(s, false);
     if (!number || !track || number.v !== track.number) return null;
     const at = s + number.len;
-    const flags = u8[at + 2];
+    const flags = byte(at + 2);
     if (flags & 0x06) { track.encoded = true; return null; } // laced: nobody does that with video
-    return { offset: at + 3, size: e - at - 3, tick: clusterTick + dv.getInt16(at), key: (flags & 0x80) !== 0, ticks: 0 };
+    const tick = clusterTick + (((byte(at) << 8) | byte(at + 1)) << 16 >> 16);
+    return { offset: at + 3, size: e - at - 3, tick, key: (flags & 0x80) !== 0, ticks: 0, first: byte(at + 3) };
   };
 
   const readCluster = (s, e) => {
@@ -157,7 +158,7 @@ function parseWebmVideoTrack(buf, configCodec) {
     });
   };
 
-  walk(0, u8.length, (id, s, e) => {
+  walk(0, source.length, (id, s, e) => {
     if (id !== ID.Segment) return undefined;
     walk(s, e, (sid, a, b) => {
       if (sid === ID.Info) {
@@ -178,7 +179,7 @@ function parseWebmVideoTrack(buf, configCodec) {
   let codec = '';
   let description = null;
   if (vp8) codec = 'vp8';
-  else if (vp9) codec = vp9Codec(u8, blocks[0].offset);
+  else if (vp9) codec = vp9Codec(copy(blocks[0].offset, blocks[0].offset + 16));
   else {
     const box = { 'V_MPEG4/ISO/AVC': 'avcC', 'V_MPEGH/ISO/HEVC': 'hvcC', V_AV1: 'av1C' }[track.codecId];
     if (!box || !track.priv) return { unsupported: track.codecId };
@@ -186,7 +187,7 @@ function parseWebmVideoTrack(buf, configCodec) {
     if (!codec) return { unsupported: track.codecId };
     if (box !== 'av1C') description = track.priv;
   }
-  if (vp8 || vp9) for (const b of blocks) b.key = isVpxKey(vp8, u8[b.offset]);
+  if (vp8 || vp9) for (const b of blocks) b.key = isVpxKey(vp8, b.first);
   while (blocks.length > 0 && !blocks[0].key) blocks.shift(); // cut out of a longer stream
   if (blocks.length === 0) return null;
 
@@ -211,7 +212,7 @@ function parseWebmVideoTrack(buf, configCodec) {
     codec, description, color: track.color, codedWidth: track.width, codedHeight: track.height, rotation: 0,
     alpha: (vp8 || vp9) && samples.every((s) => s.alphaSize > 0),
     durationSec: duration > 0 ? (duration * scale) / 1e9 : endUs / 1e6,
-    samples, keyframeIndices, u8
+    samples, keyframeIndices, bytes: source.bytes
   };
 }
 

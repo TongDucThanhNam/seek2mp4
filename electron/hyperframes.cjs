@@ -578,6 +578,24 @@ function releasePage(win) {
   state.clock = null;
 }
 
+// Chromium decodes the first picture of every <video>, most often on the GPU: about 40 MB each, and a film
+// that is cut out of one recording has dozens. seek2mp4 decodes the clips itself (openMedia). With a poster
+// and preload="metadata", Chromium reads the length and the size of the file and stops there. The poster
+// has the size of a <video> without a file, and goes once the size of the file is known.
+const NO_PICTURE = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='150'/%3E";
+function lightenVideos(win, state) {
+  for (const v of win.document.querySelectorAll('video[data-start]')) {
+    if (state.seenVideos.has(v)) continue;
+    state.seenVideos.add(v);
+    if (v.autoplay) continue;
+    v.preload = 'metadata';
+    if (v.hasAttribute('poster')) continue;
+    v.poster = NO_PICTURE;
+    const known = () => { if (v.getAttribute('poster') === NO_PICTURE) v.removeAttribute('poster'); };
+    for (const e of ['loadedmetadata', 'error']) v.addEventListener(e, known, { once: true, capture: true });
+  }
+}
+
 // Called by page-hosts.cjs before any page script. A MutationObserver's callback runs before the
 // parser starts the next inline script, so the page's scripts already find the scenes in place.
 function nativeTimers(win) {
@@ -609,6 +627,7 @@ function primeHyperframes(win, html, { variables = null, fonts = null, media = n
   state.media = media || {};
   state.audioProbe = audioProbe;
   const localMedia = Object.keys(state.media).length > 0;
+  state.seenVideos = new WeakSet();
   state.timers = nativeTimers(win);
   primeEffects(win, state.timers, effects);
   state.clock = installFilmClock(win);
@@ -622,6 +641,7 @@ function primeHyperframes(win, html, { variables = null, fonts = null, media = n
     addFonts(win, state);
     normalizeFonts(win, state, records);
     mountPending(win, state);
+    lightenVideos(win, state);
     if (localMedia) useLocalMedia(win, state);
     clockFrames(win, state);
   });
@@ -632,6 +652,7 @@ function primeHyperframes(win, html, { variables = null, fonts = null, media = n
     normalizeFonts(win, state, observer.takeRecords()); // of the scenes mounted just now
     observer.disconnect();
     fontsLast(win, state);
+    lightenVideos(win, state);
     if (localMedia) useLocalMedia(win, state);
     clockFrames(win, state);
   }, { once: true });
@@ -949,6 +970,9 @@ async function waitForAssets(win, state) {
     ...players.filter((p) => typeof p.addEventListener === 'function')
       .map((p) => settled(p, () => p.isLoaded !== false, ['DOMLoaded', 'load', 'data_failed', 'loadError'])),
     // Another clip may start where this one ends, so its length is needed.
+    // A box may take its height from the clip in it.
+    ...Array.from(win.document.querySelectorAll('video')).filter((v) => v.getAttribute('poster') === NO_PICTURE && (v.networkState === 1 || v.networkState === 2))
+      .map((v) => settled(v, () => v.readyState >= 1 || v.error, ['loadedmetadata', 'error'])),
     ...untimedAudio.map((a) => { a.preload = 'metadata'; return settled(a, () => a.readyState >= 1 || a.error, ['loadedmetadata', 'error']); })
   ];
   let timer = null;
@@ -957,7 +981,7 @@ async function waitForAssets(win, state) {
     new Promise((r) => { timer = win.setTimeout(() => r(true), ASSET_WAIT_MS); })
   ]);
   win.clearTimeout(timer);
-  if (late) state.warnings.push(`HyperFrames: an image, Lottie file or audio clip was still loading after ${ASSET_WAIT_MS / 1000} s.`);
+  if (late) state.warnings.push(`HyperFrames: an image, Lottie file, video or audio clip was still loading after ${ASSET_WAIT_MS / 1000} s.`);
 }
 
 // A face loads when text first uses it, which may be in the middle of the film (a display: none scene).

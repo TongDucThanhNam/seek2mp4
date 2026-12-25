@@ -410,7 +410,9 @@ export function mixArgs({ clips: all, groups }: Pick<AudioPlan, 'clips' | 'group
       `volume=${f6(level(c))}`,
       ...(c.fadeIn > 0 ? [`afade=t=in:st=0:d=${f6(c.fadeIn)}`] : []),
       ...(c.fadeOut > 0 ? [`afade=t=out:st=${f6(c.duration - c.fadeOut)}:d=${f6(c.fadeOut)}`] : []),
-      ...(delay > 0 ? [`adelay=${delay}S:all=1`] : []),
+      // The silence can come without times (ffmpeg 9.1, a clip cut out of a video file). atrim would drop it, and
+      // every clip would start at 0.
+      ...(delay > 0 ? [`adelay=${delay}S:all=1`, 'asetpts=N/SR/TB'] : []),
       'apad', `atrim=0:${f6(totalSec)}`
     ].join(',') + `[a${i}]`;
   });
