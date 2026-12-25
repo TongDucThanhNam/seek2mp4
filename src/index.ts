@@ -5,6 +5,7 @@ import { isHyperframesHtml, mixArgs, mixerFor, planHyperframesAudio, probeMedia,
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { PassThrough, type Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -1713,7 +1714,7 @@ export function resolveAudioTrackForEntry(
   return transcoded;
 }
 
-async function concatRawH264ToMp4(
+export async function concatRawH264ToMp4(
   ffmpegBin: string,
   h264Paths: string[],
   outputPath: string,
@@ -1733,54 +1734,57 @@ async function concatRawH264ToMp4(
         ...(durationSec && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : ['-shortest'])
       ]
     : ['-c:v', 'copy'];
+  const containerArgs = FFMPEG_NAMES_CONTAINER.test(outputPath) ? [] : ['-f', 'mp4'];
   if (h264Paths.length === 1) {
     execFileSync(
       ffmpegBin,
-      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', h264Paths[0], ...audioArgs, ...vuiArgs, '-movflags', '+faststart', outputPath],
+      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', h264Paths[0], ...audioArgs, ...vuiArgs, '-movflags', '+faststart', ...containerArgs, outputPath],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
     );
     return;
   }
-  await new Promise<void>((resolve, reject) => {
-    const proc = spawn(
-      ffmpegBin,
-      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', 'pipe:0', ...audioArgs, ...vuiArgs, '-movflags', '+faststart', outputPath],
-      { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }
-    );
-    let stderr = '';
-    proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
-    proc.once('error', reject);
-    const exitP = new Promise<void>((res, rej) => {
-      proc.once('close', (code) => {
-        if (code === 0) res();
-        else rej(new Error(`ffmpeg h264 mux exited with code ${code ?? -1}${stderr ? ': ' + stderr.trim() : ''}`));
-      });
+  const proc = spawn(
+    ffmpegBin,
+    ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', 'pipe:0', ...audioArgs, ...vuiArgs, '-movflags', '+faststart', ...containerArgs, outputPath],
+    { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }
+  );
+  let stderr = '';
+  proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+  const exitP = new Promise<void>((res, rej) => {
+    proc.once('error', rej);
+    proc.once('close', (code) => {
+      if (code === 0) res();
+      else rej(new Error(`ffmpeg h264 mux exited with code ${code ?? -1}${stderr ? ': ' + stderr.trim() : ''}`));
     });
-    const pump = async () => {
-      const buf = Buffer.allocUnsafe(2 * 1024 * 1024);
-      try {
-        for (const p of h264Paths) {
-          const fd = fs.openSync(p, 'r');
-          try {
-            let n = 0;
-            while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-              const slice = n === buf.length ? buf : buf.subarray(0, n);
-              if (!proc.stdin.write(Buffer.from(slice))) {
-                await new Promise<void>((r) => proc.stdin.once('drain', r));
-              }
-            }
-          } finally {
-            fs.closeSync(fd);
-          }
-        }
-        proc.stdin.end();
-      } catch (err) {
-        try { proc.kill(); } catch {}
-        throw err;
-      }
-    };
-    Promise.all([pump(), exitP]).then(() => resolve(), reject);
   });
+  let readErr: unknown = null;
+  async function* readSegments(): AsyncGenerator<Buffer> {
+    try {
+      for (const p of h264Paths) {
+        const stream = fs.createReadStream(p, { highWaterMark: 2 * 1024 * 1024 });
+        const closed = new Promise<void>((resolve) => { stream.once('close', () => resolve()); });
+        try {
+          for await (const chunk of stream) yield chunk as Buffer;
+        } finally {
+          stream.destroy();
+          await closed; // the caller deletes the segments next
+        }
+      }
+    } catch (err) {
+      readErr = err;
+      throw err;
+    }
+  }
+  const pumpP = pipeline(readSegments(), proc.stdin).catch((err) => {
+    if (readErr) proc.kill();
+    throw err;
+  });
+  const [pumpRes, exitRes] = await Promise.allSettled([pumpP, exitP]);
+  if (readErr) throw readErr;
+  if (exitRes.status === 'rejected') throw exitRes.reason; // ffmpeg's own message, not the EPIPE that follows from it
+  // ffmpeg calls a file complete that ends where its input broke off. It never stops reading by itself here: the
+  // last raw H.264 frame only ends at the end of the input, and -t is the length of the whole video.
+  if (pumpRes.status === 'rejected') throw pumpRes.reason;
 }
 
 // Extensions ffmpeg itself maps to a container that holds H.264; anything else gets MP4.
