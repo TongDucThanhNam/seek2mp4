@@ -2,6 +2,30 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.11 - 2026-12-25
+
+A security update of Chromium; pages with footage, and films cut with HyperFrames, come out right; an aborted render stops at any moment. Thanks to @SagLe26 for three pull requests in this release.
+
+**Please update:** 0.2.10 and earlier bundle Electron 45.0.0, whose Chromium has a flaw that is used in attacks (CVE-2026-125350). seek2mp4 renders pages without Chromium's sandbox, so a malicious page could run code with your rights. Only render pages you trust, with this version too.
+
+**Check before you update:**
+
+- Pages with `<video>`: a clip is now drawn in its own place on the page, on a `<canvas>` right after the hidden `<video>`. CSS such as `video + .caption` or `:last-child` can stop matching (`docs/pages.md`, "`<video>` on a page").
+- HyperFrames pages: a clip that is missing or cannot be played now fails the render. `--allow-static` turns that into a warning.
+
+- **Electron 45.8.2** (was 45.0.0). Same speed and same picture on the four benchmark pages compared on an RTX 3060 Laptop.
+- **Pages with `<video>` draw their clips in place.** A clip used to lie over the whole page: it covered text and frames on top of it, and did not turn, fade or move with the elements around it. On a page that seeks 24 clips itself, 0 of 192 frames are wrong now. A page with one clip that also runs `requestAnimationFrame` is about 7% slower, because it no longer uses the native decoder, which drew it wrong.
+- **HyperFrames: films cut out of long footage.** Eleven editing projects were compared with `hyperframes render` 0.10.63, frame by frame and with their sound: cuts, speed ramps, picture in picture, a screen recording, vertical reels, phone footage, scene files, 159 real clips in one film, and three minutes with 86 cuts.
+  - **Sound at the right time.** With ffmpeg 9.1, the sound of clips cut out of a video file could start at 0, all at once, with silence after it.
+  - **Memory.** Every cut read its whole source file and kept a decoder. The 3-minute film needed more than 12 GB; it now renders in 53 s with 4.5 GB at most (RTX 3060 Laptop). Source files over 2 GB work.
+  - **Many cuts.** The sound of about a hundred cuts or more failed on Windows with `ENAMETOOLONG`.
+- **HyperFrames: more kinds of pages and clips.** Pages that bring HyperFrames' runtime or their own seek show their clips at the right time. WebM (transparent too), Matroska, fragmented and rotated MP4, and animated GIF, WebP, PNG and AVIF are read directly; ProRes, DNxHD, MPEG-2 and AVI are converted with ffmpeg first. What was moved, resized or turned by hand in Studio is kept.
+- **No more half-made pictures.** When a page finishes a seek later (a `Promise`), Chromium could draw it half done, and that picture was taken for the frame before. Rare: 3 of 227 renders of one test page on a virtual Mac, 0 of 227 now.
+- **A stall on busy machines** at the start of a segment ("no frame for 30 s") is found and repaired in one more case.
+- **Abort works at any moment** (#15, by @SagLe26): while the workers start, when a segment ends, and before the output file is replaced.
+- **ffmpeg's own message when it stops early** (#14, by @SagLe26), for example on a full disk. It used to end the whole Node process, or leave a video that was cut short.
+- **Linux, opt-in: zero-copy rendering on Intel Arc** (#12, by @SagLe26) with `SEEK2MP4_ARC=1`, after building `native/arc` yourself. See `docs/cpu-backend.md`.
+
 ## 0.2.10 - 2026-12-24
 
 HyperFrames projects render directly, with sound; AMD GPUs encode without leaving the GPU; transparent video for overlays; a faster CPU backend on Linux x64; GPU capture on macOS; motion blur that samples every subframe. Thanks to everyone who sent a pull request, a report or a measurement for this release: @kyozxx, @ndntran14, @neyako, @SagLe26 and @viettranx.
