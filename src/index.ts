@@ -5,6 +5,7 @@ import { isHyperframesHtml, mixArgs, mixerFor, planHyperframesAudio, probeMedia,
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { PassThrough, type Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
@@ -1713,7 +1714,7 @@ export function resolveAudioTrackForEntry(
   return transcoded;
 }
 
-async function concatRawH264ToMp4(
+export async function concatRawH264ToMp4(
   ffmpegBin: string,
   h264Paths: string[],
   outputPath: string,
@@ -1733,65 +1734,73 @@ async function concatRawH264ToMp4(
         ...(durationSec && durationSec > 0 ? ['-t', durationSec.toFixed(6)] : ['-shortest'])
       ]
     : ['-c:v', 'copy'];
+  const containerArgs = FFMPEG_NAMES_CONTAINER.test(outputPath) ? [] : ['-f', 'mp4'];
   if (h264Paths.length === 1) {
     execFileSync(
       ffmpegBin,
-      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', h264Paths[0], ...audioArgs, ...vuiArgs, '-movflags', '+faststart', outputPath],
+      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', h264Paths[0], ...audioArgs, ...vuiArgs, '-movflags', '+faststart', ...containerArgs, outputPath],
       { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true }
     );
     return;
   }
-  await new Promise<void>((resolve, reject) => {
-    const proc = spawn(
-      ffmpegBin,
-      ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', 'pipe:0', ...audioArgs, ...vuiArgs, '-movflags', '+faststart', outputPath],
-      { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }
-    );
-    let stderr = '';
-    proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
-    proc.once('error', reject);
-    const exitP = new Promise<void>((res, rej) => {
-      proc.once('close', (code) => {
-        if (code === 0) res();
-        else rej(new Error(`ffmpeg h264 mux exited with code ${code ?? -1}${stderr ? ': ' + stderr.trim() : ''}`));
-      });
+  const proc = spawn(
+    ffmpegBin,
+    ['-v', 'error', '-y', '-f', 'h264', '-r', String(fps), '-i', 'pipe:0', ...audioArgs, ...vuiArgs, '-movflags', '+faststart', ...containerArgs, outputPath],
+    { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }
+  );
+  let stderr = '';
+  proc.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+  const exitP = new Promise<void>((res, rej) => {
+    proc.once('error', rej);
+    proc.once('close', (code) => {
+      if (code === 0) res();
+      else rej(new Error(`ffmpeg h264 mux exited with code ${code ?? -1}${stderr ? ': ' + stderr.trim() : ''}`));
     });
-    const pump = async () => {
-      const buf = Buffer.allocUnsafe(2 * 1024 * 1024);
-      try {
-        for (const p of h264Paths) {
-          const fd = fs.openSync(p, 'r');
-          try {
-            let n = 0;
-            while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-              const slice = n === buf.length ? buf : buf.subarray(0, n);
-              if (!proc.stdin.write(Buffer.from(slice))) {
-                await new Promise<void>((r) => proc.stdin.once('drain', r));
-              }
-            }
-          } finally {
-            fs.closeSync(fd);
-          }
-        }
-        proc.stdin.end();
-      } catch (err) {
-        try { proc.kill(); } catch {}
-        throw err;
-      }
-    };
-    Promise.all([pump(), exitP]).then(() => resolve(), reject);
   });
+  let readErr: unknown = null;
+  async function* readSegments(): AsyncGenerator<Buffer> {
+    try {
+      for (const p of h264Paths) {
+        const stream = fs.createReadStream(p, { highWaterMark: 2 * 1024 * 1024 });
+        const closed = new Promise<void>((resolve) => { stream.once('close', () => resolve()); });
+        try {
+          for await (const chunk of stream) yield chunk as Buffer;
+        } finally {
+          stream.destroy();
+          await closed; // the caller deletes the segments next
+        }
+      }
+    } catch (err) {
+      readErr = err;
+      throw err;
+    }
+  }
+  const pumpP = pipeline(readSegments(), proc.stdin).catch((err) => {
+    if (readErr) proc.kill();
+    throw err;
+  });
+  const [pumpRes, exitRes] = await Promise.allSettled([pumpP, exitP]);
+  if (readErr) throw readErr;
+  if (exitRes.status === 'rejected') throw exitRes.reason; // ffmpeg's own message, not the EPIPE that follows from it
+  // ffmpeg calls a file complete that ends where its input broke off. It never stops reading by itself here: the
+  // last raw H.264 frame only ends at the end of the input, and -t is the length of the whole video.
+  if (pumpRes.status === 'rejected') throw pumpRes.reason;
 }
 
 // Extensions ffmpeg itself maps to a container that holds H.264; anything else gets MP4.
 const FFMPEG_NAMES_CONTAINER = /\.(mp4|m4v|mov|mkv|ts|3gp)$/i;
 
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error('Render aborted');
+}
+
 /** Runs write() on a temporary file beside outputPath and renames it over outputPath when that worked. */
-async function writeThenReplace(outputPath: string, write: (file: string) => void | Promise<void>): Promise<void> {
+async function writeThenReplace(outputPath: string, write: (file: string) => void | Promise<void>, signal?: AbortSignal): Promise<void> {
   fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
   const target = resolveWriteTarget(outputPath, path.extname(outputPath));
   try {
     await write(target.writePath);
+    throwIfAborted(signal);
     if (target.finalPath) {
       if (target.mode !== undefined) fs.chmodSync(target.writePath, target.mode);
       fs.renameSync(target.writePath, target.finalPath);
@@ -2219,6 +2228,7 @@ async function muxOutput(params: {
   /** Raw H.264 from a Media Foundation encoder: add the BT.709 colour description to the SPS. */
   bt709Vui?: boolean;
   format?: OutputFormat;
+  signal?: AbortSignal;
 }): Promise<{ muxer: ResolvedMuxer; muxMs: number; outputBytes: number }> {
   const tMux = performance.now();
   fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
@@ -2238,7 +2248,7 @@ async function muxOutput(params: {
   await writeThenReplace(params.outputPath, (file) => concatSegments(
     ff, params.segments, params.segmentStats, file, params.tmpDir, params.fps,
     params.audioTrack?.sourcePath, params.durationSec, params.bt709Vui, params.format ?? 'mp4'
-  ));
+  ), params.signal);
   return { muxer: 'ffmpeg', muxMs: Math.round(performance.now() - tMux), outputBytes: fs.statSync(params.outputPath).size };
 }
 
@@ -2547,6 +2557,7 @@ export function arcStartError(err: unknown): string | null {
 export async function render(options: RenderOptions): Promise<RenderResult> {
   const tStart = performance.now();
   validateOptions(options);
+  throwIfAborted(options.signal); // before an existing output file is opened
   assertBackendSupports(options);
   const format: OutputFormat = resolveOutputFormat(options.output, options.format, options.transparent);
   const transparent = Boolean(options.transparent);
@@ -2717,6 +2728,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number } | null = null;
       let muxErr: unknown = null;
       try {
+        throwIfAborted(options.signal);
         if (directStream?.mode === 'direct-file' && (rc.encoder === 'vt' || poolResult.directSegments.every((s) => Boolean(s)))) {
           muxRes = finalizeDirectMp4({
             directSegments: poolResult.directSegments,
@@ -2736,6 +2748,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
             throw new Error(`The GPU encoder returned no video for segment ${lost + 1} of ${segments.length}. The GPU may be overloaded: render again with fewer programs using it.`);
           }
           muxRes = await muxOutput({
+            signal: options.signal,
             avccSegments: poolResult.avccSegments, segments, segmentStats: poolResult.stats,
             width: options.width, height: options.height, fps: options.fps,
             durationSec: totalFrames / options.fps, audioTrack,
@@ -3117,6 +3130,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
         });
         let muxRes: { muxer: ResolvedMuxer; muxMs: number; outputBytes: number };
         try {
+          throwIfAborted(job.signal);
           if (directStream?.mode === 'fmp4-shm' && fmp4Emitter) {
             if (fmp4Fd !== null) { fs.closeSync(fmp4Fd); fmp4Fd = null; }
             muxRes = { muxer: 'fmp4-stream', muxMs: fmp4Emitter.muxMs, outputBytes: fmp4Emitter.totalBytes };
@@ -3130,6 +3144,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
             muxRes = { muxer: 'direct-stream', ...writer.finish() };
           } else {
             muxRes = await muxOutput({
+              signal: job.signal,
               avccSegments: res.avccSegments, segments, segmentStats: res.stats,
               width: options.width, height: options.height, fps: options.fps,
               durationSec: totalFrames / options.fps, audioTrack,

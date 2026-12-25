@@ -949,4 +949,82 @@ window.ready = Promise.resolve();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('concatRawH264ToMp4 muxes to extensionless output and handles ffmpeg/read errors cleanly', async () => {
+    const { concatRawH264ToMp4 } = await import('../dist/index.js');
+    const ffmpeg = resolveFfmpeg();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-h264-concat-'));
+    const uncaught = [];
+    const unhandled = [];
+    const onUncaught = (err) => uncaught.push(err);
+    const onUnhandled = (err) => unhandled.push(err);
+    process.on('uncaughtException', onUncaught);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const seg1 = path.join(dir, 'seg1.h264');
+      const seg2 = path.join(dir, 'seg2.h264');
+      for (const seg of [seg1, seg2]) {
+        const r = spawnSync(ffmpeg, [
+          '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc=size=160x90:rate=10:duration=0.5',
+          '-c:v', 'libx264', '-bf', '0', '-f', 'h264', seg
+        ], { encoding: 'utf8' });
+        assert.equal(r.status, 0, r.stderr);
+      }
+
+      // 1. Extensionless output gets -f mp4 and right frame count (5 + 5 = 10)
+      const outNoExt = path.join(dir, 'result');
+      await concatRawH264ToMp4(ffmpeg, [seg1, seg2], outNoExt, 10);
+      const frames = (file) => spawnSync(ffmpeg, ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 26 }).stdout.length / (160 * 90);
+      assert.equal(frames(outNoExt), 10);
+      const oneSeg = path.join(dir, 'one');
+      await concatRawH264ToMp4(ffmpeg, [seg1], oneSeg, 10);
+      assert.equal(frames(oneSeg), 5);
+
+      // 2. Output in non-existent folder with multi-MB segments: rejects with ffmpeg message, no EPIPE/unhandled
+      const bigSeg = path.join(dir, 'big.h264');
+      const rBig = spawnSync(ffmpeg, [
+        '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=30:duration=2',
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '0', '-bf', '0', '-f', 'h264', bigSeg
+      ], { encoding: 'utf8' });
+      assert.equal(rBig.status, 0, rBig.stderr);
+      assert.ok(fs.statSync(bigSeg).size > 2 ** 21);
+      const badOut = path.join(dir, 'missing-dir', 'out.mp4');
+      await assert.rejects(
+        () => concatRawH264ToMp4(ffmpeg, [bigSeg, bigSeg], badOut, 30),
+        (err) => err instanceof Error && /ffmpeg h264 mux exited with code/.test(err.message)
+      );
+
+      // 3. Missing segment file rejects with ENOENT
+      await assert.rejects(
+        () => concatRawH264ToMp4(ffmpeg, [seg1, path.join(dir, 'does-not-exist.h264')], path.join(dir, 'out2.mp4'), 10),
+        (err) => err instanceof Error && err.code === 'ENOENT'
+      );
+
+      // 4. The pipe breaks, ffmpeg finishes the file and reports success: a cut-off video is an error, with and without
+      // audio, after the first segment and 1 MB before the end (less than a socket buffer, about 200 KB, can go unnoticed; skipped where there is no sh).
+      if (process.platform !== 'win32') {
+        const { size } = fs.statSync(bigSeg);
+        const cutter = (bytes) => {
+          const file = path.join(dir, `cut-${bytes}.sh`);
+          fs.writeFileSync(file, `#!/bin/sh\nhead -c ${bytes} | "${ffmpeg}" "$@"\n`, { mode: 0o755 });
+          return file;
+        };
+        const audio = path.join(dir, 'a.m4a');
+        assert.equal(spawnSync(ffmpeg, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=duration=4', '-c:a', 'aac', audio]).status, 0);
+        for (const track of [[], [audio, 4]]) {
+          for (const bytes of [size, 2 * size - 1_000_000]) {
+            await assert.rejects(() => concatRawH264ToMp4(cutter(bytes), [bigSeg, bigSeg], path.join(dir, 'cut.mp4'), 30, ...track));
+          }
+          await concatRawH264ToMp4(ffmpeg, [bigSeg, bigSeg], path.join(dir, 'whole.mp4'), 30, ...track);
+        }
+      }
+
+      assert.deepEqual(uncaught, []);
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      process.off('unhandledRejection', onUnhandled);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

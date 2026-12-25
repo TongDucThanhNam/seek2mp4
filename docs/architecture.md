@@ -48,6 +48,7 @@ Chromium's offscreen `paint` events can arrive out of order, duplicate a prior f
 - Marker decoding requires exact RGB consensus across all 8 pixels; any disagreement rejects the frame as stale.
 - Shared-memory capture (Linux x64) can look at a frame while it is being drawn, when the marker's pixels show the page background. There the marker is followed by a second cell, 16 px to the right, with the bitwise inverse, and only the id being waited for is accepted (`isFrameMarker()` in `electron/shm-frames.cjs`).
 - When the page opens a modal dialog, the marker joins the top layer as well: otherwise the dialog's `::backdrop` tints it and no frame can be recognized.
+- While an async `window.seek(t)` is pending, the page may show half of the new frame. If an earlier frame is still on its way, the marker is hidden until the seek is done: Chromium may draw both states as one picture, and that picture must not count as the earlier frame.
 - If `id < nextExpected` or `ep !== epoch`, the frame is ignored.
 - If `id > nextExpected`, the accumulator discards the partial frame, increments `epoch = (epoch + 1) & 0xf`, and sends a `rewind` message to `src` to restart the current frame cleanly. A page on the virtual clock cannot step back, so its worker reloads and replays it (`capturePage` in `electron/worker.cjs`).
 

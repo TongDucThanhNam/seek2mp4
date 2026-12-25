@@ -8,6 +8,7 @@
 | --- | --- |
 | `SEEK2MP4_CHROMIUM_ARGS` | Thêm cờ Chromium (cách nhau bằng dấu cách) |
 | `SEEK2MP4_SHM_CAPTURE=0` | Backend CPU trên Linux x64: lấy frame qua sự kiện `paint` thay vì đọc shared memory của Chromium (vòng 61) |
+| `SEEK2MP4_HIDE_HALF_SEEKS=0` | Giữ marker của frame trước trong lúc `window.seek` bất đồng bộ chưa xong, như cách cũ: frame trước có thể bị chụp với nửa trạng thái của frame sau |
 | `SEEK2MP4_PAINT_RATE` | Ghi đè paint rate OSR (mặc định 720 Hz non-atlas / 480 Hz atlas / 240 Hz khi canvas-to-canvas + `sub=1` / 360 Hz khi WebGL + `activeWorkers >= 3` + `sub=1`) |
 | `SEEK2MP4_MAX_IN_FLIGHT` | Số subframe đang trong ống |
 | `SEEK2MP4_BACKEND=webgl` | Ép dùng đường WebGL2 `acc.html` cũ |
