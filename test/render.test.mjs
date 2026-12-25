@@ -1794,6 +1794,36 @@ window.seek(0);
     }
   });
 
+  it('goes on when Chromium stops giving frames again right after a compositor kick', async () => {
+    // The page loses the frames of its first `lost` segment resets until the window changes size, as a
+    // busy Chromium does. The reset after a kick was not watched: the render ended after 30 s.
+    const film = async (lost) => {
+      const html = path.join(tmpDir, `lost-frames-${lost}.html`);
+      fs.writeFileSync(html, `<!doctype html><html><body style="margin:0;background:#000">
+        <div id="b" style="position:absolute;top:20px;width:40px;height:40px;background:#0f0"></div><script>
+        let stage = '', lose = false, left = ${lost};
+        Object.defineProperty(window, '__seek2mp4ResetStage', { get: () => stage, set: (v) => { stage = v; lose = v === 'frames' && left-- > 0; } });
+        const flaky = (raf) => (cb) => {
+          if (!lose) return raf(cb);
+          lose = false;
+          const own = innerHeight;
+          const back = () => { if (innerHeight !== own) { removeEventListener('resize', back); raf(cb); } };
+          addEventListener('resize', back);
+          return 0;
+        };
+        window.requestAnimationFrame = flaky(window.requestAnimationFrame.bind(window));
+        if (window.__seek2mp4VT) window.__seek2mp4VT.natives.raf = flaky(window.__seek2mp4VT.natives.raf);
+        window.seek = (t) => { document.getElementById('b').style.left = t * 100 + 'px'; };
+        </script></body></html>`);
+      const output = path.join(tmpDir, `lost-frames-${lost}.mp4`);
+      const res = await render({ entry: html, output, width: 256, height: 144, fps: 30, duration: 1, segmentSeconds: 0.5, workers: 1 });
+      return { sha: sha256File(output), kicks: res.segmentStats.reduce((n, st) => n + st.compositorKicks, 0) };
+    };
+    const [plain, lost] = [await film(0), await film(2)];
+    assert.ok(lost.kicks >= 2, `both losses need a kick, got ${lost.kicks}`);
+    assert.equal(lost.sha, plain.sha);
+  });
+
   it('a worker that helps with a slow segment draws moving text exactly as the segment\'s own worker', async () => {
     // The card moves by fractions of a pixel, and Chromium keeps the offset its layer was first rastered with.
     const html = path.join(tmpDir, 'coop-subpixel.html');
