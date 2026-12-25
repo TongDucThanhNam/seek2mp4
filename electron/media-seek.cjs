@@ -479,6 +479,91 @@ async function openVideoTrack(url) {
 const IN_PLACE_ATTR = 'data-seek2mp4-video-in-place';
 const UNDER_ATTR = 'data-seek2mp4-video-under';
 const CLIPS_ATTR = 'data-seek2mp4-video-clips';
+// Not the one hideVideosFromStart gives the page.
+const getComputedStyle = typeof window === 'undefined' ? undefined : window.getComputedStyle.bind(window);
+
+// The <style> that hides a <video> seek2mp4 draws itself, once for the page or shadow tree it is in.
+function addClipRules(root) {
+  if (root.getElementById('seek2mp4-video-in-place')) return;
+  const style = document.createElement('style');
+  style.id = 'seek2mp4-video-in-place';
+  // A rule, not an inline style: GSAP's autoAlpha writes style.visibility.
+  style.textContent = `[${IN_PLACE_ATTR}][${IN_PLACE_ATTR}]{visibility:hidden!important}`
+    // The canvas is positioned, so it would cover what shares a grid cell with the clip.
+    + `:where([${UNDER_ATTR}]~*){z-index:0}`
+    // A box without a position does not cut off what is positioned in it.
+    + `:where([${CLIPS_ATTR}]){position:relative}`;
+  (root.head || root.documentElement || root).appendChild(style);
+}
+
+// Chromium does not draw a page that shows a <video> before the <video> has its first picture: under
+// --run-all-compositor-stages-before-draw it waits for that without a limit. A <video> that is hidden
+// meanwhile sends no picture, so the page was never drawn again ("the page produced no frame for
+// 30 s"). createInPlaceCanvas did that to a <video> that was still loading. So every <video> is hidden
+// from the moment it is on the page, and shown again if Chromium has to draw it after all.
+const waiting = new Set(); // hidden, and without a driver so far
+const drawnHere = new WeakMap(); // seek2mp4 draws these: <video> -> exact, see createInPlaceCanvas
+let watchVideos = null;
+
+function setHidden(v, on) {
+  v.toggleAttribute(IN_PLACE_ATTR, on);
+  // "transition: all" on the page would show the <video> for a while longer.
+  for (const a of v.getAnimations()) if (a.transitionProperty === 'visibility') a.cancel();
+}
+
+function hideUntilDriven(v) {
+  if (drawnHere.has(v) || waiting.has(v) || !v.isConnected) return;
+  waiting.add(v);
+  addClipRules(v.getRootNode());
+  v.setAttribute(IN_PLACE_ATTR, '');
+}
+
+function showAgain(v) {
+  if (waiting.delete(v)) v.removeAttribute(IN_PLACE_ATTR);
+}
+
+// What the page says about the visibility of a <video> hidden here: '' when that is what its parent
+// has. Read again when a class changes, and every time for an animated clip.
+const saidOf = new WeakMap();
+function pageVisibility(v, cs) {
+  let key = v.style.visibility;
+  for (let el = v; el; el = el.parentElement) key += `|${el.className}`;
+  const last = saidOf.get(v);
+  if (last && last.key === key && v.getAnimations().length === 0) return last.said;
+  setHidden(v, false);
+  const own = cs.visibility;
+  const said = v.parentElement && own === getComputedStyle(v.parentElement).visibility ? '' : own;
+  setHidden(v, true);
+  saidOf.set(v, { key, said });
+  return said;
+}
+
+// The computed style of a <video> hidden here, as the page has it. GSAP's autoAlpha starts from the
+// visibility it reads: a clip that was to fade from full to half came up from nothing instead.
+function pageStyle(v, cs) {
+  const visibility = () => (v.hasAttribute(IN_PLACE_ATTR) && v.isConnected
+    && (pageVisibility(v, cs) || (v.parentElement && getComputedStyle(v.parentElement).visibility))) || cs.visibility;
+  return new Proxy(cs, {
+    get(_, name) {
+      if (name === 'visibility') return visibility();
+      if (name === 'getPropertyValue') return (p) => (String(p).toLowerCase() === 'visibility' ? visibility() : cs.getPropertyValue(p));
+      const value = cs[name];
+      return typeof value === 'function' ? value.bind(cs) : value;
+    }
+  });
+}
+
+// Called before any page script. A MutationObserver's callback runs before the page is drawn.
+function hideVideosFromStart() {
+  const videos = document.getElementsByTagName('video');
+  watchVideos = new MutationObserver(() => { for (const v of videos) hideUntilDriven(v); });
+  watchVideos.observe(document, { childList: true, subtree: true });
+  window.getComputedStyle = function (el, pseudo) {
+    const cs = getComputedStyle(el, pseudo);
+    return !pseudo && (waiting.has(el) || drawnHere.get(el)) ? pageStyle(el, cs) : cs;
+  };
+}
+
 // What the picture of an in-place video copies from its <video> on every seek. Object-fit and
 // object-position apply to the canvas as they do to the video: both have the picture's own size.
 const IN_PLACE_STYLES = [
@@ -513,24 +598,9 @@ function createInPlaceCanvas(videoEl, track, { exact = false } = {}) {
     cv.style.setProperty(name, value);
   };
 
-  const hide = (on) => {
-    videoEl.toggleAttribute(IN_PLACE_ATTR, on);
-    // "transition: all" on the page would show the <video> for a while longer.
-    if (exact) for (const a of videoEl.getAnimations()) if (a.transitionProperty === 'visibility') a.cancel();
-  };
   const attach = () => {
     const root = videoEl.getRootNode();
-    if (!root.getElementById('seek2mp4-video-in-place')) {
-      const style = document.createElement('style');
-      style.id = 'seek2mp4-video-in-place';
-      // A rule, not an inline style: GSAP's autoAlpha writes style.visibility.
-      style.textContent = `[${IN_PLACE_ATTR}][${IN_PLACE_ATTR}]{visibility:hidden!important}`
-        // The canvas is positioned, so it would cover what shares a grid cell with the clip.
-        + `:where([${UNDER_ATTR}]~*){z-index:0}`
-        // A box without a position does not cut off what is positioned in it.
-        + `:where([${CLIPS_ATTR}]){position:relative}`;
-      (root.head || root).appendChild(style);
-    }
+    addClipRules(root);
     videoEl.after(cv);
     const parent = videoEl.parentElement;
     if (exact) videoEl.toggleAttribute(UNDER_ATTR, Boolean(parent) && cs.position === 'static' && cs.zIndex === 'auto' && /flex|grid/.test(getComputedStyle(parent).display));
@@ -542,23 +612,6 @@ function createInPlaceCanvas(videoEl, track, { exact = false } = {}) {
       const still = [box.top, box.right, box.bottom, box.left].every((v) => v === 'auto' || v === '0px');
       if (box.overflow !== 'visible' && still && !holdsPositionedFor(el, cv)) el.setAttribute(CLIPS_ATTR, '');
     }
-  };
-
-  // What the page says about the visibility of the <video>, which the rule above hides: '' when that
-  // is what its parent has. Read again when a class changes, and on every seek of an animated clip.
-  let said = '';
-  let saidFor = null;
-  const pageVisibility = () => {
-    let key = videoEl.style.visibility;
-    for (let el = videoEl; el; el = el.parentElement) key += `|${el.className}`;
-    if (key !== saidFor || videoEl.getAnimations().length > 0) {
-      saidFor = key;
-      hide(false);
-      const own = cs.visibility;
-      said = videoEl.parentElement && own === getComputedStyle(videoEl.parentElement).visibility ? '' : own;
-      hide(true);
-    }
-    return said;
   };
 
   // offsetLeft and offsetTop are whole numbers, and a box in a flex or percentage layout need not be.
@@ -590,7 +643,7 @@ function createInPlaceCanvas(videoEl, track, { exact = false } = {}) {
   const place = () => {
     if (!videoEl.isConnected) { cv.remove(); return false; }
     if (videoEl.nextSibling !== cv) attach();
-    const visibility = exact ? pageVisibility() : videoEl.style.visibility;
+    const visibility = exact ? pageVisibility(videoEl, cs) : videoEl.style.visibility;
     if (cs.display === 'none' || visibility === 'hidden') { set('display', 'none'); return false; }
     set('display', 'block');
     if (exact) set('visibility', visibility);
@@ -609,10 +662,13 @@ function createInPlaceCanvas(videoEl, track, { exact = false } = {}) {
   };
   const remove = () => {
     cv.remove();
+    drawnHere.delete(videoEl);
     videoEl.removeAttribute(IN_PLACE_ATTR);
     videoEl.removeAttribute(UNDER_ATTR);
   };
-  hide(true);
+  waiting.delete(videoEl);
+  drawnHere.set(videoEl, exact);
+  if (exact) setHidden(videoEl, true); else videoEl.setAttribute(IN_PLACE_ATTR, '');
   if (videoEl.isConnected) attach();
   return { cv, place, conceal: () => set('display', 'none'), remove };
 }
@@ -1131,7 +1187,11 @@ function isPlainMp4(file) {
 }
 
 async function createNativeD3D11VideoDriver(videoEl, srcUrl) {
-  if (!isNativeD3D11VideoEligible(videoEl)) return null;
+  const hidden = waiting.has(videoEl);
+  showAgain(videoEl); // to see it as the page has it
+  const eligible = isNativeD3D11VideoEligible(videoEl);
+  if (hidden) hideUntilDriven(videoEl);
+  if (!eligible) return null;
   const winPath = fileUrlToWinPath(srcUrl);
   if (!winPath || !/\.(mp4|m4v|mov)$/i.test(winPath)) return null;
   try { if (!isPlainMp4(winPath)) return null; } catch { return null; }
@@ -1195,6 +1255,7 @@ async function createNativeD3D11VideoDriver(videoEl, srcUrl) {
 }
 
 async function createNativeVideoDriver(videoEl) {
+  showAgain(videoEl);
   videoEl.preload = 'auto';
   videoEl.pause();
   videoEl.removeAttribute('autoplay');
@@ -1449,6 +1510,7 @@ async function createVideoManager(initialVideos, videoRedirect, { native = false
     if (videoRedirect && Number.isFinite(asked)) videoRedirect.askedTimes.set(v, asked);
     driver.destroy();
     drivers.delete(v);
+    hideUntilDriven(v);
     seenVersion = -1;
   };
   if (videoRedirect) videoRedirect.onSourceChange = release;
@@ -1459,6 +1521,8 @@ async function createVideoManager(initialVideos, videoRedirect, { native = false
     if (videoRedirect.trackedVersion === seenVersion) return undefined;
     seenVersion = videoRedirect.trackedVersion;
     const found = collectManagedVideos(videoRedirect, true).filter((v) => !drivers.has(v));
+    for (const v of waiting) if (!found.includes(v)) showAgain(v); // it has no file any more
+    for (const v of found) hideUntilDriven(v);
     if (found.length === 0) return undefined;
     return (async () => {
       for (const v of found) {
@@ -1502,6 +1566,16 @@ async function createVideoManager(initialVideos, videoRedirect, { native = false
 }
 
 async function installSeekAdapter(opts = {}) {
+  const adapter = await findSeekAdapter(opts);
+  if (adapter.installed) {
+    if (watchVideos) watchVideos.disconnect();
+    watchVideos = null;
+    for (const v of waiting) showAgain(v); // Remotion, a camera stream, no src: the page shows these itself
+  }
+  return adapter;
+}
+
+async function findSeekAdapter(opts) {
   redrawHeldFrames = Boolean(opts.macGpu);
   const parsed = require('./page-hosts.cjs').parseSeekMode(opts.mode);
   const mode = parsed.mode;
@@ -1770,5 +1844,5 @@ async function installSeekAdapter(opts = {}) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { parseMp4VideoTrack, parseVideoTrack, decoderColorSpace, installSeekAdapter, segmentStarted };
+  module.exports = { parseMp4VideoTrack, parseVideoTrack, decoderColorSpace, installSeekAdapter, hideVideosFromStart, segmentStarted };
 }

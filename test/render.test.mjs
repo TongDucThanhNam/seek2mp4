@@ -664,6 +664,38 @@ describe('seek2mp4 render integration', () => {
     }
   });
 
+  // Chromium waited for the first picture of a <video> that seek2mp4 had hidden by then. The first page,
+  // which takes the poster of its clip away, stood still for 2 s in every worker until the window was
+  // resized, and sometimes for good. The others show what a hidden <video> must not change.
+  it('hides a clip it draws itself before Chromium waits for it, and the page does not notice', async () => {
+    execFileSync(ffmpegBin, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=red:s=160x90:r=30:d=1', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', path.join(tmpDir, 'plain.mp4')], { windowsHide: true });
+    const page = (video, script) => `<!doctype html><style>html,body{margin:0;height:100%;background:#000}video{display:block;width:100%;height:100%;object-fit:fill}</style><video id="v" muted ${video}></video><script>${script}</script>`;
+    const cases = {
+      poster: page('src="plain.mp4" poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"',
+        "v.addEventListener('loadedmetadata', () => v.removeAttribute('poster')); window.seek = (t) => { v.currentTime = t; };"),
+      // While the page loads and in window.seek, as GSAP's autoAlpha does.
+      reads: page('src="plain.mp4"', `const shown = () => getComputedStyle(v).visibility === 'visible' && getComputedStyle(v).getPropertyValue('visibility') === 'visible';
+        const atLoad = shown(); window.seek = (t) => { v.style.opacity = atLoad && shown() ? 1 : 0; v.currentTime = t; };`),
+      // Without a file: Chromium has to draw this one.
+      stream: page('autoplay', `const c = document.createElement('canvas'); const x = c.getContext('2d'); const draw = () => { x.fillStyle = '#f00'; x.fillRect(0, 0, 300, 150); };
+        draw(); v.srcObject = c.captureStream(); setInterval(draw, 16); window.seek = draw;`)
+    };
+    for (const [name, html] of Object.entries(cases)) {
+      const entry = path.join(tmpDir, `hidden-${name}.html`);
+      const out = path.join(tmpDir, `hidden-${name}.mp4`);
+      fs.writeFileSync(entry, html);
+      const { segmentStats } = await render({ entry, output: out, width: W, height: H, fps: 30, duration: 0.4, workers: 2, segmentSeconds: 0.2 });
+      if (name === 'poster') assert.deepEqual(segmentStats.map((s) => s.compositorKicks), segmentStats.map(() => 0), 'no worker stood still');
+      const { buf, frameSize, count } = decodeRgbFrames(out, W, H);
+      assert.equal(count, 12);
+      for (let i = 0; i < count; i++) {
+        const o = i * frameSize + ((H >> 1) * W + (W >> 1)) * 3;
+        const [r, g, b] = buf.subarray(o, o + 3);
+        assert.ok(r > 200 && g < 60 && b < 60, `${name}, frame ${i}: ${[r, g, b]}, want red`);
+      }
+    }
+  });
+
   // Four clips that turn from white to their own colour after 0.5 s; the page shows 0.2 s of each from there.
   it('shows the right piece of each clip when the page seeks its clips itself', async () => {
     const colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
