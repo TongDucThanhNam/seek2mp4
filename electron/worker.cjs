@@ -583,6 +583,7 @@ async function runWorkerSlot(slotId) {
   };
   // The page may ask for a web address before hyperframes.cjs points the element to the local copy.
   const isCopied = (u) => { const { media } = require('./page-hosts.cjs').parseSeekMode(pageSeekModes.get(wc.id)); return Boolean(media && media[u]); };
+  const isLocalFile = (u) => { try { return fs.statSync(fileURLToPath(u)).isFile(); } catch { return false; } };
   const isIgnoredSubresourceUrl = (u) => !u || typeof u !== 'string' || isCopied(u) || /\/favicon\.ico(?:[?#]|$)/i.test(u);
   // Shared-memory capture is off for the rest of this slot once any page of it has loaded an animated
   // image (animated-image.cjs). For good, because a later page may get the image from Blink's cache.
@@ -625,6 +626,8 @@ async function runWorkerSlot(slotId) {
     wc.session.webRequest.onErrorOccurred((details) => {
       if (!preparingPage || details.webContentsId !== wc.id) return;
       if (!details.error || details.error === 'net::ERR_ABORTED' || details.error === 'net::ERR_CACHE_MISS' || isIgnoredSubresourceUrl(details.url)) return;
+      // Chromium gives up its own request for a clip that it has read enough of; seek2mp4 decodes the file itself.
+      if (details.resourceType === 'media' && details.error === 'net::ERR_FAILED' && isLocalFile(details.url)) return;
       addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (${details.error})`);
     });
   }

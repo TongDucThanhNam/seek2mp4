@@ -18,6 +18,8 @@ import { clipCodec, clipsIn, needsConversion } from '../dist/hyperframes-clips.j
 const require = createRequire(import.meta.url);
 const timing = require('../electron/hf-timing.cjs');
 const { scopeSelectorList, resolveAsset, loadsOwnRuntime } = require('../electron/hyperframes.cjs');
+const { parseVideoTrack } = require('../electron/media-seek.cjs');
+const { fromFile } = require('../electron/media-file.cjs');
 
 const W = 320;
 const H = 180;
@@ -38,6 +40,18 @@ function frames(file) {
   assert.equal(r.status, 0, String(r.stderr));
   return (i, x, y) => [...r.stdout.subarray((i * H + y) * W * 3 + x * 3, (i * H + y) * W * 3 + x * 3 + 3)];
 }
+// A recording whose picture is another colour in each second, with a tone in both channels.
+const COLORS = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [255, 0, 255], [0, 255, 255]];
+const recording = (name, ...args) => {
+  const file = path.join(dir, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const hex = (c) => c.map((v) => v.toString(16).padStart(2, '0')).join('');
+  ffmpeg(...COLORS.flatMap((c) => ['-f', 'lavfi', '-i', `color=0x${hex(c)}:s=${W}x${H}:r=${FPS}:d=1`]),
+    '-f', 'lavfi', '-i', `sine=440:d=${COLORS.length}:r=48000`,
+    '-filter_complex', `${COLORS.map((_, i) => `[${i}:v]`).join('')}concat=n=${COLORS.length},noise=alls=12:allf=t,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[v];[${COLORS.length}:a]pan=stereo|c0=c0|c1=c0[a]`,
+    '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-g', '45', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-c:a', 'aac', '-b:a', '192k', ...args, file);
+  return file;
+};
 const near = (got, want, what, tolerance = 12) => assert.ok(got.every((v, i) => Math.abs(v - want[i]) <= tolerance), `${what}: expected ${want}, got ${got}`);
 
 // A page without GSAP: seek2mp4 needs totalTime() and pause() of a timeline, no more. bar() is a
@@ -145,6 +159,23 @@ describe('HyperFrames clips', () => {
     }
   });
 
+  it('reads a recording by its index, and gives the bytes of every frame', () => {
+    for (const [name, ...args] of [['end.mp4'], ['start.mp4', '-movflags', '+faststart'], ['pieces.mp4', '-movflags', '+frag_keyframe+empty_moov'], ['obs.mkv']]) {
+      const file = recording(`index/${name}`, ...args);
+      const all = fs.readFileSync(file);
+      const whole = parseVideoTrack(all);
+      const real = fs.readSync;
+      let bytesRead = 0;
+      let track;
+      fs.readSync = (...a) => { const n = real(...a); bytesRead += n; return n; };
+      try { track = parseVideoTrack(fromFile(file)); } finally { fs.readSync = real; }
+      if (name.endsWith('.mp4')) assert.ok(bytesRead < all.length / 5, `${name}: read ${bytesRead} of ${all.length} bytes for the index`);
+      assert.equal(track.samples.length, COLORS.length * FPS, name);
+      assert.deepEqual(track.samples, whole.samples, name);
+      for (const s of track.samples) assert.ok(Buffer.from(track.bytes(s.offset, s.size)).equals(all.subarray(s.offset, s.offset + s.size)), `${name}: frame at ${s.ptsUs} us`);
+    }
+  });
+
   it('knows a runtime it can take out of the page from one it cannot', () => {
     assert.equal(loadsOwnRuntime('<script src="https://x.test/hyperframe.runtime.iife.js"></script>'), false);
     assert.equal(loadsOwnRuntime('<script data-hyperframes-preview-runtime="1" src="/api/hyperframe.runtime.js"></script>'), false);
@@ -205,6 +236,29 @@ describe('HyperFrames audio', () => {
     const none = [];
     assert.equal(resolveAudioTrackForEntry('none', entry, 2, undefined, { warnings: none }), null);
     assert.deepEqual(none, []);
+  });
+
+  it('keeps the times of clips that are cut out of a video file, for a few and for many', () => {
+    recording('cuts/take.mp4');
+    const clip = (start, length, from) => `<video src="take.mp4" data-start="${start}" data-duration="${length}" data-media-start="${from}" data-has-audio="true"></video>`;
+    const page = (name, seconds, clips) => write(name, `<div data-composition-id="main" data-start="0" data-duration="${seconds}">${clips.join('')}</div>`);
+    const heard = (pcm, from, to) => {
+      let sum = 0;
+      const a = Math.round(from * 48000) * 8;
+      const b = Math.round(to * 48000) * 8;
+      for (let i = a; i < b; i += 4) sum += pcm.readFloatLE(i) ** 2;
+      return Math.sqrt(sum / ((b - a) / 4)) > 0.03;
+    };
+    const few = page('cuts/few.html', 4, [clip(1, 0.5, 2.3), clip(2, 0.5, 0.7), clip(3, 0.5, 4.1)]);
+    const plan = planHyperframesAudio(few, 4, () => ({ duration: 6, hasAudio: true, mono: false }));
+    const pcm = execFileSync(ffmpegBin, ['-v', 'error', ...mixArgs(plan, 4), '-f', 'f32le', '-'], { maxBuffer: 1 << 26, windowsHide: true });
+    const at = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => heard(pcm, i / 2 + 0.05, i / 2 + 0.45));
+    assert.deepEqual(at, [false, false, true, false, true, false, true, false]);
+
+    // More than fits on a command line.
+    const cuts = Array.from({ length: 150 }, (_, i) => clip(i / 10 + 1, 0.1, (i * 7) % 50 / 10));
+    const track = resolveAudioTrackForEntry('auto', page('cuts/many.html', 17, cuts), 17, undefined, {});
+    assert.equal(track.sampleRate, 48000);
   });
 });
 
@@ -302,6 +356,23 @@ describe('HyperFrames renders', () => {
     }
     near(at(51, x, 70), [0, 0, 0], `${what}: after the clip`);
   };
+
+  it('cuts a film out of one recording, in boxes that take their height from it', async () => {
+    recording('film/take.mp4');
+    // The boxes have no height of their own, so 100% of it is the height that the file gives.
+    const cuts = [4, 0, 5, 2, 1, 3, 0, 4, 2, 5];
+    const entry = write('film/index.html', indexPage(cuts.map((c, i) => `<div style="position:absolute;left:0;top:0;width:160px">
+      <video src="take.mp4" data-start="${i / 5}" data-duration="0.2" data-media-start="${c + 0.4}" muted playsinline style="display:block;width:100%;height:100%"></video></div>`).join('')));
+    const { warnings } = await render({ ...base, entry, output: path.join(dir, 'film.mp4'), workers: 2 });
+    assert.deepEqual(warnings ?? [], []);
+    const px = frames(path.join(dir, 'film.mp4'));
+    cuts.forEach((c, i) => {
+      for (const f of [i * 6, i * 6 + 5]) {
+        near(px(f, 80, 80), COLORS[c], `frame ${f}: second ${c} of the recording`, 30);
+        near(px(f, 80, 100), [0, 0, 0], `frame ${f}: nothing below the 90 px of the clip`);
+      }
+    });
+  });
 
   it('plays the clips of a page however the page is driven', async () => {
     greys('a.mp4', ...X264);

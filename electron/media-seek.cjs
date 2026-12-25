@@ -5,6 +5,7 @@
 
 const videoRedirectMod = require('./video-source-redirect.cjs');
 const { isMatroska, parseWebmVideoTrack } = require('./webm-demux.cjs');
+const { fromBuffer, fromFile, mp4Index } = require('./media-file.cjs');
 
 // macOS GPU capture only (worker.cjs passes macGpu): Chromium can drop the pixels of the overlay
 // canvas in a segment's compositor reset, and they stay missing until the next draw. So draw on
@@ -114,10 +115,10 @@ function matrixRotation(a, b, c, d) {
   return b === 0 && c === 0 && a < 0 && d < 0 ? 180 : 0;
 }
 
-function parseMp4VideoTrack(buf) {
-  const u8 = buf instanceof Uint8Array
-    ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-    : new Uint8Array(buf);
+// input: the bytes of the file, or what media-file.cjs gives for it.
+function parseMp4VideoTrack(input) {
+  const source = typeof input.bytes === 'function' ? input : fromBuffer(input);
+  const { u8, fileAt } = mp4Index(source);
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const readType = (o) => String.fromCharCode(u8[o], u8[o + 1], u8[o + 2], u8[o + 3]);
 
@@ -192,7 +193,7 @@ function parseMp4VideoTrack(buf) {
     let dts = 0;
     iterBoxes(0, u8.length, (type, ms, me) => {
       if (type !== 'moof') return;
-      const moofStart = ms - 8;
+      const moofStart = fileAt(ms - 8);
       iterBoxes(ms, me, (t, ts, te) => {
         const tfhd = t === 'traf' && findBox(ts, te, 'tfhd');
         if (!tfhd || dv.getUint32(tfhd[0] + 4) !== trackId) return;
@@ -225,7 +226,7 @@ function parseMp4VideoTrack(buf) {
             const offset = rf & 0x800 ? (signed ? dv.getInt32(p) : dv.getUint32(p)) : 0;
             if (rf & 0x800) p += 4;
             // A recording that was cut off ends in the middle of a sample.
-            if (size > 0 && data + size <= u8.length) {
+            if (size > 0 && data + size <= source.length) {
               out.push({ offset: data, size, ptsUs: us(dts + offset - shift) + edit.delayUs, durUs: us(dur), isKey: (flags & 0x10000) === 0 });
             }
             data += size;
@@ -293,7 +294,7 @@ function parseMp4VideoTrack(buf) {
     }
     const describe = (samples, keyframeIndices, durationSec) => ({
       codec, description, color: color || (codec.startsWith('avc1') ? avcColor(description) : null),
-      codedWidth, codedHeight, rotation, timescale, durationSec, samples, keyframeIndices, u8
+      codedWidth, codedHeight, rotation, timescale, durationSec, samples, keyframeIndices, bytes: source.bytes
     });
 
     const stsz = findBox(stbl[0], stbl[1], 'stsz');
@@ -431,9 +432,10 @@ function parseMp4VideoTrack(buf) {
   return videoTrack;
 }
 
-// { codec, samples, ... } of a video file, { unsupported: codec } or null.
-function parseVideoTrack(bytes) {
-  return isMatroska(bytes) ? parseWebmVideoTrack(bytes, configCodec) : parseMp4VideoTrack(bytes);
+// { codec, samples, bytes(offset, size), ... } of a video file, { unsupported: codec } or null.
+function parseVideoTrack(input) {
+  const source = typeof input.bytes === 'function' ? input : fromBuffer(input);
+  return isMatroska(source) ? parseWebmVideoTrack(source, configCodec) : parseMp4VideoTrack(source);
 }
 
 async function readMediaBytes(urlStr) {
@@ -454,6 +456,24 @@ async function readMediaBytes(urlStr) {
   } catch {
     return null;
   }
+}
+
+// The video track of a file, one for all the clips that are cut from it: { found, track }. It goes with
+// the last of them.
+const tracks = new Map(); // URL -> WeakRef of the track
+async function openVideoTrack(url) {
+  const known = tracks.get(url) && tracks.get(url).deref();
+  if (known) return { found: true, track: known };
+  let source = null;
+  if (/^file:\/\//i.test(url)) {
+    try { source = fromFile(require('node:url').fileURLToPath(url)); } catch { /* not there */ }
+  } else {
+    const bytes = await readMediaBytes(url);
+    source = bytes && fromBuffer(bytes);
+  }
+  const track = source && parseVideoTrack(source);
+  if (track) tracks.set(url, new WeakRef(track));
+  return { found: Boolean(source), track };
 }
 
 const IN_PLACE_ATTR = 'data-seek2mp4-video-in-place';
@@ -625,7 +645,7 @@ function createAlphaDecoder(track, { output, error }) {
       color.decode(chunk);
       alpha.decode(new EncodedVideoChunk({
         type: sample.isKey ? 'key' : 'delta', timestamp: sample.ptsUs, duration: sample.durUs,
-        data: track.u8.subarray(sample.alphaOffset, sample.alphaOffset + sample.alphaSize)
+        data: track.bytes(sample.alphaOffset, sample.alphaSize)
       }));
     },
     flush: () => Promise.all([color.flush(), alpha.flush()]),
@@ -813,7 +833,7 @@ async function createWebCodecsVideoDriver(videoEl, track, { exact = false, ownTi
         type: s.isKey ? 'key' : 'delta',
         timestamp: s.ptsUs,
         duration: s.durUs,
-        data: track.u8.subarray(s.offset, s.offset + s.size)
+        data: track.bytes(s.offset, s.size)
       }), s);
     }
   };
@@ -1004,16 +1024,23 @@ async function createWebCodecsVideoDriver(videoEl, track, { exact = false, ownTi
     }
   };
 
-  // Prime first frame so layout & decoder are validated up front.
-  await seekTo(0);
   // Off screen, an in-place video keeps no decoder: a film may have dozens of clips.
   const setShown = (shown) => {
     if (shown) return;
     placed.conceal();
     releaseFrames();
     if (dec) { try { dec.close(); } catch {} dec = null; }
+    cv.width = cv.height = 0; // its memory: 8 MB and more for each clip
+    lastDrawnPtsUs = -Infinity;
     notify();
   };
+  // Prime first frame so layout & decoder are validated up front. HyperFrames' clips say when they are on
+  // screen: one of those that share a file is enough, and it does not keep its decoder until then.
+  if (exact || !track.works) {
+    await seekTo(0);
+    track.works = true;
+    if (!exact) setShown(false);
+  }
   const place = () => drawFrame(currentFrame);
   // Shows the frame that is due once the page has done its part, or the promise of it.
   const settle = () => {
@@ -1295,11 +1322,10 @@ async function createHyperframesVideoDriver(videoEl, localFiles = {}, { ownTime 
     srcUrl = require('node:url').pathToFileURL(local).href;
     if (window.location.protocol === 'file:') videoEl.src = srcUrl;
   }
-  const bytes = await readMediaBytes(srcUrl);
-  const track = bytes ? parseVideoTrack(bytes) : null;
+  const { found, track } = await openVideoTrack(srcUrl);
   const driver = (track && track.samples && await createWebCodecsVideoDriver(videoEl, track, { ownTime })) || await createNativeVideoDriver(videoEl);
   if (driver.kind === 'native-video' && (videoEl.error || videoEl.readyState === 0)) {
-    driver.failed = bytes ? `Chromium cannot play ${srcUrl} on this machine (convert it to H.264)` : `${srcUrl} could not be loaded`;
+    driver.failed = found ? `Chromium cannot play ${srcUrl} on this machine (convert it to H.264)` : `${srcUrl} could not be loaded`;
   }
   return driver;
 }
@@ -1375,8 +1401,7 @@ async function createVideoDriver(v, native) {
   if (srcUrl) {
     const direct = native && await createNativeD3D11VideoDriver(v, srcUrl);
     if (direct) return direct;
-    const bytes = await readMediaBytes(srcUrl);
-    const track = bytes ? parseVideoTrack(bytes) : null;
+    const { track } = await openVideoTrack(srcUrl);
     const decoded = track && track.samples && await createWebCodecsVideoDriver(v, track, { exact: true });
     if (decoded) return decoded;
   }
