@@ -586,7 +586,8 @@ describe('VA-API, Mesa WebGL, and alpha encoder selection', () => {
     assert.notEqual(findLinuxGpuWebgl({}, 'linux')?.vendor, 'mesa', 'Mesa only on request');
   });
 
-  it('SEEK2MP4_CPU_WEBGL=llvmpipe uses Mesa on the CPU without a render node, and only when asked', () => {
+  // Not on Windows: LD_LIBRARY_PATH is a list with colons, and C:\ has one.
+  it('SEEK2MP4_CPU_WEBGL=llvmpipe uses Mesa on the CPU without a render node, and only when asked', { skip: process.platform === 'win32' && 'Linux paths' }, () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-llvmpipe-'));
     try {
       fs.writeFileSync(path.join(dir, 'libEGL_mesa.so.0'), '');
