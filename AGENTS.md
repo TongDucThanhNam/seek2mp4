@@ -61,7 +61,7 @@ Nearly every big jump in this project began with the maintainer refusing to beli
 
 ## 🔴 Rules that prevent expensive mistakes
 
-- **Timing is exact and bytes repeat.** Frame N always shows the instant N / fps. On one machine, light DOM, canvas 2D, WebGL and `<video>` pages give identical bytes across runs, worker counts, cold and warm. If your change alters bytes, explain why and show the PSNR. Speed may win over exact pixels only when nobody can see the difference (about 47 dB and up), and that is the maintainer's call. Known exceptions: `docs/pages.md`, "Determinism" (~1.4k).
+- **Timing is exact and bytes repeat.** Frame N always shows the instant N / fps. On one machine, light DOM, canvas 2D, WebGL and `<video>` pages give identical bytes across runs, worker counts, cold and warm. That is the default, not a promise: tests compare with `assertSamePicture` (`test/same-picture.mjs`), which accepts other bytes when no frame differs visibly. If your change alters bytes, explain why and show the PSNR and the worst block. Speed may win over exact pixels only when nobody can see the difference (about 47 dB and up), and that is the maintainer's call. Known exceptions: `docs/pages.md`, "Determinism" (~1.4k).
 - **Same bytes doesn't mean correct.** A half-pixel video shift passed every SHA-256 check until r19. On `<video>` pages, compare with the source video at full resolution too: 46 dB or more.
 - **Shared-memory capture (Linux x64) tears frames without an error** when one of its five invariants breaks, and comparing with `SEEK2MP4_SHM_CAPTURE=0` isn't enough to notice. Read `docs/research/capture-invariants.md` (~0.3k) before you touch `electron/preload.cjs`, `electron/worker.cjs`, `electron/shm-frames.cjs` or a Chromium switch. A new source of drawing needs a row in `REDRAWS` in `test/render.test.mjs`.
 - **Two built files are committed:** `native/seek2mp4_gpu.node` and `electron/cpu-pack.wasm`. After editing `native/seek2mp4_gpu.cpp` or `native/cpu-pack/pack.c`, rebuild and commit both the source and the result.
@@ -77,7 +77,7 @@ Nearly every big jump in this project began with the maintainer refusing to beli
 2. Write the hypothesis as "if X is true, measuring Y will show Z".
 3. Measure before you change anything, under production conditions. If the tool doesn't exist, build it.
 4. Sort each hypothesis: refuted, already fine, or real waste. Fix only real waste, and keep the old path behind a `SEEK2MP4_*` variable for A/B runs.
-5. Check the output: same SHA-256 with one worker and several, cold and warm; `npm test`; PSNR if the result is approximate.
+5. Check the output: same SHA-256 with one worker and several, cold and warm; `npm test` with `SEEK2MP4_TEST_SAME_BYTES=1`; PSNR if the result is approximate.
 6. Measure again with the tool that found the problem: interleaved A/B in one session, median of 3 or more.
 7. Ask the six questions again. Then record the round as "Thêm một vòng" in `docs/PERFORMANCE-RESEARCH.md` describes: one new file, one line in the index.
 

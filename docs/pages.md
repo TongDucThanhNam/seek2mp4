@@ -160,6 +160,8 @@ seek2mp4 guarantees timing and keeps exact pixels only where they are free. Timi
 
 Output is split into fixed-length segments starting from frame 0, independent of `--workers`. Fixed Chromium raster flags, seeded dithering, per-segment Skia GPU text-atlas purging (when large > 160 px Canvas 2D text is drawn) and fixed encoder threading give **byte-identical MP4s across runs and across worker counts** for light DOM, GPU Canvas 2D, WebGL and `<video>` pages.
 
+The same bytes are the default, not a promise for every page and machine. The test suite asks for the same picture: when the bytes differ, it compares every frame, its time and the sound, and accepts only differences nobody can see (`test/same-picture.mjs`).
+
 Limits (measured on Electron 45 / Chromium 156):
 
 - This holds on one machine with the same GPU, driver, Electron and ffmpeg build. A different driver or encoder build can produce different bytes.

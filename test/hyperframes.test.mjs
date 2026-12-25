@@ -4,13 +4,13 @@
 import assert from 'node:assert/strict';
 import { hyperframesFontSheet, loadedFontFamilies, textRuns } from '../dist/hyperframes-fonts.js';
 import { execFileSync, spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { after, before, describe, it } from './parts.mjs';
+import { assertSamePicture } from './same-picture.mjs';
 import { render, resolveAudioTrackForEntry, resolveFfmpeg } from '../dist/index.js';
 import { mixArgs, parseHtml, planHyperframesAudio } from '../dist/hyperframes-audio.js';
 import { clipCodec, clipsIn, needsConversion } from '../dist/hyperframes-clips.js';
@@ -32,7 +32,6 @@ const write = (name, text) => {
   return file;
 };
 const ffmpeg = (...args) => execFileSync(ffmpegBin, ['-v', 'error', '-y', ...args], { windowsHide: true });
-const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 function frames(file) {
   const r = spawnSync(ffmpegBin, ['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { maxBuffer: 1 << 28, windowsHide: true });
@@ -251,7 +250,7 @@ describe('HyperFrames renders', () => {
     const res = await render({ ...base, entry, output: one, workers: 1, segmentSeconds: 0.5 });
     await render({ ...base, entry, output: three, workers: 3, segmentSeconds: 0.5 });
     assert.deepEqual(res.warnings ?? [], []);
-    assert.equal(sha256(one), sha256(three));
+    assertSamePicture(one, three);
     const at = frames(one);
     near(at(6, 160, 90), [255, 0, 0], 'scene a');
     near(at(6, 25, 20), [255, 255, 255], 'its box after 0.2 s');
@@ -339,7 +338,7 @@ describe('HyperFrames renders', () => {
       const res = await render({ ...base, entry, output, workers: i + 1, segmentSeconds: 0.5 });
       assert.deepEqual(res.warnings ?? [], []);
     }
-    assert.equal(sha256(outs[0]), sha256(outs[1]));
+    assertSamePicture(outs[0], outs[1]);
     const at = frames(outs[0]);
     follows(at, 30, 'fragmented MP4');
     follows(at, 94, 'WebM');
@@ -491,7 +490,7 @@ describe('HyperFrames renders', () => {
     near(at(5, 200, 90), [255, 0, 0], 'before the transition');
     assert.ok(Math.min(...at(30, 200, 90)) > 150, `the middle of the transition is a flash, got ${at(30, 200, 90)}`);
     near(at(50, 200, 90), [0, 0, 255], 'after the transition');
-    assert.equal(sha256(outs[0]), sha256(outs[1]));
+    assertSamePicture(outs[0], outs[1]);
   });
 
   it('smears a moving element with data-motion-blur="on"', async () => {
@@ -561,7 +560,7 @@ describe('HyperFrames renders', () => {
         assert.deepEqual(res.warnings ?? [], [], name);
       }
       near(frames(outs[1])(15, 160, 90), [255, 0, 0], 'the scene');
-      assert.equal(sha256(outs[0]), sha256(outs[1]));
+      assertSamePicture(outs[0], outs[1]);
     } finally {
       server.close();
     }

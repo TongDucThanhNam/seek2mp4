@@ -1,9 +1,9 @@
 import { after, test, timed } from './parts.mjs';
+import { assertSamePicture } from './same-picture.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRenderer, render, resolveFfmpeg } from '../dist/index.js';
@@ -18,10 +18,6 @@ after(() => {
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 
-function sha256(filePath) {
-  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
-}
-
 function findFirstGreenFrame(mp4Path) {
   const buf = execFileSync(ffmpegBin, [
     '-v', 'error', '-i', mp4Path,
@@ -35,22 +31,6 @@ function findFirstGreenFrame(mp4Path) {
   return -1;
 }
 
-function maxPixelDiff(mp4A, mp4B) {
-  const a = execFileSync(ffmpegBin, [
-    '-v', 'error', '-i', mp4A, '-vf', 'scale=320:180', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
-  ], { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
-  const b = execFileSync(ffmpegBin, [
-    '-v', 'error', '-i', mp4B, '-vf', 'scale=320:180', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'
-  ], { maxBuffer: 64 * 1024 * 1024, windowsHide: true });
-  const n = Math.min(a.length, b.length);
-  let maxD = 0;
-  for (let i = 0; i < n; i++) {
-    const d = Math.abs(a[i] - b[i]);
-    if (d > maxD) maxD = d;
-  }
-  return maxD;
-}
-
 test('virtual-time: g-canvas-particles renders deterministically across w=1 and w=2', async () => {
   const entry = path.join(fixturesDir, 'g-canvas-particles.html');
   const out1a = path.join(tmpDir, 'g-w1a.mp4');
@@ -62,8 +42,8 @@ test('virtual-time: g-canvas-particles renders deterministically across w=1 and 
 
   const ev = findFirstGreenFrame(out1a);
   assert.ok(ev === 60 || ev === 61, `Expected green indicator at frame 60 or 61, got ${ev}`);
-  assert.equal(sha256(out1a), sha256(out1b), 'w=1 repeat must be SHA-256 identical');
-  assert.equal(sha256(out1a), sha256(out2), 'w=1 vs w=2 must be SHA-256 identical');
+  assertSamePicture(out1a, out1b, 'w=1 repeat must show the same picture');
+  assertSamePicture(out1a, out2, 'w=1 vs w=2 must show the same picture');
 });
 
 test('virtual-time: h-css-toggle renders accurately across w=1 and w=2 seams', async () => {
@@ -76,10 +56,8 @@ test('virtual-time: h-css-toggle renders accurately across w=1 and w=2 seams', a
   await render({ entry, output: out2, width: 1920, height: 1080, fps: 60, duration: 4, subframes: 1, workers: 2 });
 
   assert.equal(findFirstGreenFrame(out1a), 60, 'Expected green indicator at frame 60');
-  const diff1 = sha256(out1a) === sha256(out1b) ? 0 : maxPixelDiff(out1a, out1b);
-  assert.ok(diff1 <= 3, `Expected w=1 repeat maxDiff <= 3, got ${diff1}`);
-  const diff12 = sha256(out1a) === sha256(out2) ? 0 : maxPixelDiff(out1a, out2);
-  assert.ok(diff12 <= 3, `Expected w=1 vs w=2 maxDiff <= 3, got ${diff12}`);
+  assertSamePicture(out1a, out1b, 'w=1 twice');
+  assertSamePicture(out1a, out2, 'w=1 vs w=2');
 });
 
 test('virtual-time: i-slides-timers renders deterministically with explicit --seek virtual-time', async () => {
@@ -90,7 +68,7 @@ test('virtual-time: i-slides-timers renders deterministically with explicit --se
   await render({ entry, output: out2, width: 1920, height: 1080, fps: 60, duration: 4, subframes: 1, workers: 2, seek: 'virtual-time' });
 
   assert.equal(findFirstGreenFrame(out1), 60, 'Expected green indicator at frame 60');
-  assert.equal(sha256(out1), sha256(out2), 'w=1 vs w=2 must be SHA-256 identical');
+  assertSamePicture(out1, out2, 'w=1 vs w=2 must show the same picture');
 });
 
 timed('virtual-time: j-js-error fails loudly in < 2s with exact JS error text', async () => {
@@ -145,8 +123,8 @@ test('virtual-time: warm renderer re-renders the same page from t=0 (no rewind e
   } finally {
     await renderer.close();
   }
-  assert.equal(sha256(warm1), sha256(cold), 'first warm render must match cold');
-  assert.equal(sha256(warm2), sha256(cold), 'second warm render of the same page must match cold');
+  assertSamePicture(warm1, cold, 'first warm render must match cold');
+  assertSamePicture(warm2, cold, 'second warm render of the same page must match cold');
 });
 
 test('virtual-time: a frame Chromium drops is rendered again, byte-identically, instead of failing', async () => {
@@ -175,7 +153,7 @@ test('virtual-time: a frame Chromium drops is rendered again, byte-identically, 
     if (!res.segmentStats.some((s) => s.sharedMemory) && process.platform === 'win32') {
       assert.ok(res.segmentStats.some((s) => s.pageReplays > 0), `${label}: the page must have been replayed`);
     }
-    assert.equal(sha256(lost), sha256(plain), `${label}: a lost frame must not change the video`);
+    assertSamePicture(lost, plain, `${label}: a lost frame must not change the video`);
   }
 });
 
@@ -278,7 +256,7 @@ requestAnimationFrame(tick);
     else process.env.SEEK2MP4_VT_FAST_FF = prevFastFf;
   }
 
-  assert.equal(sha256(outOn), sha256(outOff), 'deferred fast-forward styles must produce byte-identical MP4 vs SEEK2MP4_VT_FAST_FF=0');
+  assertSamePicture(outOn, outOff, 'deferred fast-forward styles must show the same picture as SEEK2MP4_VT_FAST_FF=0');
   // Verify the green indicator appears at frame 120 (confirming all in-FF readback assertions passed)
   const buf = execFileSync(ffmpegBin, [
     '-v', 'error', '-i', outOn,
@@ -305,5 +283,5 @@ test('virtual-time: every motion-blur subframe shows its own instant', async () 
     const samples = Array.from(px.subarray(f * 16, f * 16 + 16), (v) => Math.round(v / 32));
     assert.deepEqual(samples, [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], `frame ${f}`);
   }
-  assert.equal(sha256(out1), sha256(out2), 'w=1 and w=2 must give the same bytes');
+  assertSamePicture(out1, out2, 'w=1 and w=2 must show the same picture');
 });

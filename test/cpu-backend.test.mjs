@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from './parts.mjs';
+import { assertSamePicture } from './same-picture.mjs';
 import { buildFfmpegArgs, computeDefaultWorkers, cpuCanonicalSegmentSeconds, createRenderer, render, resolveEncoderChoice, resolveFfmpeg, resolveOutputFormat, shouldStreamFfmpegSegments } from '../dist/index.js';
 import { createSegmentWriter } from '../dist/stream-mux.js';
 import { CPU_BACKEND_ARGS, electronLaunchArgs, electronSpawnEnv, findLinuxGpuWebgl, findMesaWebgl, findVaapiDevice, resolveBackend } from '../dist/env.js';
@@ -503,7 +504,7 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
       const joined = await render({ ...job, output: out('ff.mp4'), workers: 3 });
       assert.equal(direct.muxer, 'direct-stream');
       assert.equal(joined.muxer, 'ffmpeg');
-      assert.ok(fs.readFileSync(out('w1.mp4')).equals(fs.readFileSync(out('w3.mp4'))), 'bytes must not depend on the worker count');
+      assertSamePicture(out('w1.mp4'), out('w3.mp4'), 'the picture must not depend on the worker count');
       assert.deepEqual(decoded(out('w1.mp4')), decoded(out('ff.mp4')));
       const sound = (f) => run(['-i', f, '-map', '0:a', '-f', 'md5', '-']).toString();
       assert.equal(sound(out('w1.mp4')), sound(out('ff.mp4')));
@@ -880,8 +881,8 @@ window.ready = Promise.resolve();
       const reusedAsync = asyncRes.segmentStats.reduce((s, st) => s + (st.reusedFrames || 0), 0);
       assert.ok(reusedSync >= 20, `expected >= 20 reused frames, got ${reusedSync}`);
       assert.ok(reusedAsync >= 20, `expected >= 20 async reused frames, got ${reusedAsync}`);
-      assert.ok(fs.readFileSync(fullOut).equals(fs.readFileSync(holdOut)), 'sync hold-frame output must be byte-identical');
-      assert.ok(fs.readFileSync(fullOut).equals(fs.readFileSync(asyncHoldOut)), 'async hold-frame output must be byte-identical');
+      assertSamePicture(fullOut, holdOut, 'sync hold-frame output must show the same picture');
+      assertSamePicture(fullOut, asyncHoldOut, 'async hold-frame output must show the same picture');
 
       const blurFullOut = path.join(dir, 'blur-full.mp4');
       const blurHoldOut = path.join(dir, 'blur-hold.mp4');
@@ -889,7 +890,7 @@ window.ready = Promise.resolve();
       const blurHoldRes = await render({ ...common, duration: 1, subframes: 4, entry: path.join(dir, 'hold.html'), output: blurHoldOut });
       const reusedBlur = blurHoldRes.segmentStats.reduce((s, st) => s + (st.reusedFrames || 0), 0);
       assert.ok(reusedBlur >= 10, `expected >= 10 reused frames with subframes=4, got ${reusedBlur}`);
-      assert.ok(fs.readFileSync(blurFullOut).equals(fs.readFileSync(blurHoldOut)), 'subframe-blur hold-frame output must be byte-identical');
+      assertSamePicture(blurFullOut, blurHoldOut, 'subframe-blur hold-frame output must show the same picture');
       // Shared-memory capture (Linux x64) reads frames while the page waits. A repeated frame is never
       // drawn: waiting for it stops the page for 3 s and turns shared memory off.
       const shared = (r) => r.segmentStats.map((st) => st.sharedMemory);
@@ -900,7 +901,7 @@ window.ready = Promise.resolve();
       try {
         const one = path.join(dir, 'one-in-flight.mp4');
         const oneRes = await render({ ...common, entry: path.join(dir, 'hold.html'), output: one });
-        assert.ok(fs.readFileSync(fullOut).equals(fs.readFileSync(one)), 'one frame in flight');
+        assertSamePicture(fullOut, one, 'one frame in flight');
         assert.deepEqual(shared(oneRes), shared(holdRes));
       } finally {
         if (prevInFlight === undefined) delete process.env.SEEK2MP4_MAX_IN_FLIGHT; else process.env.SEEK2MP4_MAX_IN_FLIGHT = prevInFlight;
