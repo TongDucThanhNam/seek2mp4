@@ -363,8 +363,12 @@ describe('HyperFrames renders', () => {
     const cuts = [4, 0, 5, 2, 1, 3, 0, 4, 2, 5];
     const entry = write('film/index.html', indexPage(cuts.map((c, i) => `<div style="position:absolute;left:0;top:0;width:160px">
       <video src="take.mp4" data-start="${i / 5}" data-duration="0.2" data-media-start="${c + 0.4}" muted playsinline style="display:block;width:100%;height:100%"></video></div>`).join('')));
-    const { warnings } = await render({ ...base, entry, output: path.join(dir, 'film.mp4'), workers: 2 });
+    const { warnings, segmentStats } = await render({ ...base, entry, output: path.join(dir, 'film.mp4'), workers: 2 });
     assert.deepEqual(warnings ?? [], []);
+    // A page that stops being drawn once it has loaded is woken after 2 s, in every worker. A busy machine
+    // can do that to one of them.
+    const first = segmentStats.filter((st) => !segmentStats.some((o) => o.worker === st.worker && o.segIndex < st.segIndex));
+    assert.ok(first.some((st) => st.compositorKicks === 0), 'every worker had to wake its page');
     const px = frames(path.join(dir, 'film.mp4'));
     cuts.forEach((c, i) => {
       for (const f of [i * 6, i * 6 + 5]) {
