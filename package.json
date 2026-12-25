@@ -61,7 +61,7 @@
     "build:cpu-wasm": "node scripts/build-cpu-wasm.mjs"
   },
   "dependencies": {
-    "electron": "45.0.0"
+    "electron": "45.8.2"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
