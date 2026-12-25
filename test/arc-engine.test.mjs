@@ -5,8 +5,8 @@ import Module, { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it, mock } from './parts.mjs';
-import { ARC_ARGS, arcPlan, electronLaunchArgs } from '../dist/env.js';
-import { arcStartError, render, resolveFfmpeg } from '../dist/index.js';
+import { ARC_ARGS, arcKey, arcPlan, electronLaunchArgs } from '../dist/env.js';
+import { arcStartError, monotonicProgress, render, resolveFfmpeg } from '../dist/index.js';
 
 const require = createRequire(import.meta.url);
 const { createArcAddon } = require('../electron/arc-acc.cjs');
@@ -272,6 +272,41 @@ describe('arcStartError (which failures fall back to the CPU backend)', () => {
     assert.ok(arcStartError(new Error("Chromium's GPU process died 3 times (last: crashed), so it stopped using the GPU. Check the driver.")));
     assert.equal(arcStartError(new Error('page bug')), null);
     assert.equal(arcStartError(new Error('window.seek is missing\nArc zero-copy: x')), null);
+
+    // started = true (automatic mode mid-render fallback)
+    assert.ok(arcStartError(new Error('Arc zero-copy: vaapi encode failed'), true));
+    assert.ok(arcStartError(new Error('seek2mp4 Arc zero-copy: vaapi encode failed'), true));
+    assert.ok(arcStartError(new Error('Worker 1 exited unexpectedly with code 1'), true));
+    assert.equal(arcStartError(new Error('Worker 1 failed to start'), true), null);
+    assert.ok(arcStartError(new Error('Worker 1 failed to start'), false));
+    assert.ok(arcStartError(new Error('seek2mp4 stream stalled waiting for subframe 12/60'), true));
+    assert.ok(arcStartError(new Error("Chromium's GPU process died 3 times"), true));
+    assert.ok(arcStartError(new Error('source renderer crashed'), false));
+    assert.ok(arcStartError(new Error('seek2mp4 source renderer crashed'), true));
+    assert.ok(arcStartError(new Error('seek2mp4 shared texture handle lost'), true));
+    assert.equal(arcStartError(new Error('my page: shared texture data unavailable'), true), null);
+    assert.equal(arcStartError(new Error('shared texture handle lost'), false), null);
+    for (const started of [false, true]) {
+      assert.ok(arcStartError(new Error('Render frame was disposed before the request completed'), started)); // the X server went away
+      assert.ok(arcStartError(new Error('seek2mp4 accumulator __beginSegment failed: Arc zero-copy: vaapi failed'), started));
+      assert.ok(arcStartError(new Error('Chromium lost the WebGL context of a canvas'), started));
+      assert.ok(arcStartError(new Error('Chromium lost the 2D context of a canvas'), started));
+      assert.equal(arcStartError(new Error('Too many active WebGL contexts. Oldest context will be lost.'), started), null);
+    }
+    assert.equal(arcStartError(new Error('page bug'), true), null);
+    assert.equal(arcStartError(new Error('window.seek(t) rejected: Error: boom'), true), null);
+  });
+
+  it('monotonicProgress never goes backwards', () => {
+    const seen = [];
+    const report = monotonicProgress((done, total) => seen.push([done, total]));
+    report(10, 100);
+    report(10, 100);
+    report(5, 100);
+    report(25, 100);
+    report(0, 100);
+    report(100, 100);
+    assert.deepEqual(seen, [[10, 100], [25, 100], [100, 100]]);
   });
 });
 
@@ -340,10 +375,11 @@ describe('render() with SEEK2MP4_ARC=1 on a display that does not exist', { skip
   });
 
   for (const encoder of ['auto', 'vaapi']) {
-    it(`renders once more on the CPU backend, with --encoder ${encoder}`, async () => {
+    it(`renders once more on the CPU backend, WebGL included, with --encoder ${encoder}`, async () => {
       const entry = path.join(tmp, 'page.html');
       const output = path.join(tmp, encoder + '.mp4');
-      fs.writeFileSync(entry, '<body><script>window.seek = (t) => { document.body.style.background = `rgb(${Math.round(t * 400)},0,0)`; }</script>');
+      fs.writeFileSync(entry, '<body><script>if (!document.createElement("canvas").getContext("webgl")) throw new Error("no WebGL"); '
+        + 'window.seek = (t) => { document.body.style.background = `rgb(${Math.round(t * 400)},0,0)`; }</script>');
       const notes = [];
       const write = process.stderr.write;
       process.stderr.write = (chunk, ...rest) => { notes.push(String(chunk)); return write.call(process.stderr, chunk, ...rest); };
@@ -360,4 +396,122 @@ describe('render() with SEEK2MP4_ARC=1 on a display that does not exist', { skip
       assert.equal(frames.length, 15 * 128 * 96);
     });
   }
+});
+
+describe('arcPlan automatic mode, arcKey, and ARC_ARGS', () => {
+  it('ARC_ARGS includes headless font and reduced-motion switches', () => {
+    assert.ok(ARC_ARGS.includes('--system-font-family=sans'));
+    assert.ok(ARC_ARGS.includes('--force-prefers-no-reduced-motion'));
+  });
+
+  it('arcPlan automatic mode checks conditions, skips isVerified when ineligible, and calls isVerified with device', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-arcplan-'));
+    try {
+      fs.writeFileSync(path.join(tmp, 'arcenc'), 'bin1');
+      fs.writeFileSync(path.join(tmp, 'dmabuf.node'), 'bin2');
+      const devDir = path.join(tmp, 'dri');
+      fs.mkdirSync(devDir);
+      // Note: findVaapiDevice reads /dev/dri, so we only test up to DISPLAY / isVerified if /dev/dri/renderD128 exists,
+      // or we test all the early-return conditions where isVerified must NOT be called.
+      const fakeDev = path.join(tmp, 'renderD128');
+      fs.writeFileSync(fakeDev, '');
+      const baseJob = { oneShot: true, fps: 60, subframes: 1, transparent: false, encoder: 'auto' };
+      const baseEnv = { DISPLAY: ':0', SEEK2MP4_VAAPI_DEVICE: fakeDev };
+
+      let calls = 0;
+      const neverCalled = () => { calls++; return true; };
+
+      assert.equal(arcPlan(baseJob, { ...baseEnv, SEEK2MP4_ARC: '0' }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, { ...baseEnv, SEEK2MP4_BACKEND: 'cpu' }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, { ...baseEnv, SEEK2MP4_BACKEND: ' CPU ' }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, { ...baseEnv, SEEK2MP4_CPU_WEBGL: 'swiftshader' }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, { ...baseEnv, SEEK2MP4_CPU_WASM: '1' }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, { ...baseEnv, SEEK2MP4_SHM_CAPTURE: '0' }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan({ ...baseJob, cpuOnly: true }, baseEnv, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan({ ...baseJob, oneShot: false }, baseEnv, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan({ ...baseJob, transparent: true }, baseEnv, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan({ ...baseJob, subframes: 2 }, baseEnv, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan({ ...baseJob, fps: 29.97 }, baseEnv, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan({ ...baseJob, encoder: 'x264' }, baseEnv, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, baseEnv, 'linux', 'arm64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, { SEEK2MP4_VAAPI_DEVICE: fakeDev }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(arcPlan(baseJob, baseEnv, 'linux', 'x64', path.join(tmp, 'missing'), neverCalled), null);
+      assert.equal(calls, 0);
+
+      // isVerified => false returns null
+      assert.equal(arcPlan(baseJob, baseEnv, 'linux', 'x64', tmp, () => false), null);
+
+      // SEEK2MP4_ARC=1 ignores isVerified
+      const asked = arcPlan({ ...baseJob, oneShot: false }, { ...baseEnv, SEEK2MP4_ARC: '1' }, 'linux', 'x64', tmp, neverCalled);
+      assert.equal(asked?.device, null);
+      assert.ok(asked?.reason.includes('render()'));
+      assert.equal(calls, 0);
+
+      // SEEK2MP4_ARC=0 wins over SEEK2MP4_BACKEND etc.
+      assert.equal(arcPlan(baseJob, { DISPLAY: ':0', SEEK2MP4_VAAPI_DEVICE: fakeDev, SEEK2MP4_ARC: '0' }, 'linux', 'x64', tmp, neverCalled), null);
+      assert.equal(calls, 0);
+
+      // Accepted case: temporary file as SEEK2MP4_VAAPI_DEVICE, isVerified called once with that device
+      const seenDevs = [];
+      const accepted = arcPlan(baseJob, baseEnv, 'linux', 'x64', tmp, (d) => {
+        seenDevs.push(d);
+        return true;
+      });
+      assert.deepEqual(accepted, { device: fakeDev, reason: '' });
+      assert.deepEqual(seenDevs, [fakeDev]);
+
+      // SEEK2MP4_ARC=1 ignores cpuOnly
+      const forcedCpuOnly = arcPlan({ ...baseJob, cpuOnly: true }, { ...baseEnv, SEEK2MP4_ARC: '1' }, 'linux', 'x64', tmp, neverCalled);
+      assert.deepEqual(forcedCpuOnly, { device: fakeDev, reason: '' });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('arcKey returns empty string without sysfs identity, and changes with env vars and helper files', { skip: process.platform === 'win32' }, () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-arckey-'));
+    try {
+      const arcenc = path.join(tmp, 'arcenc');
+      const dmabuf = path.join(tmp, 'dmabuf.node');
+      fs.writeFileSync(arcenc, 'v1');
+      fs.writeFileSync(dmabuf, 'd1');
+
+      // Plain temp file has rdev 0 -> no sysfs identity -> ''
+      const plainFile = path.join(tmp, 'plain');
+      fs.writeFileSync(plainFile, '');
+      assert.equal(arcKey(plainFile, { DISPLAY: ':0' }, tmp), '');
+
+      // Fake sysfs root for rdev 0 (0:0)
+      const sysRoot = path.join(tmp, 'sys');
+      const devDir = path.join(sysRoot, 'dev', 'char', '0:0', 'device');
+      fs.mkdirSync(devDir, { recursive: true });
+      fs.writeFileSync(path.join(devDir, 'vendor'), '0x8086\n');
+      fs.writeFileSync(path.join(devDir, 'device'), '0x56a5\n');
+
+      const baseEnv = { DISPLAY: ':0', LIBVA_DRIVERS_PATH: '' };
+      const k1 = arcKey(plainFile, baseEnv, tmp, sysRoot);
+      const k2 = arcKey(plainFile, baseEnv, tmp, sysRoot);
+      assert.ok(k1.length > 0);
+      assert.equal(k1, k2);
+
+      for (const [k, v] of [
+        ['DISPLAY', ':1'],
+        ['LIBVA_DRIVER_NAME', 'iHD'],
+        ['LIBVA_DRIVERS_PATH', '/opt/va'],
+        ['VK_DRIVER_FILES', '/opt/vk.json'],
+        ['VK_ICD_FILENAMES', '/opt/icd.json'],
+        ['DRI_PRIME', '1'],
+        ['LD_LIBRARY_PATH', '/opt/lib'],
+        ['LD_PRELOAD', '/opt/preload.so'],
+        ['SEEK2MP4_CHROMIUM_ARGS', '--foo']
+      ]) {
+        assert.notEqual(k1, arcKey(plainFile, { ...baseEnv, [k]: v }, tmp, sysRoot), `${k} should change arcKey`);
+      }
+
+      fs.writeFileSync(arcenc, 'v2');
+      assert.notEqual(k1, arcKey(plainFile, baseEnv, tmp, sysRoot));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

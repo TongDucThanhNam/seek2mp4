@@ -1,6 +1,9 @@
 // Unit tests for the portable CPU backend: backend selection, launch switches, worker and segment
 // defaults, and the YUV kernels (WASM SIMD must match the JS reference byte for byte).
 import assert from 'node:assert/strict';
+
+// These tests are about the CPU backend (same bytes, shared-memory capture), also on a machine where setup turned zero-copy on.
+process.env.SEEK2MP4_ARC ??= '0';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';

@@ -2,6 +2,9 @@
 // times, <video>, audio, and the errors that replace a silent black video. The expected frames were
 // compared with `hyperframes render` 0.10.60 on a project with the same cases.
 import assert from 'node:assert/strict';
+
+// These tests are about the CPU backend (same bytes, shared-memory capture), also on a machine where setup turned zero-copy on.
+process.env.SEEK2MP4_ARC ??= '0';
 import { hyperframesFontSheet, loadedFontFamilies, textRuns } from '../dist/hyperframes-fonts.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';

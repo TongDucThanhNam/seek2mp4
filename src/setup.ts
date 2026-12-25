@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  arcBuilt,
+  arcKey,
+  arcPlan,
   cpuBackendArgs,
   CPU_BACKEND_GPU_WEBGL_ARGS,
   findLinuxGpuWebgl,
@@ -23,6 +26,7 @@ import {
   spawnGroupOptions,
   waitProcessGroupsExit
 } from './env.js';
+import { checkArc } from './arc-check.js';
 import { directAmfStartFailed, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, mediaFoundationStartFailed, nativeAmfEncoder, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
@@ -216,7 +220,7 @@ export interface SetupFix {
 }
 
 export interface SetupCheck {
-  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'encoder' | 'nvof' | 'ffmpeg' | 'self-test';
+  id: 'node' | 'electron' | 'gpu' | 'gpu-adapter' | 'nvenc' | 'encoder' | 'nvof' | 'ffmpeg' | 'self-test' | 'zero-copy';
   status: CheckStatus;
   summary: string;
   detail?: string;
@@ -247,6 +251,8 @@ interface SetupState {
   encoderProbe?: EncoderProbeCache;
   /** NVIDIA driver build (findNvidiaWebgl().key) whose WebGL setup verified for the Linux CPU backend. */
   cpuWebglKey?: string;
+  /** Linux zero-copy environment fingerprint (arcKey(device)) verified by setup. */
+  arcKey?: string;
 }
 
 interface EncoderProbeCache {
@@ -305,6 +311,41 @@ export function isCpuWebglVerified(key: string): boolean {
   try {
     const state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
     return state.v === 1 && state.packageVersion === packageVersion() && state.cpuWebglKey === key;
+  } catch {
+    return false;
+  }
+}
+
+/** True when the last successful setup verified Linux zero-copy rendering with this arcKey (GPU, kernel, DISPLAY, drivers, helpers); a change means run setup again. */
+export function isArcVerified(key: string): boolean {
+  if (!key) return false;
+  try {
+    const state = JSON.parse(fs.readFileSync(setupStatePath(), 'utf8')) as SetupState;
+    return state.v === 1 && state.packageVersion === packageVersion() && state.arcKey === key;
+  } catch {
+    return false;
+  }
+}
+
+export function writeSetupState(state: SetupState, statePath: string = setupStatePath(), atomicOnly = false): boolean {
+  let tmp: string | undefined;
+  try {
+    const dir = path.dirname(statePath);
+    fs.mkdirSync(dir, { recursive: true });
+    tmp = path.join(dir, `.state-${process.pid}-${Date.now()}.tmp`);
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+    fs.renameSync(tmp, statePath);
+    return true;
+  } catch {
+    if (tmp) {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+  if (atomicOnly) return false; // keeps the state that is there
+  // A file in a folder that cannot be written to (SEEK2MP4_SETUP_STATE).
+  try {
+    fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n');
+    return true;
   } catch {
     return false;
   }
@@ -443,7 +484,11 @@ async function selfTest(ffmpegPath?: string): Promise<{ ms: number; encoder: str
       + '<script>window.seek=(t)=>{document.getElementById("b").style.transform="translateX("+(t*200)+"px)"};'
       + 'window.ready=Promise.resolve();</script></body></html>');
     const out = path.join(tmpDir, 'out.mp4');
-    const res = await render({ entry: page, output: out, width: 320, height: 180, fps: 30, duration: 1, workers: 1, ffmpegPath });
+    // The required self-test is about the CPU backend, whatever SEEK2MP4_ARC or an earlier setup says.
+    const res = await render({
+      entry: page, output: out, width: 320, height: 180, fps: 30, duration: 1, workers: 1, ffmpegPath,
+      arc: 'off'
+    } as import('./index.js').InternalRenderOptions);
     if (!fs.existsSync(out) || fs.statSync(out).size === 0) throw new Error('self-test produced an empty file');
     return { ms: res.wallMs, encoder: res.encoder };
   } finally {
@@ -703,15 +748,80 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
       ...(encoderProbe ? { encoderProbe } : {}),
       ...(cpuWebglKey ? { cpuWebglKey } : {})
     };
-    try {
-      fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n');
-    } catch {}
+
+    if (process.platform === 'linux' && backend === 'cpu' && process.env.SEEK2MP4_ARC !== '0' && arcBuilt()) {
+      const plan = arcPlan({ oneShot: true, fps: 60, subframes: 1, transparent: false, encoder: 'auto' }, { ...process.env, SEEK2MP4_ARC: '1' });
+      if (plan && !plan.device) {
+        checks.push(replaceSetupState(state, statePath)
+          ?? { id: 'zero-copy', status: 'warn', summary: `Zero-copy rendering is off: ${plan.reason}` });
+      } else if (plan?.device) {
+        checks.push(await verifyAndSaveArcState({
+          state,
+          statePath,
+          device: plan.device,
+          check: () => checkArc({ ffmpegPath: options.ffmpegPath, device: plan.device as string })
+        }));
+      }
+    } else {
+      // Only an install that has the helper can have an older approval to lose.
+      const unsaved = arcBuilt() ? replaceSetupState(state, statePath) : (writeSetupState(state, statePath), null);
+      if (unsaved) checks.push(unsaved);
+    }
   } else {
     invalidateGpuCapsCache();
     try { fs.rmSync(statePath, { force: true }); } catch {}
   }
   return { ok, checks, statePath };
+}
+
+/** Writes a state without a zero-copy approval; returns what to report when that fails, after trying to remove the old file. */
+export function replaceSetupState(state: SetupState, statePath: string): SetupCheck | null {
+  if (writeSetupState(state, statePath)) return null;
+  let still = '';
+  try { fs.rmSync(statePath, { force: true }); } catch { still = ' (set SEEK2MP4_ARC=0 if renders still use it)'; }
+  return { id: 'zero-copy', status: 'warn', summary: `Zero-copy rendering is off: the result cannot be saved in ${statePath}${still}` };
+}
+
+export async function verifyAndSaveArcState(opts: {
+  state: SetupState;
+  statePath: string;
+  device: string;
+  check: () => Promise<import('./arc-check.js').ArcVerdict>;
+  getArcKey?: (device: string) => string;
+}): Promise<SetupCheck> {
+  // '' when renders would by now take another device than the one that was tried.
+  const getKey = opts.getArcKey ?? ((d: string) => (findVaapiDevice() === d ? arcKey(d) : ''));
+  const beforeKey = getKey(opts.device);
+  const unsaved = replaceSetupState(opts.state, opts.statePath);
+  if (unsaved) return unsaved;
+  if (!beforeKey) {
+    return { id: 'zero-copy', status: 'warn', summary: 'Zero-copy rendering is off: the GPU cannot be identified (no /sys)' };
+  }
+  try {
+    const verdict = await opts.check();
+    if (!verdict.ok) {
+      return { id: 'zero-copy', status: 'warn', summary: `Zero-copy rendering is off: ${verdict.reason}` };
+    }
+    const afterKey = getKey(opts.device);
+    if (afterKey !== beforeKey) {
+      return { id: 'zero-copy', status: 'warn', summary: 'Zero-copy rendering is off: the driver or the helper changed during the check' };
+    }
+    if (!writeSetupState({ ...opts.state, arcKey: afterKey }, opts.statePath, true)) {
+      return { id: 'zero-copy', status: 'warn', summary: `Zero-copy rendering is off: the result cannot be saved in ${opts.statePath}` };
+    }
+    const ratio = (verdict.cpuMs / verdict.arcMs).toFixed(1);
+    const a = (verdict.arcMs / 1000).toFixed(2);
+    const b = (verdict.cpuMs / 1000).toFixed(2);
+    return {
+      id: 'zero-copy',
+      status: 'ok',
+      summary: `Zero-copy rendering on the GPU: ${ratio}x as fast as the CPU backend on a 4 s test with start-up (${a} s against ${b} s), same picture`,
+      detail: 'SEEK2MP4_ARC=0 turns it off. Renders with --subframes, --transparent or another encoder use the CPU backend.'
+    };
+  } catch (err) {
+    const msg = errorMessage(err).split(/\r?\n/, 1)[0];
+    return { id: 'zero-copy', status: 'warn', summary: `Zero-copy rendering is off: ${msg}` };
+  }
 }
 
 /** Back-compatible wrapper: prints the checks and returns true when this machine can render. */

@@ -79,7 +79,7 @@ Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` before setup. I
 
 1. Downloads the pinned Electron runtime (about 160 MB, once). `npm install` does not download it, because Electron 45 has no install script.
 2. Checks Node.js, the GPU Chromium renders on (and that it is the NVIDIA GPU when there is one), Direct NVENC, NVIDIA Optical Flow and ffmpeg. Without NVENC, ffmpeg is required. With NVENC, a missing ffmpeg is only a warning. On a machine with two GPUs, the NVENC and Optical Flow checks run inside seek2mp4's own `electron.exe`: Windows picks the GPU per `.exe`, so `node.exe` may get the other one. `node.exe` needs no graphics preference.
-3. Renders a 1 s self-test end to end.
+3. Renders a 1 s self-test end to end. On Linux with the [zero-copy helper](cpu-backend.md#linux-zero-copy-on-intel-arc) built, it also renders a 4 s test page on both paths and turns zero-copy on when the picture matches and it is faster.
 4. Writes the result to `%LOCALAPPDATA%\seek2mp4\setup-<id>.json`, one file per install folder, so reinstalling the same version in place keeps it (override with `SEEK2MP4_SETUP_STATE=<path>`).
 
 `seek2mp4 setup --json` prints the same checks as JSON for AI agents; progress goes to stderr. Each check has a `status` (`ok`, `warn` or `fail`) and, when something can be fixed, a `fix`.
@@ -115,7 +115,7 @@ Up to 0.2.0, `seek2mp4 skill` ran the third-party skills CLI (`npx -y skills add
 
 - **Node.js** `>= 22.12` (required by Electron 45).
 - **OS and GPU:** the GPU backend needs Windows with a D3D11 hardware GPU; on Windows, software renderers (SwiftShader, Microsoft Basic Render) are rejected for it. Linux, containers, CI runners and Colab, or `SEEK2MP4_BACKEND=cpu`, use the [portable CPU backend](cpu-backend.md). macOS composites on Metal and copies each frame out before CPU encoding, unless `--encoder vt` finds a hardware encoder ([macOS](cpu-backend.md#macos)).
-- **Encoders:** `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync → AMD AMF → CPU `libx264`. On Windows, Direct NVENC, Direct QuickSync and Direct AMF need no ffmpeg; if the direct encoder cannot start on Intel or AMD, seek2mp4 falls back to ffmpeg (`h264_qsv`, `h264_amf`); on the CPU backend, `h264_nvenc` is used through ffmpeg when ffmpeg can reach an NVIDIA GPU. `--encoder vt` is macOS only and opt-in.
+- **Encoders:** `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync → AMD AMF → CPU `libx264`. On Windows, Direct NVENC, Direct QuickSync and Direct AMF need no ffmpeg; if the direct encoder cannot start on Intel or AMD, seek2mp4 falls back to ffmpeg (`h264_qsv`, `h264_amf`); on the CPU backend, `h264_nvenc` is used through ffmpeg when ffmpeg can reach an NVIDIA GPU. On Linux with [zero-copy](cpu-backend.md#linux-zero-copy-on-intel-arc) on, `auto` means VA-API. `--encoder vt` is macOS only and opt-in.
 - **ffmpeg** is never bundled. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put it on `PATH`.
 - **Electron** is pinned to one exact version (see `package.json`), because the offscreen `sharedTexture` API is experimental.
 

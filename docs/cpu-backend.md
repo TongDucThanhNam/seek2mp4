@@ -201,9 +201,9 @@ Each run takes about 5-10 minutes and ends with a JSON result between `BEGIN-RES
 
 Checks on another Linux machine: `node -v` must print 22.12 or newer, and `ffmpeg -hide_banner -encoders | grep nvenc` shows whether ffmpeg can reach NVENC at all.
 
-## Linux zero-copy on Intel Arc (opt-in)
+## Linux zero-copy on Intel Arc
 
-`SEEK2MP4_ARC=1` renders without reading frames back to the CPU: Chromium composites with Vulkan and paints into a dma-buf, and a small helper process encodes that buffer with VA-API.
+On a Linux machine where `setup` verified it, renders do not read frames back to the CPU: Chromium composites with Vulkan and paints into a dma-buf, and a small helper process encodes that buffer with VA-API.
 
 ```text
 Chromium (ANGLE Vulkan, X11 with DRI3), offscreen shared texture → dma-buf
@@ -215,17 +215,21 @@ Chromium (ANGLE Vulkan, X11 with DRI3), offscreen shared texture → dma-buf
 
 **Availability:** the binaries are not in the repository or the npm package yet. Build them in a checkout with `bash native/arc/build.sh` (a C compiler, `libva-dev`, `libdrm-dev`, `libvulkan-dev`; it needs this Node.js's headers). At run time it needs `libva.so.2`, `libva-drm.so.2`, `libvulkan.so.1`, a VA-API driver with H.264 encoding, and ffmpeg.
 
-**An X display with DRI3 is needed**, because Chromium's headless platform cannot allocate dma-bufs. Without a monitor, TigerVNC's server (1.14 or newer, for `-rendernode`) on a private display is enough. In the checkout, after `npm run build` and `node dist/cli.js setup`:
+**An X display with DRI3 is needed**, because Chromium's headless platform cannot allocate dma-bufs. Without a monitor, TigerVNC's server (1.14 or newer, for `-rendernode`) on a private display is enough. In the checkout, after `npm run build`:
 
 ```bash
 Xtigervnc :56 -geometry 4400x4400 -depth 24 -rfbport -1 -rfbunixpath /tmp/seek2mp4-x56.sock -SecurityTypes None -nolisten tcp -rendernode /dev/dri/renderD128 &
 for i in $(seq 50); do [ -S /tmp/.X11-unix/X56 ] && break; sleep 0.2; done
-DISPLAY=:56 SEEK2MP4_ARC=1 node dist/cli.js render page.html -o out.mp4 --width 3840 --height 2160 --fps 60 --duration 10
+export DISPLAY=:56
+node dist/cli.js setup    # checks the zero-copy path and turns it on
+node dist/cli.js render page.html -o out.mp4 --width 3840 --height 2160 --fps 60 --duration 10
 ```
 
-**What uses it:** opaque MP4 files from `render` and `render()`, with `--encoder auto` or `vaapi`. `--subframes` above 1, `--transparent`, a fractional `--fps` and other encoders stay on the CPU backend, and `render` says so in one line. So does a render whose path does not start: no display, no DRI3, no accessible render node, or a driver that cannot import or encode the first frame. Once the first progress is reported, a failure ends the render with an error instead. `createRenderer()` and the daemon always use the CPU backend; streaming still needs Direct NVENC. `--qp` sets the quality; `--preset` and `--hold-frames` have no effect.
+**When it is on:** `setup` renders a 4 s test page on both backends and turns zero-copy on only if every frame matches the CPU backend (at least 40 dB per frame and 30 dB per 64x64 block, so a lost canvas, a stale frame or wrong colours turn it off) and the render was faster. The result is kept for this display, GPU, kernel, driver, helper build and Electron version; after a change to one of them renders use the CPU backend again, without a note, until the next `setup`. `SEEK2MP4_ARC=0` turns zero-copy off. `SEEK2MP4_ARC=1` uses it whatever `setup` found, and says why when it cannot.
 
-**Workers:** one by default. On the 4K canvas scene below two workers were slower than one (14.7 s against 6.5 s, both with the shim), on the 106 s cartoon, which has heavier scripts, they were faster (103.8 s against 121.3 s); `--workers 2` is worth a try on pages that are mostly JavaScript.
+**What uses it:** opaque MP4 files from `render` and `render()`, with `--encoder auto` or `vaapi`. `--subframes` above 1, `--transparent`, a fractional `--fps` and other encoders stay on the CPU backend; so do, unless `SEEK2MP4_ARC=1` is set, `--crf`, `--preset quality`, `--hold-frames` and the `SEEK2MP4_CPU_*`, `SEEK2MP4_SHM_CAPTURE` and `SEEK2MP4_BACKEND=cpu` settings. A render that cannot start on this path (no display, no DRI3, no accessible render node, a driver that cannot import or encode the first frame) goes on with the CPU backend and says so. If the path fails later, the render starts again on the CPU backend; with `SEEK2MP4_ARC=1` it ends with an error instead. `createRenderer()` and the daemon always use the CPU backend; streaming still needs Direct NVENC. `--qp` sets the quality; `--preset` and `--hold-frames` have no effect.
+
+**Workers and segments:** one worker and 2 s segments by default. On the 4K canvas scene below two workers were slower than one (14.7 s against 6.5 s, both with the shim), on the 106 s cartoon, which has heavier scripts, they were faster (103.8 s against 121.3 s); `--workers 2` is worth a try on pages that are mostly JavaScript.
 
 **Measured** on one machine: Arc A380 6 GB, Core i7-4790 (4 cores), 16 GB, a board without Resizable BAR, Ubuntu 26.04, kernel 7.0 (i915), Mesa 26.2.4. Wall clock including start-up, median of 3, default options; the CPU backend picked `h264_qsv`.
 
@@ -238,6 +242,8 @@ DISPLAY=:56 SEEK2MP4_ARC=1 node dist/cli.js render page.html -o out.mp4 --width 
 | A canvas cartoon with audio, 2160x3840, 106 s, `--qp 20` | 251.9 s | 123.2 s | 121.3 s |
 
 **The picture.** Against the CPU backend (libx264, CRF 4), 900 frames of each page at 1920x1080: lowest frame 45.75 dB on `webgl`, 45.71 dB on `effects`, 42.57 dB on `motion-dom`; lowest 64x64 block 29.19, 37.57 and 35.25 dB (the one under 30 dB is anti-aliasing along triangle edges, SwiftShader against the GPU). Ten runs of each page with 1 and with 2 workers gave the same values. Compare only renders with the same `--segment-seconds`: text in moving layers can sit up to a pixel higher or lower depending on where its segment starts. `webgl` gave the same file in all 20 runs; `effects` and `motion-dom` did not, but two runs differ by little (lowest frame 53 dB, lowest block 49 dB).
+
+**The desktop behind `DISPLAY`:** `system-ui` text uses the font of headless Chromium, and the desktop's dark mode and "reduce motion" settings do not reach the page.
 
 **Boards without Resizable BAR, at 4K.** The kernel may place Chromium's capture buffers in system memory, and the video engine then reads 33 MB per frame over PCIe. `bash native/arc/build.sh shim` also builds `native/arc/gbmtile.so`, which asks for them in VRAM only (i915 driver). It is only in the repository, not in the npm package, and it is never loaded by itself: add `LD_PRELOAD=/path/to/native/arc/gbmtile.so` to the render command. At 1080p it made no difference, and on the cartoon little.
 
@@ -258,7 +264,7 @@ DISPLAY=:56 SEEK2MP4_ARC=1 node dist/cli.js render page.html -o out.mp4 --width 
 
 ## Determinism
 
-Output with `libx264` is byte-identical across runs and across worker counts on the same machine, as on the GPU path (opt-in hardware encoders such as `--encoder vaapi` and `--encoder vt` can vary across drivers or runs; keep `--encoder auto` or `--encoder x264` if you need strict byte-level determinism, and `--encoder x264` with `SEEK2MP4_ARC=1`). Across different CPUs, Chromium's software rasterizer can pick different SIMD code paths, so anti-aliased edges may differ by a grey level between machines.
+Output with `libx264` is byte-identical across runs and across worker counts on the same machine, as on the GPU path (opt-in hardware encoders such as `--encoder vaapi` and `--encoder vt` can vary across drivers or runs; keep `--encoder auto` or `--encoder x264` if you need strict byte-level determinism, and `--encoder x264` where zero-copy is on). Across different CPUs, Chromium's software rasterizer can pick different SIMD code paths, so anti-aliased edges may differ by a grey level between machines.
 
 ## Environment variables
 
@@ -271,7 +277,7 @@ Output with `libx264` is byte-identical across runs and across worker counts on 
 | `SEEK2MP4_MAC_PIPE=0` | macOS: feed ffmpeg through Node's stdin stream instead of a pipe |
 | `SEEK2MP4_CPU_WEBGL=nvidia\|mesa\|gpu\|swiftshader` | Linux with an NVIDIA or Mesa driver: run WebGL on the GPU for every page, or never ([GPU WebGL on Linux](#gpu-webgl-on-linux-nvidia-and-intelamd-mesa)) |
 | `SEEK2MP4_VAAPI_DEVICE=<path>` | Linux VA-API render node override (default: `/dev/dri/renderD128`) |
-| `SEEK2MP4_ARC=1` | Linux x64: hand Chromium's frames to the VA-API encoder without reading them back to the CPU ([zero-copy on Intel Arc](#linux-zero-copy-on-intel-arc-opt-in)) |
+| `SEEK2MP4_ARC=0\|1` | Linux x64: never use [zero-copy on Intel Arc](#linux-zero-copy-on-intel-arc), or use it without the check by `setup`. Default: when `setup` verified it |
 
 ## How it works
 

@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -96,8 +97,14 @@ export const ARC_ARGS: string[] = [
   '--enable-gpu-rasterization',
   '--enable-accelerated-2d-canvas',
   '--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan',
-  '--disable-features=StatefulMemoryPressure'
+  '--disable-features=StatefulMemoryPressure',
+  // What a page sees must not depend on the desktop behind DISPLAY: its font for system-ui and its 'reduce motion' setting are the ones of headless Chromium.
+  '--system-font-family=sans',
+  '--force-prefers-no-reduced-motion'
 ];
+
+/** Settings of the CPU backend: whoever sets one wants that backend. */
+const CPU_BACKEND_ENV_VARS = ['SEEK2MP4_CPU_WEBGL', 'SEEK2MP4_CPU_WASM', 'SEEK2MP4_SHM_CAPTURE'] as const;
 
 export interface ArcPlan {
   /** Render node that composites and encodes, or null when the CPU backend renders. */
@@ -105,34 +112,125 @@ export interface ArcPlan {
   reason: string;
 }
 
+/** True when both native/arc helpers (arcenc and dmabuf.node) exist; a change means run setup again. */
+export function arcBuilt(helperDir: string = path.join(packageRoot(), 'native', 'arc')): boolean {
+  return fs.existsSync(path.join(helperDir, 'arcenc')) && fs.existsSync(path.join(helperDir, 'dmabuf.node'));
+}
+
 /**
- * Whether a render takes the zero-copy path, or why not; null unless SEEK2MP4_ARC=1 on Linux. This only looks at
- * what is cheap to check: a display without DRI3 or a driver that refuses the frames shows up when
- * the render starts, and render() then falls back to the CPU backend too.
+ * Whether a render takes the zero-copy path, or why not.
+ * SEEK2MP4_ARC=0 disables it; SEEK2MP4_ARC=1 tries it and returns a reason when it cannot;
+ * otherwise (automatic) it is used only when setup verified this device and the CPU backend was not explicitly chosen.
  */
 export function arcPlan(
-  job: { oneShot?: boolean; fps: number; subframes: number; transparent: boolean; encoder: string },
+  job: { oneShot?: boolean; fps: number; subframes: number; transparent: boolean; encoder: string; cpuOnly?: boolean },
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-  helperDir: string = path.join(packageRoot(), 'native', 'arc')
+  helperDir: string = path.join(packageRoot(), 'native', 'arc'),
+  isVerified: (device: string) => boolean = () => false
 ): ArcPlan | null {
-  if (platform !== 'linux' || env.SEEK2MP4_ARC !== '1') return null;
-  if (!job.oneShot) return { device: null, reason: 'only render() to an MP4 file uses it' };
-  if (job.transparent) return { device: null, reason: 'it has no alpha output' };
-  if (job.subframes > 1) return { device: null, reason: 'it has no motion blur' };
-  if (!Number.isInteger(job.fps)) return { device: null, reason: 'it needs a whole number of frames per second' };
+  if (platform !== 'linux') return null;
+  const mode = env.SEEK2MP4_ARC;
+  if (mode === '0') return null;
+  const asked = mode === '1';
+  if (!asked && (job.cpuOnly || String(env.SEEK2MP4_BACKEND || '').trim().toLowerCase() === 'cpu' || CPU_BACKEND_ENV_VARS.some((k) => Boolean(env[k])))) return null;
+  if (!job.oneShot) return asked ? { device: null, reason: 'only render() to an MP4 file uses it' } : null;
+  if (job.transparent) return asked ? { device: null, reason: 'it has no alpha output' } : null;
+  if (job.subframes > 1) return asked ? { device: null, reason: 'it has no motion blur' } : null;
+  if (!Number.isInteger(job.fps)) return asked ? { device: null, reason: 'it needs a whole number of frames per second' } : null;
   if (job.encoder !== 'auto' && job.encoder !== 'vaapi') {
-    return { device: null, reason: `--encoder ${job.encoder} was asked for` };
+    return asked ? { device: null, reason: `--encoder ${job.encoder} was asked for` } : null;
   }
-  if (arch !== 'x64') return { device: null, reason: 'it needs Linux x64' };
-  if (!fs.existsSync(path.join(helperDir, 'arcenc')) || !fs.existsSync(path.join(helperDir, 'dmabuf.node'))) {
-    return { device: null, reason: 'native/arc is not built (bash native/arc/build.sh)' };
+  if (arch !== 'x64') return asked ? { device: null, reason: 'it needs Linux x64' } : null;
+  if (!arcBuilt(helperDir)) {
+    return asked ? { device: null, reason: 'native/arc is not built (bash native/arc/build.sh)' } : null;
   }
-  if (!env.DISPLAY) return { device: null, reason: 'it needs an X display with DRI3 (DISPLAY is not set)' };
+  if (!env.DISPLAY) return asked ? { device: null, reason: 'it needs an X display with DRI3 (DISPLAY is not set)' } : null;
   const device = findVaapiDevice(env, platform);
-  if (!device) return { device: null, reason: 'no VA-API render node is accessible' };
+  if (!device) return asked ? { device: null, reason: 'no VA-API render node is accessible' } : null;
+  if (!asked && !isVerified(device)) return null;
   return { device, reason: '' };
+}
+
+function readTrimmed(filePath: string): string {
+  try {
+    return fs.readFileSync(filePath, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function sha256Prefix(filePath: string): string {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+/** Environment fingerprint (GPU, kernel, DISPLAY, Electron, VA-API/Vulkan drivers, helper binaries); a change means run setup again. */
+export function arcKey(
+  device: string,
+  env: NodeJS.ProcessEnv = process.env,
+  helperDir: string = path.join(packageRoot(), 'native', 'arc'),
+  sysRoot: string = '/sys'
+): string {
+  let realDevice = device;
+  let rdev = 0;
+  try {
+    realDevice = fs.realpathSync(device);
+    rdev = fs.statSync(realDevice).rdev;
+  } catch {
+    return '';
+  }
+  const major = (rdev >> 8) & 0xfff;
+  const minor = (rdev & 0xff) | ((rdev >> 12) & 0xfff00);
+  const drmDir = path.join(sysRoot, 'dev', 'char', `${major}:${minor}`, 'device');
+  const vendor = readTrimmed(path.join(drmDir, 'vendor'));
+  const deviceId = readTrimmed(path.join(drmDir, 'device'));
+  if (!vendor || !deviceId) return '';
+  const libvaDirs = String(env.LIBVA_DRIVERS_PATH || '').split(':').filter(Boolean);
+  const vaDrivers = ['iHD_drv_video.so', 'i965_drv_video.so', 'radeonsi_drv_video.so'];
+  const mesaFiles = ['dri/iHD_drv_video.so', 'dri/i965_drv_video.so', 'dri/radeonsi_drv_video.so', 'libvulkan_intel.so', 'libvulkan_radeon.so'];
+  const candidates: string[] = [];
+  for (const dir of libvaDirs) {
+    for (const name of vaDrivers) candidates.push(path.join(dir, name));
+  }
+  for (const dir of MESA_LIB_DIRS) {
+    for (const name of mesaFiles) candidates.push(path.join(dir, name));
+  }
+  const seen = new Set<string>();
+  const libs: [string, number, number][] = [];
+  for (const p of candidates) {
+    try {
+      const real = fs.realpathSync(p);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      const st = fs.statSync(real);
+      libs.push([real, st.size, Math.floor(st.mtimeMs)]);
+    } catch {}
+  }
+  return JSON.stringify([
+    realDevice,
+    vendor,
+    deviceId,
+    os.release(),
+    electronRuntimeStatus().version,
+    env.ELECTRON_OVERRIDE_DIST_PATH || '',
+    env.DISPLAY || '',
+    env.LIBVA_DRIVER_NAME || '',
+    env.LIBVA_DRIVERS_PATH || '',
+    env.VK_DRIVER_FILES || '',
+    env.VK_ICD_FILENAMES || '',
+    env.DRI_PRIME || '',
+    env.LD_LIBRARY_PATH || '',
+    env.LD_PRELOAD || '',
+    env.SEEK2MP4_CHROMIUM_ARGS || '',
+    sha256Prefix(path.join(helperDir, 'arcenc')),
+    sha256Prefix(path.join(helperDir, 'dmabuf.node')),
+    libs
+  ]);
 }
 
 export function macGpuCapture(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {

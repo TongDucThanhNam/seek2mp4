@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { defaultQpFor } from './qp.js';
-import { isCpuWebglVerified, readCachedEncoderProbe, readValidatedSetupGpuCaps } from './setup.js';
+import { isArcVerified, isCpuWebglVerified, readCachedEncoderProbe, readValidatedSetupGpuCaps } from './setup.js';
 import {
   computePoolTelemetry,
   formatPoolTelemetryLines,
@@ -31,6 +31,7 @@ import {
   type LinuxGpuWebglPlan,
   type NvidiaWebglPlan,
   ARC_ARGS,
+  arcKey,
   arcPlan,
   DITHER_SEED,
   electronDir,
@@ -2306,8 +2307,10 @@ function resolveRuntimeConfig(opts: {
   estimatedFrames?: number;
   durationSec?: number;
   liveGpuProbe?: boolean;
-  /** The caller can use the Linux zero-copy path (arcPlan); 'failed': it did not start, so do not try again. */
-  arc?: boolean | 'failed';
+  holdFrames?: boolean;
+  arcDevice?: string;
+  /** The caller can use the Linux zero-copy path (arcPlan); 'failed': it did not start, so do not try again; 'off' | 'only': internal setup overrides. */
+  arc?: boolean | 'failed' | 'off' | 'only';
 }) {
   const transparent = Boolean(opts.transparent);
   const defaultBackend = resolveBackend();
@@ -2340,12 +2343,25 @@ function resolveRuntimeConfig(opts: {
   }
 
   let encChoice = opts.encoder ?? 'auto';
-  const plan = opts.arc === 'failed'
+  const cpuOnly = opts.crf !== undefined || Boolean(opts.holdFrames) || opts.preset === 'quality';
+  const arcEnv = opts.arc === 'only' ? { ...process.env, SEEK2MP4_ARC: '1' } : process.env;
+  const plan = opts.arc === 'failed' || opts.arc === 'off'
     ? null
-    : arcPlan({ oneShot: opts.arc, fps: opts.fps, subframes, transparent, encoder: encChoice });
+    : arcPlan(
+        { oneShot: Boolean(opts.arc), fps: opts.fps, subframes, transparent, encoder: encChoice, cpuOnly },
+        arcEnv,
+        process.platform,
+        process.arch,
+        undefined,
+        (device) => isArcVerified(arcKey(device))
+      );
   if (plan && !plan.device) {
+    if (opts.arc === 'only') {
+      throw new Error('Arc zero-copy: ' + plan.reason);
+    }
     process.stderr.write(`seek2mp4: SEEK2MP4_ARC=1 is ignored for this render: ${plan.reason}. Using the CPU backend.\n`);
   }
+  if (opts.arcDevice && plan?.device !== opts.arcDevice) throw new Error('Arc zero-copy: the GPU changed during the check');
   const arc = plan?.device ? { device: plan.device } : null;
   const ensureFfmpeg = () => {
     if (!ffmpegBin) ffmpegBin = resolveFfmpeg(opts.ffmpegPath);
@@ -2550,12 +2566,36 @@ function assertBackendSupports(opts: { atlas?: boolean; blurMode?: BlurMode }): 
 
 /**
  * Why the zero-copy path could not start (no DRI3, no X server, a Vulkan driver that crashes Chromium's GPU
- * process, a VA-API driver that refuses the size or the frames), or null for errors of the page itself, which
- * the CPU backend would only repeat. Failures after the first frame are not looked at here: they stay errors.
+ * process, a VA-API driver that refuses the size or the frames), or, when `started` is true (automatic mode),
+ * why the zero-copy path itself failed mid-render; returns null for errors of the page itself, which the CPU
+ * backend would only repeat.
  */
-export function arcStartError(err: unknown): string | null {
+export function arcStartError(err: unknown, started = false): string | null {
   const line = (err instanceof Error ? err.message : String(err)).split(/\r?\n/, 1)[0];
-  return /Arc zero-copy: |^Worker \d+ (?:exited unexpectedly|failed to start)|stalled: the page produced no frame|stream stalled waiting for subframe 1\/|^Chromium's GPU process died/.test(line) ? line : null;
+  const re = started
+    ? /^(?:seek2mp4 )?(?:Arc zero-copy: |Worker \d+ exited unexpectedly|stream stalled waiting for subframe |source renderer crashed|Chromium's GPU process died|Render frame was disposed)|^seek2mp4 accumulator __beginSegment failed: Arc zero-copy: |^Chromium lost the (?:WebGL|2D) context of a canvas|^seek2mp4 .*(?:stalled: the page produced no frame|shared texture)/
+    : /^(?:seek2mp4 )?(?:Arc zero-copy: |Worker \d+ (?:exited unexpectedly|failed to start)|stream stalled waiting for subframe 1\/|source renderer crashed|Chromium's GPU process died|Render frame was disposed)|^seek2mp4 accumulator __beginSegment failed: Arc zero-copy: |^Chromium lost the (?:WebGL|2D) context of a canvas|^seek2mp4 .*stalled: the page produced no frame/;
+  return re.test(line) ? line : null;
+}
+
+/** @internal setup's own renders. 'off': CPU backend. 'only': the zero-copy path or an error, no fallback. */
+export interface InternalRenderOptions extends RenderOptions {
+  arc?: 'off' | 'only';
+  /** With 'only': the render node that must be used. */
+  arcDevice?: string;
+}
+
+/** Passes on only progress that goes forward. */
+export function monotonicProgress(
+  onProgress?: (done: number, total: number) => void
+): ((done: number, total: number) => void) | undefined {
+  if (!onProgress) return undefined;
+  let best = -1;
+  return (done: number, total: number) => {
+    if (done <= best) return;
+    best = done;
+    onProgress(done, total);
+  };
 }
 
 export async function render(options: RenderOptions): Promise<RenderResult> {
@@ -2620,6 +2660,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     page: { url, seekMode: seekWire, width: options.width, height: options.height, fps: options.fps }
   });
   let arcFailed = false;
+  const reportProgress = monotonicProgress(options.onProgress); // a second attempt starts again at frame 0
   let liveGpuProbe = false;
   for (let attempt = 0; attempt < 4; attempt++) {
     const rc = resolveRuntimeConfig({
@@ -2629,12 +2670,15 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       estimatedFrames: totalFramesEst,
       durationSec: options.duration,
       liveGpuProbe,
-      arc: arcFailed ? 'failed' : true
+      holdFrames: options.holdFrames,
+      arcDevice: (options as InternalRenderOptions).arcDevice,
+      arc: arcFailed ? 'failed' : ((options as InternalRenderOptions).arc ?? true)
     });
     if (format === 'webm') assertWebmEncoders(rc.ffmpegBin, options.audio);
     const useDirect = !transparent && shouldUseDirectStream(rc.encoder, rc.gpuCaps);
+    // Zero-copy: 2 s as on the GPU backend. Short segments spread CPU work over many workers; here each one only costs.
     const segmentSecondsOpt = options.segmentSeconds
-      ?? (rc.backend === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
+      ?? (rc.backend === 'cpu' && !rc.arc ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
     const segmentSeconds = resolveSegmentSeconds(segmentSecondsOpt, options.duration, rc.requestedWorkers);
     const useMemoryMux = !transparent && shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
     const streamSegments = !transparent && !rc.arc && shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
@@ -2680,6 +2724,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
         : null;
 
       const verifyCachedGpu = rc.usedCachedGpuCaps && rc.backend === 'gpu' && String(process.env.SEEK2MP4_BACKEND || '').toLowerCase() !== 'webgl';
+      const internalArc = (options as InternalRenderOptions).arc;
       let arcStarted = false;
       let poolResult: Awaited<ReturnType<typeof runWorkerPool>>;
       try {
@@ -2691,7 +2736,8 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           blurMode: rc.blurMode, shutter: rc.shutter, encoder: rc.encoder, preset: rc.preset, qp: rc.qp,
           ditherSeed: DITHER_SEED,
           chromiumArgs: rc.arc ? ARC_ARGS : chromiumArgsFor(options, rc.backend),
-          childEnv: rc.arc ? { SEEK2MP4_VAAPI_DEVICE: rc.arc.device } : workerEnv(options, rc),
+          // After a zero-copy failure the X server may be gone. SwiftShader then has no WebGL while DISPLAY still names it.
+          childEnv: rc.arc ? { SEEK2MP4_VAAPI_DEVICE: rc.arc.device } : arcFailed ? { ...workerEnv(options, rc), DISPLAY: '' } : workerEnv(options, rc),
           workers: effectiveWorkers,
           maxWorkers: options.workers !== undefined || options.atlas ? effectiveWorkers : Math.min(rc.maxWorkers, segments.length),
           tmpDir, segments, directStream, deferShutdown: Boolean(directStream || wantDetach),
@@ -2701,17 +2747,25 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
           onProgress: rc.arc
             ? (done: number, total: number) => {
                 arcStarted = true;
-                options.onProgress?.(done, total);
+                reportProgress?.(done, total);
               }
-            : options.onProgress,
+            : reportProgress,
           signal: options.signal
         });
       } catch (err) {
         writer?.abort();
         if (directStream) { try { fs.unlinkSync(outPath); } catch {} }
-        const arcError = rc.arc && !arcStarted && !options.signal?.aborted ? arcStartError(err) : null;
+        const automatic = process.env.SEEK2MP4_ARC !== '1';
+        const arcError = rc.arc && internalArc !== 'only' && !options.signal?.aborted && (!arcStarted || automatic)
+          ? arcStartError(err, arcStarted)
+          : null;
         if (arcError) {
-          process.stderr.write(`seek2mp4: the zero-copy path did not start (${arcError}). Using the CPU backend.\n`);
+          if (arcStarted) {
+            process.stderr.write(`seek2mp4: the zero-copy path failed (${arcError}). Rendering again on the CPU backend. Run setup again to check it.\n`);
+          } else {
+            const hint = automatic ? ' Run setup again to check it.' : '';
+            process.stderr.write(`seek2mp4: the zero-copy path did not start (${arcError}). Using the CPU backend.${hint}\n`);
+          }
           arcFailed = true;
           continue;
         }
