@@ -12,6 +12,11 @@ on:
     branches: [main]
     paths: [package.json, package-lock.json, CHANGELOG.md, .github/workflows/release.yml]
   workflow_dispatch:
+    inputs:
+      without_macos:
+        description: Publish without the macOS tests (urgent fix, and GitHub has no Mac free)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -44,15 +49,23 @@ jobs:
     with:
       release: true
 
-  # macos-retry.yml starts it again when GitHub has no Mac free, so a release can take an hour longer.
+  # Passes at once when this code has passed on macOS already (scripts/ci-macos-passed.mjs). Otherwise it
+  # needs a Mac, and macos-retry.yml starts it again when GitHub has none free: up to an hour longer.
   test-macos:
     needs: plan
-    if: needs.plan.outputs.publish == 'true'
+    if: needs.plan.outputs.publish == 'true' && !inputs.without_macos
     uses: ./.github/workflows/macos.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      release: true
 
   publish:
     needs: [plan, test, test-macos]
-    if: needs.plan.outputs.publish == 'true'
+    if: >-
+      !cancelled() && needs.plan.outputs.publish == 'true' && needs.test.result == 'success' &&
+      (needs.test-macos.result == 'success' || (inputs.without_macos && needs.test-macos.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

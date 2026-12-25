@@ -16,9 +16,15 @@ on:
       - '.github/workflows/macos.yml'
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release:
+        description: Called by the Release workflow
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  actions: read # to look up earlier runs
 
 concurrency:
   group: macos-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -26,20 +32,22 @@ concurrency:
 
 jobs:
   changed:
+    # A nightly run or a release does not wait for a Mac when this code has passed on one already.
     name: Is there anything new since the last pass?
-    if: github.event_name == 'schedule'
+    if: github.event_name == 'schedule' || inputs.release
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       passed: ${{ steps.look.outputs.passed }}
     steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
       - id: look
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/macos.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '[.workflow_runs[] | select(.event != "pull_request")] | length')
-          echo "This commit has passed on macOS $n times."
-          if [ "$n" -gt 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; fi
+        run: node scripts/ci-macos-passed.mjs
 
   test:
     name: Test (macOS arm64, Node 22)

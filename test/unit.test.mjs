@@ -11,6 +11,7 @@ import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/ca
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
+import { filesThatMatter } from '../scripts/ci-macos-passed.mjs';
 import { createSharedSchedule, decideAdaptiveWorkerAction, orderPendingSegments, pickVtSegmentIndex, planCoopStealBatch, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -2794,5 +2795,28 @@ describe('scripts/test.mjs and test/parts.mjs', () => {
     for (const f of fs.readdirSync(path.join(root, 'test')).filter((n) => n.endsWith('.test.mjs'))) {
       assert.doesNotMatch(fs.readFileSync(path.join(root, 'test', f), 'utf8'), /^import .* from 'node:test'/m, f);
     }
+  });
+});
+
+describe('scripts/ci-macos-passed.mjs', () => {
+  const file = (filename, patch, more = {}) => ({ filename, patch, ...more });
+  const bump = '@@ -1,6 +1,6 @@\n {\n-  "version": "0.2.9",\n+  "version": "0.2.10",\n   "type": "module",';
+
+  it('lets a release commit pass without a Mac', () => {
+    assert.deepEqual(filesThatMatter([
+      file('package.json', bump), file('package-lock.json', `${bump}\n-      "version": "0.2.9",\n+      "version": "0.2.10",`),
+      file('CHANGELOG.md', '+x'), file('docs/pages.md', '+x'), file('.github/workflows/release.yml', '+x')
+    ]), []);
+  });
+
+  it('asks for the tests after any other change, and when in doubt', () => {
+    const changes = [
+      file('electron/worker.cjs', '+x'), file('test/unit.test.mjs', '+x'), file('examples/README.md', '+x'),
+      file('package.json', '-    "electron": "45.0.0"\n+    "electron": "45.8.2"'),
+      file('package-lock.json', `${bump}\n-      "version": "45.0.0",\n+      "version": "45.8.2",\n-      "version": "1.0.0",\n+      "version": "1.0.1",`),
+      file('package.json'), // no patch: GitHub leaves out large ones
+      file('docs/moved.cjs', '', { previous_filename: 'electron/moved.cjs' })
+    ];
+    for (const f of changes) assert.deepEqual(filesThatMatter([f]), [f.filename]);
   });
 });

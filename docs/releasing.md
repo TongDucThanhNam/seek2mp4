@@ -29,11 +29,20 @@ A version with a pre-release suffix (`0.3.0-beta.1`) is published under the npm 
 | --- | --- | --- |
 | `plan` | `release-check.mjs plan`: reads the registry and the tags on origin | The version is already on npm (nothing to publish); or tag `v<version>` exists on another commit |
 | `test` | The CI workflow: Ubuntu 24.04, Node 22.12.0 (the `engines` minimum) and current 22, ffmpeg from apt, `setup`, the whole test suite in three parts. The push itself does not start CI a second time | Any test fails. Windows GPU tests skip on Linux with a reason |
-| `test-macos` | The macOS workflow: the whole suite on Apple Silicon | Any test fails, or GitHub has no Mac free. In that case the **macOS retry** workflow starts the job again up to three times; after that, use **Re-run failed jobs** |
+| `test-macos` | The macOS workflow: the whole suite on Apple Silicon. Passes at once when this code has passed there already, that is when only documentation, workflows and the version number have changed since | Any test fails, or GitHub has no Mac free. In that case the **macOS retry** workflow starts the job again up to three times; after that, use **Re-run failed jobs** |
 | `publish` | `release-check.mjs verify`, then `npm publish --provenance` | Version, lockfile or CHANGELOG disagree; `package.json` has an `os`/`cpu` restriction; the tarball misses a runtime file or ships `src/`, `test/`, `docs/` or secret-shaped files; the tarball, installed into an empty project, fails `--version`, `setup --json` or a 1 s render (checked with ffprobe: h264, 540x960, 30 frames) |
 | `github-release` | Creates tag `v<version>` on the published commit and the GitHub release from the CHANGELOG section | — |
 
 Each run decides publishing and tagging separately. If a run publishes but fails before tagging, the next run (push or **Run workflow**) sees the version on npm without a tag and tags the commit npm recorded as `gitHead`.
+
+## Releasing faster
+
+Linux needs about 3 minutes. What can take long is waiting for a Mac.
+
+- **Before the release:** after the last code change is on `main`, open **Actions**, **macOS**, **Run workflow**. Once it has passed, the release commit does not need a Mac. The nightly run does the same.
+- **Urgent fix, and no Mac free:** cancel the waiting run, then open **Actions**, **Release**, **Run workflow** and tick **Publish without the macOS tests**. All other checks still apply. macOS does find mistakes that Linux does not (6 CI runs between 19 and 24 December 2026 failed there with a real error or different bytes), so look at the next nightly run.
+
+The **Known vulnerabilities** workflow runs `npm audit` every night and when a dependency changes. It does not hold back a release.
 
 ## One-time setup: npm trusted publishing
 
