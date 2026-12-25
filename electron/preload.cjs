@@ -387,6 +387,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     return;
   }
 
+  if (mediaSeek) mediaSeek.segmentStarted();
   let targetCount = times.length;
   // Not 0 when the worker loaded the page again after a lost frame: the engine holds the frames before it.
   const startIdx = Math.max(0, Number(segCfg.startIdx) || 0);
@@ -493,8 +494,9 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     });
   };
 
+  // idx -1: no frame, so the engine ignores what is painted.
   const setMarker = (idx) => {
-    let raw = ((ctrl.epoch & 0xf) << 20) | ((idx + 1) & 0xfffff);
+    let raw = idx < 0 ? 0 : ((ctrl.epoch & 0xf) << 20) | ((idx + 1) & 0xfffff);
     if (idx === testLoseFrame) { testLoseFrame = -1; raw = 0; }
     const rgb = (v) => 'rgb(' + (v & 255) + ',' + ((v >> 8) & 255) + ',' + ((v >> 16) & 255) + ')';
     window.__mk.style.background = rgb(raw);
@@ -504,6 +506,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   const commitPaint = (idx) => {
     mustPaint = false;
+    markerHidden = false;
     if (flushCompositeTransforms) flushCompositeTransforms();
     if (keepMarkerOnTop && keepMarkerOnTop(sharedFrames)) sharedFrames = false;
     setMarker(idx);
@@ -532,8 +535,21 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
 
   const isHold = (idx, val) => val === false && canReuseFrame && !mustPaint && idx > 0;
 
+  // An async window.seek(t) may change part of the page now and the rest later, and Chromium may draw it
+  // in between. The marker still names the frame before, so if that frame was not drawn yet, the half-made
+  // picture would be taken for it (macOS CI: 6 of 620 renders). Without a marker it is ignored, and the
+  // engine asks for the frame it misses. Shared-memory capture has read that frame by now (awaitRead).
+  let markerHidden = false;
+  const hideMarker = () => {
+    if (sharedFrames || ctrl.inFlight.length === 0 || !hideHalfSeeks) return;
+    markerHidden = true;
+    setMarker(-1);
+  };
+
   const finishSeek = (idx, fromRaf, resVal) => {
     if (isHold(idx, resVal)) {
+      if (markerHidden) setMarker(idx - 1); // the page still shows that frame
+      markerHidden = false;
       if (ctrl.inFlight.length === 0) {
         sendReuse(idx);
       } else {
@@ -581,6 +597,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
       pendingSeek = { idx, startedAt: a };
       const wasFirstAsync = !seenAsyncSeek;
       seenAsyncSeek = true;
+      hideMarker();
       if (sameRafTurn && wasFirstAsync) {
         queueMicrotask(() => { sameRafTurn = false; });
       }
@@ -834,6 +851,11 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
         if (sync) {
           nextIdx++;
           lastProgress = now;
+          if (nextIdx - 1 === testOvertakeFrame && !sharedFrames && nextIdx < targetCount) {
+            testOvertakeFrame = -1;
+            if (!paintIdx(nextIdx, inRaf)) return;
+            nextIdx++;
+          }
           if (canReuseFrame && !inRaf && !isBusy() && !lastWasReuse) ensureRaf();
         }
       } catch (err) {
@@ -888,6 +910,11 @@ let flushCompositeTransforms = null;
 // subframe <idx> of a segment without its marker once, as if Chromium had dropped it.
 let testLoseFrame = -1;
 let pageLoadId = 0; // from 'seek2mp4-page-config'
+// SEEK2MP4_TEST_OVERTAKE_FRAME=<idx> (tests only) seeks the subframe after <idx> before Chromium could
+// draw <idx>, as happens on a loaded machine.
+let testOvertakeFrame = -1;
+// SEEK2MP4_HIDE_HALF_SEEKS=0 keeps the marker during an async window.seek, for A/B runs.
+const hideHalfSeeks = typeof process === 'undefined' || process.env.SEEK2MP4_HIDE_HALF_SEEKS !== '0';
 // SEEK2MP4_TEST_SLOW_SEEK=<t seconds>:<ms> (tests only) delays the seek of the frame at time t by
 // ms of real time, so Blink runs rendering updates between that frame and the previous one.
 let testSlowSeek = null;
@@ -1005,6 +1032,9 @@ if (typeof window !== 'undefined') {
       }
       if (window === window.top && pageCfg && typeof pageCfg === 'object' && pageCfg.testLoseFrame) {
         testLoseFrame = Number(pageCfg.testLoseFrame);
+      }
+      if (window === window.top && pageCfg && typeof pageCfg === 'object' && pageCfg.testOvertakeFrame) {
+        testOvertakeFrame = Number(pageCfg.testOvertakeFrame);
       }
     } catch {}
   }

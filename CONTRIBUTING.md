@@ -24,12 +24,15 @@ npm ci
 npm run build
 node dist/cli.js setup        # downloads Electron and runs the self-test
 node bench/ai-pages/setup.mjs # once: pinned libraries that one render test needs
-npm test                      # builds, then runs test/*.test.mjs
+npm test                      # builds, then runs test/*.test.mjs (scripts/test.mjs)
 ```
 
-- Tests that need NVENC, NVIDIA optical flow or D3D11 skip themselves on other machines and say why. CI runs the suite on Ubuntu with Node.js 22.12.0 and the latest Node.js 22, and on macOS arm64, on every push and pull request.
+- Tests that need NVENC, NVIDIA optical flow or D3D11 skip themselves on other machines and say why. CI runs the suite on Ubuntu, split over three machines: on pull requests with the latest Node.js 22, on `main` with 22.12.0 too. A change to documentation only does not run it.
+- macOS arm64 runs every night, before a release and for changes to macOS files, because GitHub often has no Mac free. If your change can matter there, start the **macOS** workflow on your branch, or ask for it.
+- In a test file, import `describe` and `it` from `./parts.mjs`, and write a test that measures time with `timed(` instead of `it(`: it then runs alone, after the others.
 - If you change the GPU path (D3D11, NVENC, NVOF), please run `npm test` on a Windows machine with an NVIDIA GPU and say so in the pull request: CI has no GPU.
-- Determinism is a feature. If your change can alter output bytes, check that two runs, and runs with different `--workers`, still give the same file (`sha256sum`), and mention it.
+- Repeatable output is a feature: two runs, and runs with different `--workers`, normally give the same file. If your change can alter output bytes, run `SEEK2MP4_TEST_SAME_BYTES=1 npm test`, which asks for the same bytes everywhere, and mention the result.
+- To compare two renders in a test, use `assertSamePicture` from `./same-picture.mjs`, not a hash. It accepts other bytes when no frame differs visibly, and fails on a late frame, a missing one, a visible difference or other sound.
 - Performance claims need numbers: the command, the machine and the wall time before and after, ideally the median of 3 runs. `npx seek2mp4 bench` and `--stats` help.
 
 ## Pull requests

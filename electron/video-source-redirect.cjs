@@ -47,6 +47,10 @@ function installVideoSourceRedirect(win, opts = {}) {
     resolveVideoFrame: null,
     trackVideo: null,
     getTrackedVideos: null,
+    // Set by media-seek.cjs: told when a <video> gets another file.
+    onSourceChange: null,
+    // <video> -> the time the page's code sent it to, since the seek of the current frame began.
+    askedTimes: new WeakMap(),
     hasManaged: () => state.managedCount > 0,
     getTrackedVersion: () => state.trackedVersion,
     markCanvasContextUsed: () => { canvasContextUsed = true; },
@@ -147,7 +151,10 @@ function installVideoSourceRedirect(win, opts = {}) {
         MediaProto[m] = function () {
           if (isVideoEl(this)) {
             trackVideo(this);
-            if (m === 'load') state.trackedVersion++;
+            if (m === 'load') {
+              state.trackedVersion++;
+              if (state.onSourceChange) state.onSourceChange(this);
+            }
           }
           return origM.apply(this, arguments);
         };
@@ -161,11 +168,25 @@ function installVideoSourceRedirect(win, opts = {}) {
         enumerable: srcDesc.enumerable,
         get: srcDesc.get,
         set(val) {
+          origSet.call(this, val);
           if (isVideoEl(this)) {
             trackVideo(this);
             state.trackedVersion++;
+            if (state.onSourceChange) state.onSourceChange(this);
+            state.askedTimes.delete(this); // that was in the file before
           }
-          return origSet.call(this, val);
+        }
+      });
+    }
+    const timeDesc = Object.getOwnPropertyDescriptor(MediaProto, 'currentTime');
+    if (timeDesc && typeof timeDesc.set === 'function' && timeDesc.configurable) {
+      Object.defineProperty(MediaProto, 'currentTime', {
+        configurable: true,
+        enumerable: timeDesc.enumerable,
+        get: timeDesc.get,
+        set(val) {
+          timeDesc.set.call(this, val);
+          if (isVideoEl(this)) state.askedTimes.set(this, Number(val) || 0);
         }
       });
     }

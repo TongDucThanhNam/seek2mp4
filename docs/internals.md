@@ -42,9 +42,10 @@ The source MP4's `moov` is parsed with positioned reads, without reading the who
 
 ## Native video decoding (NVDEC)
 
-On eligible local `<video>` pages, `IMFSourceReader` (DXVA/NVDEC) decodes H.264/HEVC straight into VRAM NV12 on the engine's own device. One fused compute pass (`csCompositeVideoNv12`) composites rounded corners and the DOM layer and writes straight into NVENC's input.
+On a page that shows one local MP4 and nothing else, `IMFSourceReader` (DXVA/NVDEC) decodes H.264/HEVC straight into VRAM NV12 on the engine's own device. One fused compute pass (`csCompositeVideoNv12`) composites rounded corners and the DOM layer and writes straight into NVENC's input.
 
 - This skips WebCodecs, Canvas2D and Chromium's video compositing.
+- The picture lies over the finished page, in the box the `<video>` had at the start. So any script, animation, other visible element, transform or partial opacity on the page sends it to WebCodecs instead (`showsOnlyVideo()` in `electron/media-seek.cjs`), and so do rotated and fragmented MP4 files, which `IMFSourceReader` plays wrong.
 - Average seek time on a full-frame 1080p60 `<video>` page drops from 0.66 ms to 0.20 ms.
 - Quality: 51.76 dB PSNR against WebCodecs.
 - After a keyframe rewind, only the final decoded frame is copied.

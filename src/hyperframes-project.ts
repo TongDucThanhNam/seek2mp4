@@ -11,6 +11,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { isHyperframesHtml } from './hyperframes-audio.js';
+import { clipsIn, convertClips, type Clip } from './hyperframes-clips.js';
 
 const { loadsOwnRuntime } = createRequire(import.meta.url)('../electron/hyperframes.cjs') as { loadsOwnRuntime(html: string): boolean };
 
@@ -30,7 +31,7 @@ export interface HyperframesProject {
   baseUrl: string | null;
   /** For a served index.html without HyperFrames' own runtime: a whole page, or only markup. */
   served?: 'document' | 'fragment';
-  /** Local copies of the video and audio files on the web: address -> file. */
+  /** Address -> file: copies of the video and audio files on the web, and clips that were converted. */
   media: Record<string, string>;
   warnings: string[];
   /** Removes the copies: call it when the render is over. */
@@ -122,7 +123,7 @@ async function fetchText(url: string): Promise<string | null> {
 }
 
 /** Null when the entry is not a HyperFrames composition, or cannot be read (the page load reports that). */
-export async function loadHyperframesProject(entry: string, opts: { variables?: Record<string, unknown>; media?: boolean; sound?: boolean } = {}): Promise<HyperframesProject | null> {
+export async function loadHyperframesProject(entry: string, opts: { variables?: Record<string, unknown>; media?: boolean; sound?: boolean; ffmpeg?: () => string } = {}): Promise<HyperframesProject | null> {
   const remote = /^https?:\/\//i.test(entry);
   let htmlPath: string;
   let html: string | null = null;
@@ -172,6 +173,7 @@ export async function loadHyperframesProject(entry: string, opts: { variables?: 
   };
   const texts = [html];
   const styles: string[] = [];
+  const clips: Clip[] = clipsIn(html, '', root);
   const seen = new Set<string>();
   const follow = async (text: string, from: string): Promise<void> => {
     const refs = [
@@ -191,6 +193,7 @@ export async function loadHyperframesProject(entry: string, opts: { variables?: 
         if (next === null) continue;
         seen.add(file);
         texts.push(next);
+        clips.push(...clipsIn(next, file, root));
         if (/\.css$/i.test(file)) styles.push(next);
         if (remote && opts.sound) await copySounds(next, file);
         await follow(next, file);
@@ -207,6 +210,7 @@ export async function loadHyperframesProject(entry: string, opts: { variables?: 
   const urls = opts.media === false ? [] : remoteMediaUrls(texts, opts.variables);
   if (urls.length > 0) dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-hf-'));
   const media = urls.length > 0 ? await downloadMedia(urls, dir!, warnings) : {};
+  if (opts.media !== false && opts.ffmpeg) await convertClips(clips, media, () => (dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-hf-'))), opts.ffmpeg, warnings);
   return {
     ...(remote && !loadsOwnRuntime(html) ? { served: fragment ? 'fragment' as const : 'document' as const } : {}),
     htmlPath, html, texts, styles, baseUrl: remote ? entry.split(/[?#]/)[0] : null, media, warnings,

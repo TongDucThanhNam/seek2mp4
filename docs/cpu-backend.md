@@ -12,7 +12,7 @@ seek2mp4 picks its backend when it starts:
 | Linux, containers, Colab, CI, or `SEEK2MP4_BACKEND=cpu` | **CPU** | Chromium software compositor → BGRA bitmap → WASM SIMD motion blur and YUV conversion (or straight-alpha BGRA with `--transparent`) → ffmpeg (`h264_nvenc`, opt-in `h264_vaapi`, `prores_ks`/`libvpx-vp9` for alpha, or `libx264`). WebGL runs on SwiftShader, or on an NVIDIA GPU on Linux when setup verified one (Intel/AMD through Mesa: [opt-in](#gpu-webgl-on-linux-nvidia-and-intelamd-mesa)) |
 | macOS | **Metal capture** (default) | Chromium composites on Metal → IOSurface → copy into a Buffer → WASM SIMD motion blur and YUV conversion (or straight-alpha BGRA with `--transparent`) → ffmpeg (`libx264`, or `prores_videotoolbox`/`prores_ks`/`libvpx-vp9` for alpha). `--encoder vt` skips that copy and encodes opaque H.264 with VideoToolbox when a hardware encoder exists. `SEEK2MP4_MAC_GPU=0` goes back to software compositing |
 
-Tested on Linux x86_64 (Ubuntu 24.04, 4-core VM without a GPU) and on Google Colab. macOS numbers below are from one cloud VM, not a physical Mac or an Intel Mac. CI runs the full test suite on GitHub's macOS arm64 runners.
+Tested on Linux x86_64 (Ubuntu 24.04, 4-core VM without a GPU) and on Google Colab. macOS numbers below are from one cloud VM, not a physical Mac or an Intel Mac. The full test suite runs on GitHub's macOS arm64 runners every night and before a release.
 
 On macOS, WebGL runs on Metal: SwiftShader cannot start there (ANGLE's Vulkan initialization fails and the GPU process exits, so WebGL pages came out blank in 0.2.2 and earlier). `SEEK2MP4_CPU_WEBGL=swiftshader` forces SwiftShader and also turns Metal capture off.
 

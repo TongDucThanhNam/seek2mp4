@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { after, before, describe, it, mock } from 'node:test';
+import { after, before, describe, it, mock } from './parts.mjs';
 import { ARC_ARGS, arcPlan, electronLaunchArgs } from '../dist/env.js';
 import { arcStartError, render, resolveFfmpeg } from '../dist/index.js';
 

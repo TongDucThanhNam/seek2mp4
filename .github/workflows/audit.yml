@@ -1,0 +1,29 @@
+name: Known vulnerabilities
+
+# Electron (and the Chromium in it) is the only runtime dependency. This fails when npm knows a serious
+# vulnerability in a dependency: every night, because new ones are found without any change here, and when
+# a change touches the dependencies. It does not hold back a release, which may be the fix for something else.
+on:
+  schedule:
+    - cron: '41 20 * * *'
+  push:
+    branches: [main]
+    paths: [package-lock.json, .github/workflows/audit.yml]
+  pull_request:
+    paths: [package-lock.json, .github/workflows/audit.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: npm audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - run: npm audit --audit-level=high

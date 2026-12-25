@@ -85,7 +85,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_IDLE_PUMP=0` | Disable the on-demand 20 Hz OSR idle-period pump during page load / `window.ready` for `requestIdleCallback`, delegated `OffscreenCanvas.convertToBlob`, and delegated `toBlob` calls |
 | `SEEK2MP4_RIC_CAPTURE=0` | Disable deterministic macrotask delivery of `requestIdleCallback` during active capture / `window.seek(t)` (delegates directly to Chromium's native `requestIdleCallback`, which may starve at high OSR paint rates) |
 | `SEEK2MP4_EAGER_IMAGES=0` | Disable flipping `<img loading="lazy">` elements to `loading="eager"` and awaiting `img.decode()` (with a 5 s timeout) before capture begins |
-| `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0` | Disable redirecting `<video>` pixel reads in Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`/`texSubImage2D`/`texImage3D`/`texSubImage3D`), and WebGPU (`copyExternalImageToTexture`/`importExternalTexture`) to the active decoded WebCodecs `VideoFrame` (also restores original `window.seek` / virtual-time video seek ordering) |
+| `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0` | Disable redirecting `<video>` pixel reads in Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`/`texSubImage2D`/`texImage3D`/`texSubImage3D`), and WebGPU (`copyExternalImageToTexture`/`importExternalTexture`) to the active decoded WebCodecs `VideoFrame`. On `window.seek` pages the clips are then left to Chromium |
 | `SEEK2MP4_NET_IDLE=0` | Disable waiting for initial in-flight `fetch()` / `XMLHttpRequest` / `WebAssembly.instantiateStreaming` requests (~50 ms quiet window, 5 s cap, 0 ms when no initial requests) before frame 0 |
 | `SEEK2MP4_VIRTUAL_AUDIO=0` | Disable the virtual `<audio>` element clock (`play`/`pause`/`currentTime`/`paused`/`ended`/`timeupdate`) and `AudioContext.currentTime` virtualization in virtual-time mode |
 | `SEEK2MP4_VT_CONTIG=0` | Disable contiguous virtual-time scheduling (round 46): give each warm worker the next segment of its own block and reload an idle tail worker mid-job; `0` restores the round 37 stride order |
@@ -128,7 +128,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_NVOF_LOCK=1` | Global lock around `nvOFExecute` (debugging) |
 | `SEEK2MP4_NVOF_DIRECT_COMP=0` | Keep the intermediate `<video>` composite texture for `--nvof` |
 | `SEEK2MP4_DEV_LOCK=1` | Hold the per-engine device lock across OFA/NVENC calls (debugging) |
-| `SEEK2MP4_NATIVE_VIDEO=0\|1` | Native NVDEC decoding of `<video>` pages |
+| `SEEK2MP4_NATIVE_VIDEO=0\|1` | Native NVDEC decoding of pages that show one `<video>` and nothing else |
 | `SEEK2MP4_MUX=direct\|memory\|ffmpeg` | Muxer (default `direct`). On Linux, `ffmpeg` goes back to segment files joined by ffmpeg, which writes the video four times instead of once |
 | `SEEK2MP4_MUX_RAM_MB=512` | Memory for finished segments that wait for an earlier one, before they spill to disk |
 | `SEEK2MP4_CMAF_SEGMENT_SHM=0` | One shared-memory block per CMAF chunk instead of per segment |

@@ -5,12 +5,13 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it } from './parts.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
+import { filesThatMatter } from '../scripts/ci-macos-passed.mjs';
 import { createSharedSchedule, decideAdaptiveWorkerAction, orderPendingSegments, pickVtSegmentIndex, planCoopStealBatch, planVtSlotAssignments, selectCoopStealTarget, shouldUseSharedHost } from '../dist/pool.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -18,7 +19,7 @@ const require = createRequire(import.meta.url);
 const { createRunAheadController, MAX_IN_FLIGHT_CAP } = require(path.join(root, 'electron', 'preload.cjs'));
 const { parseTransformMaxScale, createCompositeTransformPromoter } = require(path.join(root, 'electron', 'composite-transforms.cjs'));
 const { install: installVirtualTime } = require(path.join(root, 'electron', 'virtual-time.cjs'));
-const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
+const { parseMp4VideoTrack } = require(path.join(root, 'electron', 'media-seek.cjs'));
 const { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
 const { resolvePaintRate, collectChromiumSwitches, DEFAULT_PAINT_RATE, ADAPTIVE_ATLAS_PAINT_RATE, CANVAS_TO_CANVAS_PAINT_RATE, WEBGL_MULTI_WORKER_PAINT_RATE } = require(path.join(root, 'electron', 'paint-rate.cjs'));
 const { SDFT_DEVICE_FONT_PX_THRESHOLD, parseFontSizePx, getMatrixMaxScale, computeDeviceFontPx, isSdftDeviceFont } = require(path.join(root, 'electron', 'sdft-gate.cjs'));
@@ -196,26 +197,7 @@ describe('8-px marker consensus', () => {
   });
 });
 
-describe('media-seek MP4 demuxer and object-fit geometry', () => {
-  it('computes contain, cover, and fill rects accurately', () => {
-    const contain = computeObjectFitRect('contain', 1920, 1080, 1000, 1000);
-    assert.equal(contain.dx, 0);
-    assert.equal(contain.dw, 1000);
-    assert.ok(Math.abs(contain.dh - 562.5) < 0.01);
-    assert.ok(Math.abs(contain.dy - 218.75) < 0.01);
-
-    const cover = computeObjectFitRect('cover', 1920, 1080, 1000, 1000);
-    assert.equal(cover.dx, 0);
-    assert.equal(cover.dy, 0);
-    assert.equal(cover.dw, 1000);
-    assert.equal(cover.dh, 1000);
-    assert.equal(cover.sw, 1080);
-    assert.equal(cover.sx, 420);
-
-    const fill = computeObjectFitRect('fill', 1920, 1080, 640, 480);
-    assert.deepEqual(fill, { sx: 0, sy: 0, sw: 1920, sh: 1080, dx: 0, dy: 0, dw: 640, dh: 480 });
-  });
-
+describe('media-seek MP4 demuxer', () => {
   it('parses ISO-BMFF video track metadata, avcC codec string, and sample timing tables', () => {
     const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0, 0); return b; };
     const box = (type, ...parts) => {
@@ -2400,6 +2382,28 @@ describe('video source redirect (round 42)', () => {
     assert.equal(st.managedCount, 0);
   });
 
+  it('tells when a <video> gets another file, and remembers where the page sent it', () => {
+    class FakeMedia { load() {} }
+    for (const name of ['src', 'currentTime']) {
+      Object.defineProperty(FakeMedia.prototype, name, { configurable: true, get() { return this[`_${name}`]; }, set(v) { this[`_${name}`] = v; } });
+    }
+    class FakeVideo extends FakeMedia { constructor() { super(); this.nodeType = 1; this.tagName = 'VIDEO'; } }
+    const st = installVideoSourceRedirect({ HTMLVideoElement: FakeVideo, HTMLMediaElement: FakeMedia, document: {} });
+    const told = [];
+    st.onSourceChange = (v) => told.push(v.src);
+    const v = new FakeVideo();
+    v.src = 'a.mp4';
+    v.currentTime = 2;
+    assert.equal(v.currentTime, 2);
+    assert.equal(st.askedTimes.get(v), 2);
+    v.src = 'b.mp4';
+    assert.deepEqual(told, ['a.mp4', 'b.mp4'], 'told after the change');
+    assert.equal(st.askedTimes.has(v), false, 'a time in the file before says nothing about this one');
+    const audio = new FakeMedia();
+    audio.currentTime = 3;
+    assert.equal(st.askedTimes.has(audio), false);
+  });
+
   it('respects SEEK2MP4_VIDEO_SOURCE_REDIRECT=0 opt-out without patching prototypes', () => {
     const prev = process.env.SEEK2MP4_VIDEO_SOURCE_REDIRECT;
     try {
@@ -2762,5 +2766,57 @@ describe('page-prep: which controls count as a play button', () => {
       '▶ Export', '🔊 Âm thanh: Bật', '1. Giới thiệu', 'Play the full documentary about the history of film', '']) {
       assert.equal(isPlayLabel(label), false, label);
     }
+  });
+});
+
+describe('scripts/test.mjs and test/parts.mjs', () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const namesRun = (shard, timing) => {
+    const env = { ...process.env, SEEK2MP4_TEST_SHARD: shard, SEEK2MP4_TEST_TIMING: timing };
+    delete env.NODE_TEST_CONTEXT; // this file runs under node --test itself
+    const r = spawnSync(process.execPath, ['--test', '--test-reporter=tap', path.join(root, 'test', 'fixtures', 'parts-of-the-suite.mjs')], { encoding: 'utf8', env, windowsHide: true });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return [...r.stdout.matchAll(/^\s*ok \d+ - (.*?)( # SKIP.*)?$/gm)].map((m) => m[1]).filter((n) => /\d$|skipped here|at the top/.test(n));
+  };
+
+  it('runs every test in exactly one part, and the timed ones apart from the others', () => {
+    const plain = ['in a group 1', 'in a group 2', 'in a group 3', 'in a group 4', 'in a group 5', 'skipped here', 'at the top'];
+    const timed = ['timed 1', 'timed 2', 'timed 3'];
+    assert.deepEqual(namesRun('', '').sort(), [...plain, ...timed].sort(), 'a file run by hand runs everything');
+    for (const [timing, all] of [['skip', plain], ['only', timed]]) {
+      const parts = ['1/3', '2/3', '3/3'].map((shard) => namesRun(shard, timing));
+      assert.deepEqual(parts.flat().sort(), [...all].sort(), `timing=${timing}`);
+      assert.ok(parts.every((names) => names.length > 0), 'each part has some');
+    }
+  });
+
+  it('every test file chooses its tests through parts.mjs', () => {
+    // A file that imports node:test would run whole in every part, and its slow tests beside the timed ones.
+    for (const f of fs.readdirSync(path.join(root, 'test')).filter((n) => n.endsWith('.test.mjs'))) {
+      assert.doesNotMatch(fs.readFileSync(path.join(root, 'test', f), 'utf8'), /^import .* from 'node:test'/m, f);
+    }
+  });
+});
+
+describe('scripts/ci-macos-passed.mjs', () => {
+  const file = (filename, patch, more = {}) => ({ filename, patch, ...more });
+  const bump = '@@ -1,6 +1,6 @@\n {\n-  "version": "0.2.9",\n+  "version": "0.2.10",\n   "type": "module",';
+
+  it('lets a release commit pass without a Mac', () => {
+    assert.deepEqual(filesThatMatter([
+      file('package.json', bump), file('package-lock.json', `${bump}\n-      "version": "0.2.9",\n+      "version": "0.2.10",`),
+      file('CHANGELOG.md', '+x'), file('docs/pages.md', '+x'), file('.github/workflows/release.yml', '+x')
+    ]), []);
+  });
+
+  it('asks for the tests after any other change, and when in doubt', () => {
+    const changes = [
+      file('electron/worker.cjs', '+x'), file('test/unit.test.mjs', '+x'), file('examples/README.md', '+x'),
+      file('package.json', '-    "electron": "45.0.0"\n+    "electron": "45.8.2"'),
+      file('package-lock.json', `${bump}\n-      "version": "45.0.0",\n+      "version": "45.8.2",\n-      "version": "1.0.0",\n+      "version": "1.0.1",`),
+      file('package.json'), // no patch: GitHub leaves out large ones
+      file('docs/moved.cjs', '', { previous_filename: 'electron/moved.cjs' })
+    ];
+    for (const f of changes) assert.deepEqual(filesThatMatter([f]), [f.filename]);
   });
 });

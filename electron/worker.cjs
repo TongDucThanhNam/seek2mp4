@@ -145,7 +145,8 @@ ipcMain.on('seek2mp4-page-config', (ev, isTop) => {
     compositeTransforms: cfg.compositeTransforms !== false,
     smoothScaleRatio: process.env.SEEK2MP4_COMPOSITE_SMOOTH_SCALE !== '0',
     testSlowSeek: process.env.SEEK2MP4_TEST_SLOW_SEEK || null,
-    testLoseFrame: testLoseFrames.shift() || null
+    testLoseFrame: testLoseFrames.shift() || null,
+    testOvertakeFrame: process.env.SEEK2MP4_TEST_OVERTAKE_FRAME || null
   };
 });
 // On-demand OSR idle pump handlers keyed by webContents.id so sendSync never deadlocks
@@ -1807,6 +1808,7 @@ async function runWorkerSlot(slotId) {
   let compositorKicks = 0;
   const COMPOSITOR_KICK_AFTER_MS = 2000;
   const COMPOSITOR_KICK_MAX = 3;
+  const COMPOSITOR_RESET_ROUNDS = 5;
   const testKick = process.env.SEEK2MP4_TEST_KICK_COMPOSITOR === 'late';
   let ownViewport = null; // [innerWidth, innerHeight] the page sees at the window's real size
   const kickCompositor = async () => {
@@ -1932,18 +1934,21 @@ async function runWorkerSlot(slotId) {
 
   const resetCompositorForNextSegment = async (t0) => {
     if (atlas) return resetCompositorInner(t0);
-    const kicks = await resetCompositorWithKicks(t0);
-    if (kicks === 0) return;
-    await waitForOwnViewport();
+    // The reset after a kick can lose its frames too, so it is watched like the first one.
+    for (let round = 0; round < COMPOSITOR_RESET_ROUNDS; round++) {
+      const kicks = await resetCompositorWithKicks(t0, testKick && round === 0);
+      if (kicks === 0) return;
+      await waitForOwnViewport();
+    }
     await resetCompositorInner(t0);
   };
-  const resetCompositorWithKicks = async (t0) => {
+  const resetCompositorWithKicks = async (t0, kickAnyway) => {
     const work = resetCompositorInner(t0);
     let settled = false;
     work.then(() => { settled = true; }, () => { settled = true; });
     let kicks = 0;
     let waitingSince = 0;
-    if (testKick) {
+    if (kickAnyway) {
       kicks++;
       await kickCompositor();
     }

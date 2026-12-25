@@ -1992,17 +1992,19 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
               try { activeJob.onSegmentDone(rec); } catch (cbErr) { failPool(cbErr instanceof Error ? cbErr : new Error(String(cbErr))); }
             }
           }
-          if (!activeJob) continue;
-          activeJob.segFrameProgress[ev.segIndex] = ev.frames;
-          emitProgress(activeJob);
-          activeJob.completedSegs++;
-          if (activeJob.completedSegs === activeJob.segments.length && !activeJob.settled) {
-            const finished = activeJob;
+          const job = activeJob;
+          if (!job) continue;
+          job.segFrameProgress[ev.segIndex] = ev.frames;
+          emitProgress(job);
+          if (activeJob !== job) continue;
+          job.completedSegs++;
+          if (job.completedSegs === job.segments.length && !job.settled) {
+            const finished = job;
             activeJob = null;
             finished.settled = true;
             finished.cleanupAbort();
             const finishResolve = () => {
-              if (poolFatal) return;
+              if (poolFatal) { finished.reject(poolFatal); return; }
               if (finished.shutdownWhenIdle) {
                 for (const s of slots) {
                   s.shuttingDown = true;
@@ -2217,6 +2219,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   // rAF/timer pages start from t=0 like a cold render. Other pages skip the reload.
   const navigateAll = async (url: string, seekMode: string, loadTimeout?: number): Promise<void> => {
     await waitAllReady();
+    if (poolFatal) throw poolFatal; // an abort can come between the two
     currentUrl = url;
     currentSeekMode = seekMode;
     const navGen = ++poolNavGen;
@@ -2244,6 +2247,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     loadTimeout?: number
   ): Promise<{ wait: Promise<void> | null }> => {
     await waitAllReady();
+    if (poolFatal) throw poolFatal; // an abort can come between the two
     currentUrl = url;
     currentSeekMode = seekMode;
     const navGen = ++poolNavGen;
@@ -2265,13 +2269,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     return { wait: Promise.all(promises).then(() => undefined) };
   };
 
-  const runJob = async (jobOpts: PoolJobOptions): Promise<PoolJobResult> => {
-    if (closed || poolFatal) throw poolFatal || new Error('Renderer pool is closed');
-    if (activeJob) throw new Error('Renderer pool only supports one active render job at a time');
+  const startJob = async (jobOpts: PoolJobOptions): Promise<PoolJobResult> => {
     if (jobOpts.segments.length === 0) {
       return { stats: [], avccSegments: [], directSegments: [], headLastSegIndex: -1, headEndOffset: 0 };
     }
-    if (jobOpts.signal?.aborted) throw new Error('Render aborted');
 
     const nextSeek = jobOpts.seekMode || 'auto';
     let pendingNavPromise: Promise<void> | null = null;
@@ -2320,10 +2321,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         await navigateAll(jobOpts.url, nextSeek, jobOpts.loadTimeout);
       }
     }
-
+    if (poolFatal) throw poolFatal;
     return await new Promise<PoolJobResult>((resolve, reject) => {
-      const onAbort = () => failPool(new Error('Render aborted'));
-      jobOpts.signal?.addEventListener('abort', onAbort, { once: true });
       const jobMaxW = Math.max(1, Math.min(jobOpts.maxWorkers ?? maxWorkers, maxWorkers, jobOpts.segments.length));
       const jobStartW = Math.max(1, Math.min(jobOpts.startWorkers ?? initialWorkerCount, jobMaxW));
       const allowedSlotIds = new Set<number>();
@@ -2404,13 +2403,30 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         cleanupAbort: () => {
           clearCoopReprobeTimer(createdJob);
           clearScaleTimer(createdJob);
-          jobOpts.signal?.removeEventListener('abort', onAbort);
         }
       };
       activeJob = createdJob;
       scheduleScaleCheck(createdJob);
       for (const s of slots) dispatchNext(s);
     });
+  };
+
+  let jobReserved = false;
+  // An abort also ends the wait for workers and page loads that come before the job is active.
+  const runJob = async (jobOpts: PoolJobOptions): Promise<PoolJobResult> => {
+    if (closed || poolFatal) throw poolFatal || new Error('Renderer pool is closed');
+    // Taken before the first await: a second job must not share the page load of the first, nor abort it.
+    if (activeJob || jobReserved) throw new Error('Renderer pool only supports one active render job at a time');
+    if (jobOpts.signal?.aborted) throw new Error('Render aborted');
+    jobReserved = true;
+    const onAbort = () => failPool(new Error('Render aborted'));
+    jobOpts.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await startJob(jobOpts);
+    } finally {
+      jobReserved = false;
+      jobOpts.signal?.removeEventListener('abort', onAbort);
+    }
   };
 
   const releaseShm = (names?: string[]): void => {
@@ -2441,6 +2457,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         activeJob = null;
         job.reject(new Error('Render aborted: pool closed.'));
       }
+    } else if (jobReserved) {
+      failPool(new Error('Render aborted: pool closed.')); // still waiting for workers or a page load
     }
     for (const s of slots) {
       s.shuttingDown = true;

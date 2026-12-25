@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it } from './parts.mjs';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);

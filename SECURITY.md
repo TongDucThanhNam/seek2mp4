@@ -27,5 +27,6 @@ What to do:
 ## What else seek2mp4 does on your machine
 
 - `setup` downloads the Electron runtime through the [`electron`](https://www.npmjs.com/package/electron) npm package (from GitHub, or from `ELECTRON_MIRROR` if set). It does not change the system on its own: each fix it suggests (a Windows graphics preference for seek2mp4's own `electron.exe`, installing ffmpeg or Node.js, Chromium's libraries on Linux) is a command that you or your agent run after agreeing to it.
+- Its only runtime dependency is Electron. `npm audit` runs every night in GitHub Actions and fails on a known vulnerability rated high or critical.
 - `render --daemon` starts a background process that listens only on `127.0.0.1`, on a random port, and accepts commands only with a random token written to its state file. It exits after an idle timeout, or with `seek2mp4 daemon stop`.
 - Since 0.2.0, releases are published to npm from GitHub Actions with [trusted publishing](https://docs.npmjs.com/trusted-publishers), so there is no npm token that could leak, and each version has a provenance attestation that links it to the commit and workflow that built it. To check it, run `npm audit signatures` in a project that depends on seek2mp4. How releases are made: [releasing](docs/releasing.md).

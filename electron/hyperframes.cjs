@@ -21,6 +21,7 @@ const path = require('path');
 const { fileURLToPath, pathToFileURL } = require('url');
 const { installFilmClock } = require('./hf-clock.cjs');
 const { primeEffects, waitForBuild, createEffects } = require('./hf-effects.cjs');
+const { createStudioEdits } = require('./hf-studio.cjs');
 const { COMP_ATTR, num, isMedia, mediaOffset, playbackRate, sourceTime, clipTime, parentComposition, createTiming } = require('./hf-timing.cjs');
 const { isClipOnScreenAt, clampAudioGain } = require('./vendor/hyperframes-core.cjs');
 
@@ -37,13 +38,24 @@ const ASSET_WAIT_MS = 10000;
 const HOST_OWNED_ATTRS = [COMP_ATTR, SRC_ATTR, 'data-composition-file', 'data-start', 'data-duration', 'data-end', 'data-track-index', 'data-track'];
 const EPS = 1e-6;
 
-const loadsOwnRuntime = (html) => /hyperframes?[.-]runtime|@hyperframes\/(?:core|player)/i.test(html);
+// HyperFrames' runtime on the page would move everything a second time and hold each <video> on its
+// first frame. HyperFrames takes this script out before it renders, and so does dropRuntime().
+const RUNTIME_ATTR = 'data-hyperframes-preview-runtime';
+const RUNTIME_FILE = /(?:^|[/\\])hyperframes?[.-]runtime[\w.-]*\.m?js$/i;
+const isRuntimeScript = (src, marked) => marked || RUNTIME_FILE.test(String(src || '').trim().split(/[?#]/)[0]);
+// A page that brings the runtime in another way (an import, a bundle) is driven through it.
+const loadsOwnRuntime = (html) => /(?:\bsrc\s*=\s*["']?[^"'>\s]*|\b(?:from|import)\s*\(?\s*["'][^"']*)(?:hyperframes?[.-]runtime|@hyperframes\/(?:core|player))/i.test(
+  html.replace(/<script\b(?:"[^"]*"|'[^']*'|[^"'>])*>/gi, (tag) => {
+    const src = /\ssrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(tag);
+    return isRuntimeScript(src && (src[1] || src[2] || src[3]), tag.includes(RUNTIME_ATTR)) ? '' : tag;
+  })
+);
 const isTimeline = (tl) => Boolean(tl) && (typeof tl.totalTime === 'function' || typeof tl.seek === 'function');
 
 function getState(win) {
   if (!win[STATE_KEY]) {
     Object.defineProperty(win, STATE_KEY, {
-      value: { mounts: [], media: {}, errors: [], warnings: [], nextScope: 1, bound: new WeakSet(), frames: new WeakSet(), fontsDone: new WeakSet(), cssVariables: new Set(), clock: null, install: null },
+      value: { mounts: [], media: {}, errors: [], warnings: [], now: 0, runtimeDropped: false, nextScope: 1, bound: new WeakSet(), frames: new WeakSet(), fontsDone: new WeakSet(), cssVariables: new Set(), clock: null, install: null },
       configurable: true
     });
   }
@@ -524,6 +536,38 @@ function clockFrames(win, state) {
   }
 }
 
+// Runs before the parser starts the script. The page may still call the player it expects there.
+function dropRuntime(win, state) {
+  for (const el of win.document.querySelectorAll(`script[src],script[${RUNTIME_ATTR}]`)) {
+    if (!isRuntimeScript(el.getAttribute('src'), el.hasAttribute(RUNTIME_ATTR))) continue;
+    el.remove();
+    state.runtimeDropped = true;
+    if (!win.__player) win.__player = createPlayer(win, state);
+  }
+}
+
+// Each frame is in place before window.seek(t) of the page runs, so its calls have nothing to do.
+function createPlayer(win, state) {
+  const nothing = () => {};
+  return {
+    [STATE_KEY]: true,
+    play: nothing, pause: nothing, seek: nothing, renderSeek: nothing,
+    getTime: () => state.now, isPlaying: () => false,
+    getDuration: () => { const root = win.document.querySelector(`[${COMP_ATTR}]`); return (root && num(root.getAttribute('data-duration'))) || 0; }
+  };
+}
+
+// The seek of a HyperFrames runtime that does run on the page: { seek, ready }, or null.
+function runtimeOf(win) {
+  const { __player: player, __hf: hf } = win;
+  const state = win[STATE_KEY];
+  if (hf && typeof hf.seek === 'function' && !(state && state.install)) {
+    return { seek: (t) => hf.seek(t), ready: typeof hf.duration !== 'number' || hf.duration > 0 };
+  }
+  if (!player || player[STATE_KEY] || typeof player.renderSeek !== 'function') return null;
+  return { seek: (t) => player.renderSeek(t), ready: win.__renderReady !== false && typeof player.getDuration === 'function' && player.getDuration() > 0 };
+}
+
 // The page is not a composition this module drives: it gets the browser's clock and style back.
 function releasePage(win) {
   const state = win[STATE_KEY];
@@ -549,7 +593,11 @@ function primeHyperframes(win, html, { variables = null, fonts = null, media = n
   if (variables) win.__hfVariables = variables;
   // Components that sample their own motion read the frame rate here.
   if (fps) win.__HF_EXPORT_RENDER_SEEK_CONFIG = { mode: 'strict-boundary', fps, fpsSource: 'render-options', owner: 'runtime' };
-  if (html && loadsOwnRuntime(html)) return;
+  if (html && loadsOwnRuntime(html)) {
+    win.__HF_RENDER_CAPTURE_MODE = true; // as HyperFrames' renderer does: no preview players
+    getState(win).media = media || {};
+    return;
+  }
   const state = getState(win);
   if (!win.__hyperframes) {
     win.__hyperframes = {
@@ -569,6 +617,7 @@ function primeHyperframes(win, html, { variables = null, fonts = null, media = n
   addBaseStyle(win, state);
   addFonts(win, state);
   const observer = new win.MutationObserver((records) => {
+    dropRuntime(win, state);
     addBaseStyle(win, state);
     addFonts(win, state);
     normalizeFonts(win, state, records);
@@ -1057,29 +1106,40 @@ function createVolumeProbe(win, seekTimelines) {
   };
 }
 
-async function buildSeek(win, state, createVideoDriver, fps) {
-  const doc = win.document;
-  const root = doc.querySelector(`[${COMP_ATTR}]`);
+// ---------------------------------------------------------------------------------------------
+// <video> and animated images
+// ---------------------------------------------------------------------------------------------
 
-  const style = doc.createElement('style');
-  // Doubled for weight, and with the contents: GSAP's autoAlpha sets visibility on children.
-  style.textContent = `[${HIDDEN_ATTR}][${HIDDEN_ATTR}],[${HIDDEN_ATTR}][${HIDDEN_ATTR}] *{visibility:hidden!important}`
-    + '[data-hidden][data-hidden],hf-audio-group[data-hidden]{display:none!important}hf-audio-group{display:contents!important}';
-  doc.head.appendChild(style);
-
-  const videos = Array.from(doc.querySelectorAll('video'));
+// Element -> what draws it: every <video>, and every <img> that moves (a GIF would run on the clock
+// of the browser). opts: createVideoDriver, createImageDriver, allowStatic; see installComposition.
+async function openMedia(win, state, opts) {
   const drivers = new Map();
-  for (const v of videos) {
+  const failed = [];
+  for (const v of win.document.querySelectorAll('video')) {
     const blank = v.getAttribute('src') === ''; // left empty on purpose
     if (blank) v.removeAttribute('src'); // or it loads the page itself as a video
-    const driver = await (state.audioProbe ? lengthOnly(v) : createVideoDriver(v, state.media));
-    if (driver.failed && !blank) state.warnings.push(`HyperFrames: ${describeHost(v)} shows nothing: ${driver.failed}.`);
+    const driver = await (state.audioProbe ? lengthOnly(v) : opts.createVideoDriver(v, state.media));
+    if (driver.failed && !blank) (driver.kind === 'none' ? state.warnings : failed).push(`HyperFrames: ${describeHost(v)} shows nothing: ${driver.failed}.`);
     drivers.set(v, driver);
   }
+  // As in HyperFrames: a film without one of its clips is not the film that was asked for.
+  if (failed.length > 0 && !opts.allowStatic) throw new Error(failed.join(' '));
+  state.warnings.push(...failed);
+  if (state.audioProbe) return drivers;
+  for (const img of win.document.querySelectorAll('img')) {
+    try {
+      const driver = await opts.createImageDriver(img);
+      if (driver) drivers.set(img, driver);
+    } catch (e) {
+      state.warnings.push(`HyperFrames: ${describeHost(img)} is an animated image that could not be decoded (${e.message}), so it does not follow the film.`);
+    }
+  }
+  return drivers;
+}
 
-  const registered = { ...(win.__timelines || {}) };
-  const timing = createTiming({
-    elements: Array.from(doc.querySelectorAll(`[id], [data-start], [${COMP_ATTR}]`)),
+function createPageTiming(win, state, drivers, registered) {
+  return createTiming({
+    elements: Array.from(win.document.querySelectorAll(`[id], [data-start], [${COMP_ATTR}]`)),
     naturalDuration: (el) => {
       if (isMedia(el)) {
         const d = sourceSeconds(el, drivers.get(el));
@@ -1091,21 +1151,103 @@ async function buildSeek(win, state, createVideoDriver, fps) {
       return tl && typeof tl.duration === 'function' ? num(tl.duration()) : null;
     }
   });
+}
+
+// When el is on screen. A plain <video> always is.
+function windowOf(el, timing) {
+  const start = timing.start(el);
+  const d = el.hasAttribute('data-start') ? timing.duration(el) : null;
+  return { el, start, end: d === null ? Infinity : start + d, shown: null };
+}
+
+// Returns seek(t), which answers with the promises of the pictures that are not there yet.
+function createMediaSeeker(drivers, timing, inWindow, setShown, onShown) {
+  const media = Array.from(drivers, ([el, driver]) => {
+    const w = windowOf(el, timing);
+    const length = sourceSeconds(el, driver);
+    if (isMedia(el)) return { ...w, driver, offset: mediaOffset(el), rate: playbackRate(el), length, plays: el.hasAttribute('loop') ? Infinity : 1 };
+    // HyperFrames makes a clip of an animated GIF: one without a length stays to the end.
+    const open = !el.hasAttribute('data-duration') && !el.hasAttribute('data-end');
+    return { ...w, end: open ? Infinity : w.end, driver, offset: 0, rate: 1, length, plays: driver.plays };
+  });
+  const seek = (t) => {
+    const pending = [];
+    for (const m of media) {
+      const shown = inWindow(m, t);
+      if (shown !== m.shown) {
+        m.shown = shown;
+        if (m.el.hasAttribute('data-start')) setShown(m.el, shown);
+        onShown(m.el, shown);
+        if (m.driver.setShown) m.driver.setShown(shown);
+      }
+      if (!shown) continue;
+      let at = m.offset + sourceTime(m.rate, Math.max(0, t - m.start));
+      const loop = m.length - m.offset;
+      if (loop > 0 && at >= m.length && at - m.offset < loop * m.plays) at = m.offset + ((at - m.offset) % loop);
+      const p = m.driver.seekTo(at);
+      if (p && typeof p.then === 'function') pending.push(p);
+    }
+    return pending;
+  };
+  // Again after something moved the elements.
+  seek.place = () => { for (const m of media) if (m.shown && m.driver.place) m.driver.place(); };
+  return seek;
+}
+
+// A page that moves itself (window.__hf.seek, or HyperFrames' runtime): its renderer still has to
+// put the frames of its clips in place, in the windows their attributes give. Returns seek(t).
+async function installPageSeek(win, opts) {
+  const doc = win.document;
+  const state = getState(win);
+  const drivers = await openMedia(win, state, opts);
+  const missed = () => (typeof win.__hfWaitForSeekCompletion === 'function' ? win.__hfWaitForSeekCompletion() : undefined);
+  if (drivers.size === 0) return { seek: (t) => { const r = opts.seek(t); const wait = missed(); return wait && wait.then ? wait : r; }, warnings: state.warnings };
+  const root = doc.querySelector(`[${COMP_ATTR}]`);
+  addHiddenStyle(doc);
+  const timing = createPageTiming(win, state, drivers, { ...(win.__timelines || {}) });
+  const filmEnd = (root && num(root.getAttribute('data-duration'))) || 0;
+  const seekMedia = createMediaSeeker(drivers, timing, (w, t) => isClipOnScreenAt(t, w.start, w.end, opts.fps, filmEnd), createVisibility(win), () => {});
+  return {
+    warnings: state.warnings,
+    // The frames first, for code that draws a <video> on a canvas. Then the page may move or fade
+    // the clip, and its picture has to follow.
+    seek: async (raw) => {
+      const t = Math.max(0, Number(raw) || 0);
+      await Promise.all(seekMedia(t));
+      await opts.seek(t);
+      await missed();
+      seekMedia.place();
+    }
+  };
+}
+
+function addHiddenStyle(doc) {
+  const style = doc.createElement('style');
+  // Doubled for weight, and with the contents: GSAP's autoAlpha sets visibility on children.
+  style.textContent = `[${HIDDEN_ATTR}][${HIDDEN_ATTR}],[${HIDDEN_ATTR}][${HIDDEN_ATTR}] *{visibility:hidden!important}`
+    + '[data-hidden][data-hidden],hf-audio-group[data-hidden]{display:none!important}hf-audio-group{display:contents!important}';
+  doc.head.appendChild(style);
+}
+
+async function buildSeek(win, state, opts) {
+  const doc = win.document;
+  const { fps } = opts;
+  const root = doc.querySelector(`[${COMP_ATTR}]`);
+
+  addHiddenStyle(doc);
+  const drivers = await openMedia(win, state, opts);
+  const registered = { ...(win.__timelines || {}) };
+  const timing = createPageTiming(win, state, drivers, registered);
 
   // A clip that runs to the end of the film stays on its last frame when more is rendered.
   const filmEnd = root ? num(root.getAttribute('data-duration')) : null;
-  const windowOf = (el) => {
-    const start = timing.start(el);
-    const d = el.hasAttribute('data-start') ? timing.duration(el) : null; // a plain <video> is always on
-    return { el, start, end: d === null ? Infinity : start + d, shown: null };
-  };
   const inWindow = (w, t) => isClipOnScreenAt(t, w.start, w.end, fps, filmEnd || 0);
   const timed = Array.from(doc.querySelectorAll('[data-start]'));
   for (const el of timed) {
     const ref = timing.missingReference(el);
     if (ref) state.warnings.push(`HyperFrames: data-start="${el.getAttribute('data-start')}" of ${describeHost(el)} names no clip "${ref}"; it starts at the beginning of its composition.`);
   }
-  const clips = timed.filter((el) => el !== root && !isMedia(el)).map(windowOf);
+  const clips = timed.filter((el) => el !== root && !drivers.has(el) && !isMedia(el)).map((el) => windowOf(el, timing));
   // Times written as if a timed parent that is not a composition had a clock of its own.
   const byElement = new Map(clips.map((c) => [c.el, c]));
   const misread = clips.filter((c) => {
@@ -1117,10 +1259,6 @@ async function buildSeek(win, state, createVideoDriver, fps) {
     state.warnings.push(`HyperFrames: ${misread.length} clip${misread.length === 1 ? '' : 's'} (first: ${describeHost(el)}, data-start="${el.getAttribute('data-start')}") start before the timed element around them and end before it does. `
       + 'data-start counts from the start of the composition, not of the parent clip: add the parent\'s start to it, or give the parent a data-composition-id.');
   }
-  const media = videos.map((v) => ({
-    ...windowOf(v), driver: drivers.get(v), offset: mediaOffset(v), rate: playbackRate(v), length: sourceSeconds(v, drivers.get(v))
-  }));
-
   const lastLocal = new Map();
   // silent: a pose read of HyperFrames' motion blur, which fires no callbacks.
   const seekTimelines = (t, silent = false) => {
@@ -1135,23 +1273,6 @@ async function buildSeek(win, state, createVideoDriver, fps) {
   };
   if (state.audioProbe) state.probeVolumes = createVolumeProbe(win, seekTimelines);
   const setShown = createVisibility(win);
-  const seekVideos = (t, pending) => {
-    for (const m of media) {
-      const shown = inWindow(m, t);
-      if (shown !== m.shown) {
-        m.shown = shown;
-        if (m.el.hasAttribute('data-start')) setShown(m.el, shown);
-        if (effects) effects.shown(m.el, shown);
-        if (m.driver.setShown) m.driver.setShown(shown);
-      }
-      if (!shown) continue;
-      let at = m.offset + sourceTime(m.rate, Math.max(0, t - m.start));
-      const loop = m.length - m.offset;
-      if (m.el.hasAttribute('loop') && loop > 0 && at >= m.length) at = m.offset + ((at - m.offset) % loop);
-      const p = m.driver.seekTo(at);
-      if (p && typeof p.then === 'function') pending.push(p);
-    }
-  };
   const seekAnimations = createAnimationSeeker(win, timing);
   const effects = root && !state.audioProbe && await createEffects(win, state.timers, state.warnings, {
     root, fps, duration: filmEnd,
@@ -1164,8 +1285,12 @@ async function buildSeek(win, state, createVideoDriver, fps) {
     }
   });
 
+  const reapplyStudioEdits = createStudioEdits(win);
+  const seekMedia = createMediaSeeker(drivers, timing, inWindow, setShown, (el, shown) => { if (effects) effects.shown(el, shown); });
+
   return (raw) => {
     const t = Math.max(0, Number(raw) || 0);
+    state.now = t;
     seekTimelines(t);
     for (const c of clips) {
       const shown = inWindow(c, t);
@@ -1175,8 +1300,8 @@ async function buildSeek(win, state, createVideoDriver, fps) {
       if (effects) effects.shown(c.el, shown);
     }
     seekAnimations(t);
-    const frames = [];
-    seekVideos(t, frames);
+    if (reapplyStudioEdits) reapplyStudioEdits(t);
+    const frames = seekMedia(t);
     // Page code may draw a <video> on a canvas, so it runs once the video shows its frame.
     const runPage = () => {
       const pending = seekLibraries(win, t);
@@ -1195,13 +1320,24 @@ const hasScenes = (win) => {
     || Boolean(win.document.querySelector(`[${COMP_ATTR}] [${SRC_ATTR}]`));
 };
 
+// Something on the page only moves by HyperFrames' rules, even if the page has a window.seek of its
+// own (which then runs after them): scene files, a clip with a time, or what its runtime would do.
+const needsHost = (win) => {
+  if (hasScenes(win)) return true;
+  if (runtimeOf(win)) return false;
+  const state = win[STATE_KEY];
+  const root = win.document.querySelector(`[${COMP_ATTR}]`);
+  return isComposition(root) && (Boolean(state && state.runtimeDropped) || Boolean(root.querySelector('[data-start]')));
+};
+
 // A composition may have nothing on a GSAP timeline: CSS, a chart library, an iframe, a still.
 const isComposition = (root) => Boolean(root)
   && (root.hasAttribute('data-no-timeline') || num(root.getAttribute('data-duration')) > 0);
 
 // Returns null when the page is not a composition this module should drive. opts.forced: --seek
-// hyperframes, which needs no more than a data-composition-id. createVideoDriver(video)
-// resolves to { seekTo, setShown?, durationSec? }.
+// hyperframes, which needs no more than a data-composition-id. createVideoDriver(video, media)
+// resolves to { seekTo, setShown?, place?, durationSec?, failed? }, createImageDriver(img) to the
+// same with plays, or null for a still. opts.allowStatic: a clip that cannot be shown is a warning.
 async function installComposition(win, opts) {
   const doc = win.document;
   const composition = hasScenes(win)
@@ -1223,6 +1359,7 @@ async function installComposition(win, opts) {
       if (!state.clock) state.clock = installFilmClock(win);
 
       mountPending(win, state); // an http(s) page, or hosts its own scripts added
+      if (!win.__player) win.__player = createPlayer(win, state);
       if (state.errors.length > 0) throw new Error(`HyperFrames: ${state.errors.join(' ')}`);
       const failed = (await Promise.all(state.mounts.flatMap((m) => m.sheets))).filter((href) => typeof href === 'string');
       for (const href of failed) state.warnings.push(`HyperFrames: could not load the stylesheet ${href}.`);
@@ -1236,7 +1373,7 @@ async function installComposition(win, opts) {
       if (fonts.length > 0) {
         state.warnings.push(`HyperFrames: ${fonts.join(', ')} ${fonts.length === 1 ? 'is' : 'are'} not installed and no @font-face loads ${fonts.length === 1 ? 'it' : 'them'}, so the text uses a fallback font. Add an @font-face with a local file.`);
       }
-      const seek = await buildSeek(win, state, opts.createVideoDriver, opts.fps);
+      const seek = await buildSeek(win, state, opts);
       // composite-transforms.cjs decides on the first transform it sees of an element. Show every
       // worker the start of the film, or one that begins in the middle decides differently. (GSAP
       // writes the start of a fromTo() only at the next render, so this cannot be done before.)
@@ -1249,5 +1386,5 @@ async function installComposition(win, opts) {
 }
 
 module.exports = {
-  loadsOwnRuntime, primeHyperframes, installComposition, releasePage, hasScenes, splitSelectorList, scopeSelectorList, resolveAsset, declaredDefaults, hostValues, SRC_ATTR
+  loadsOwnRuntime, primeHyperframes, installComposition, installPageSeek, runtimeOf, releasePage, hasScenes, needsHost, splitSelectorList, scopeSelectorList, resolveAsset, declaredDefaults, hostValues, SRC_ATTR
 };
