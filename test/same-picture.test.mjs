@@ -20,10 +20,14 @@ describe('assertSamePicture', () => {
     assert.equal(r.status, 0, r.stderr);
     return out;
   };
+  // As in an ordinary run, and without notices: those are for renders that really differed.
   const strictOff = (fn) => {
-    const saved = process.env.SEEK2MP4_TEST_SAME_BYTES;
+    const saved = { ...process.env };
     delete process.env.SEEK2MP4_TEST_SAME_BYTES;
-    try { return fn(); } finally { if (saved !== undefined) process.env.SEEK2MP4_TEST_SAME_BYTES = saved; }
+    delete process.env.GITHUB_ACTIONS;
+    try { return fn(); } finally {
+      for (const k of ['SEEK2MP4_TEST_SAME_BYTES', 'GITHUB_ACTIONS']) if (saved[k] !== undefined) process.env[k] = saved[k];
+    }
   };
 
   it('accepts the same frames in other bytes, and noise nobody can see', () => strictOff(() => {

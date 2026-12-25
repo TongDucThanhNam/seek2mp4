@@ -119,6 +119,6 @@ export function assertSamePicture(a, b, message = 'the two videos must show the 
   const same = !r.reason && r.block <= MAX_BLOCK && r.psnr >= MIN_PSNR && r.wrongTime.length === 0;
   if (!same || process.env.SEEK2MP4_TEST_SAME_BYTES === '1') assert.fail([message, what, details()].filter(Boolean).join('\n'));
   // Never silent: many of these at once mean that something made renders less repeatable.
-  console.log(process.env.GITHUB_ACTIONS ? `::notice title=Same picture, other bytes::${what}` : `same picture, other bytes: ${what}`);
+  console.log(process.env.GITHUB_ACTIONS ? `::notice title=Other bytes for the same picture::${what}` : `same picture, other bytes: ${what}`);
   return r;
 }
