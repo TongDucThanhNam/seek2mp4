@@ -3,7 +3,7 @@ name: macOS
 # The whole suite on Apple Silicon. GitHub often has no Mac free: the job then ends as cancelled after
 # 15 minutes without running a step (34 of 61 times on 22-24 December 2026), and macos-retry.yml starts it
 # again. So it does not run on every pull request: only every night, before a release, for a change to a
-# macOS file, and by hand (Actions > macOS > Run workflow, also on a branch).
+# macOS file or a dependency (Electron), and by hand (Actions > macOS > Run workflow, also on a branch).
 on:
   schedule:
     - cron: '23 21 * * *'
@@ -13,6 +13,7 @@ on:
       - 'electron/mac-*'
       - 'scripts/build-mac-*'
       - 'test/mac-*'
+      - 'package-lock.json'
       - '.github/workflows/macos.yml'
   workflow_dispatch:
   workflow_call:

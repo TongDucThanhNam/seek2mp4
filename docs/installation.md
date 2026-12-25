@@ -117,7 +117,7 @@ Up to 0.2.0, `seek2mp4 skill` ran the third-party skills CLI (`npx -y skills add
 - **OS and GPU:** the GPU backend needs Windows with a D3D11 hardware GPU; on Windows, software renderers (SwiftShader, Microsoft Basic Render) are rejected for it. Linux, containers, CI runners and Colab, or `SEEK2MP4_BACKEND=cpu`, use the [portable CPU backend](cpu-backend.md). macOS composites on Metal and copies each frame out before CPU encoding, unless `--encoder vt` finds a hardware encoder ([macOS](cpu-backend.md#macos)).
 - **Encoders:** `--encoder auto` tries NVIDIA Direct NVENC → Intel QuickSync → AMD AMF → CPU `libx264`. On Windows, Direct NVENC, Direct QuickSync and Direct AMF need no ffmpeg; if the direct encoder cannot start on Intel or AMD, seek2mp4 falls back to ffmpeg (`h264_qsv`, `h264_amf`); on the CPU backend, `h264_nvenc` is used through ffmpeg when ffmpeg can reach an NVIDIA GPU. `--encoder vt` is macOS only and opt-in.
 - **ffmpeg** is never bundled. Pass `--ffmpeg <path>`, set `SEEK2MP4_FFMPEG`, or put it on `PATH`.
-- **Electron** is pinned to exactly `45.0.0`, because the offscreen `sharedTexture` API is experimental.
+- **Electron** is pinned to one exact version (see `package.json`), because the offscreen `sharedTexture` API is experimental.
 
 - **Over SSH or as a Windows service** (session 0, no desktop), Chromium may not reach the GPU: on an Intel HD Graphics 630, `setup` then failed with `No usable hardware GPU in Electron` although the GPU worked from the desktop session. Run setup and renders in the logged-on user's session, or use `SEEK2MP4_BACKEND=cpu`. See [benchmarks](benchmarks.md#over-ssh-or-as-a-service).
 

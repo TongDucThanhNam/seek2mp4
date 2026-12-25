@@ -1,0 +1,15 @@
+# Electron is pinned to one exact version, and the Chromium in it gets security fixes about every week.
+# seek2mp4 renders pages without Chromium's sandbox, so those fixes matter here, and `npm audit` does not
+# list them. What to do with such a pull request: docs/releasing.md, "A new Electron version".
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: daily
+    allow:
+      - dependency-name: electron
+    ignore:
+      # Otherwise the next major would be proposed instead of the fixes for this one.
+      - dependency-name: electron
+        update-types: [version-update:semver-major]

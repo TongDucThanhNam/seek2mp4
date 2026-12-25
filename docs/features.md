@@ -85,7 +85,7 @@ Both keep RAM and VRAM in use while alive. Output is byte-identical to cold rend
 ## Limitations
 
 - **Windows GPU path** needs a hardware D3D11 GPU (verified on NVIDIA and on an Intel iGPU). Linux without that path uses the [portable CPU backend](cpu-backend.md). macOS composites on Metal and still copies each frame out before CPU YUV conversion and libx264, unless `--encoder vt` is set and a hardware encoder is present. `--nvof` and `--atlas` stay unavailable off the Windows GPU path.
-- **Electron 45.0.0 only:** the offscreen `sharedTexture` API is experimental and may change.
+- **One exact Electron version** (the one in `package.json`): the offscreen `sharedTexture` API is experimental and may change.
 - **`100vh` is one pixel too tall** ([pages](pages.md#layout-and-performance-caveats)).
 - **Remotion:** no `<OffthreadVideo>` or page audio. **HyperFrames:** SDR H.264 output only ([pages](pages.md#hyperframes)).
 - **H.264 for opaque output;** ProRes 4444 `.mov` and VP9 `.webm` are supported with `--transparent`. No HEVC/AV1 output yet.
