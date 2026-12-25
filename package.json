@@ -1,6 +1,6 @@
 {
   "name": "seek2mp4",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "HTML animation to MP4, faster than a screenshot loop, with real motion blur: zero-copy GPU capture, subframe and optical-flow blur and direct NVENC encoding on Windows with NVIDIA, a portable CPU backend for Linux, macOS and Colab.",
   "type": "module",
   "license": "Apache-2.0",
