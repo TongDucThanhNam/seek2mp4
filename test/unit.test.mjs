@@ -18,7 +18,7 @@ const require = createRequire(import.meta.url);
 const { createRunAheadController, MAX_IN_FLIGHT_CAP } = require(path.join(root, 'electron', 'preload.cjs'));
 const { parseTransformMaxScale, createCompositeTransformPromoter } = require(path.join(root, 'electron', 'composite-transforms.cjs'));
 const { install: installVirtualTime } = require(path.join(root, 'electron', 'virtual-time.cjs'));
-const { parseMp4VideoTrack, computeObjectFitRect } = require(path.join(root, 'electron', 'media-seek.cjs'));
+const { parseMp4VideoTrack } = require(path.join(root, 'electron', 'media-seek.cjs'));
 const { chooseAtlasGrid, chooseTemporalAtlasGrid, ATLAS_MAX_DIM, ATLAS_MAX_PIXELS } = require(path.join(root, 'electron', 'atlas-grid.cjs'));
 const { resolvePaintRate, collectChromiumSwitches, DEFAULT_PAINT_RATE, ADAPTIVE_ATLAS_PAINT_RATE, CANVAS_TO_CANVAS_PAINT_RATE, WEBGL_MULTI_WORKER_PAINT_RATE } = require(path.join(root, 'electron', 'paint-rate.cjs'));
 const { SDFT_DEVICE_FONT_PX_THRESHOLD, parseFontSizePx, getMatrixMaxScale, computeDeviceFontPx, isSdftDeviceFont } = require(path.join(root, 'electron', 'sdft-gate.cjs'));
@@ -196,26 +196,7 @@ describe('8-px marker consensus', () => {
   });
 });
 
-describe('media-seek MP4 demuxer and object-fit geometry', () => {
-  it('computes contain, cover, and fill rects accurately', () => {
-    const contain = computeObjectFitRect('contain', 1920, 1080, 1000, 1000);
-    assert.equal(contain.dx, 0);
-    assert.equal(contain.dw, 1000);
-    assert.ok(Math.abs(contain.dh - 562.5) < 0.01);
-    assert.ok(Math.abs(contain.dy - 218.75) < 0.01);
-
-    const cover = computeObjectFitRect('cover', 1920, 1080, 1000, 1000);
-    assert.equal(cover.dx, 0);
-    assert.equal(cover.dy, 0);
-    assert.equal(cover.dw, 1000);
-    assert.equal(cover.dh, 1000);
-    assert.equal(cover.sw, 1080);
-    assert.equal(cover.sx, 420);
-
-    const fill = computeObjectFitRect('fill', 1920, 1080, 640, 480);
-    assert.deepEqual(fill, { sx: 0, sy: 0, sw: 1920, sh: 1080, dx: 0, dy: 0, dw: 640, dh: 480 });
-  });
-
+describe('media-seek MP4 demuxer', () => {
   it('parses ISO-BMFF video track metadata, avcC codec string, and sample timing tables', () => {
     const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0, 0); return b; };
     const box = (type, ...parts) => {
@@ -2398,6 +2379,28 @@ describe('video source redirect (round 42)', () => {
     assert.equal(calls[calls.length - 1][1], v1);
     st.unregisterVideoSource(v1);
     assert.equal(st.managedCount, 0);
+  });
+
+  it('tells when a <video> gets another file, and remembers where the page sent it', () => {
+    class FakeMedia { load() {} }
+    for (const name of ['src', 'currentTime']) {
+      Object.defineProperty(FakeMedia.prototype, name, { configurable: true, get() { return this[`_${name}`]; }, set(v) { this[`_${name}`] = v; } });
+    }
+    class FakeVideo extends FakeMedia { constructor() { super(); this.nodeType = 1; this.tagName = 'VIDEO'; } }
+    const st = installVideoSourceRedirect({ HTMLVideoElement: FakeVideo, HTMLMediaElement: FakeMedia, document: {} });
+    const told = [];
+    st.onSourceChange = (v) => told.push(v.src);
+    const v = new FakeVideo();
+    v.src = 'a.mp4';
+    v.currentTime = 2;
+    assert.equal(v.currentTime, 2);
+    assert.equal(st.askedTimes.get(v), 2);
+    v.src = 'b.mp4';
+    assert.deepEqual(told, ['a.mp4', 'b.mp4'], 'told after the change');
+    assert.equal(st.askedTimes.has(v), false, 'a time in the file before says nothing about this one');
+    const audio = new FakeMedia();
+    audio.currentTime = 3;
+    assert.equal(st.askedTimes.has(audio), false);
   });
 
   it('respects SEEK2MP4_VIDEO_SOURCE_REDIRECT=0 opt-out without patching prototypes', () => {

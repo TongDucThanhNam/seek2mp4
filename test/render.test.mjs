@@ -640,6 +640,101 @@ describe('seek2mp4 render integration', () => {
     assert.ok(gLate > 160 && rLate < 80, `expected green video frame at f=45, got R=${rLate} G=${gLate}`);
   });
 
+  // Until 0.2.10 every clip was drawn over the whole page, upright, where it was at the start.
+  it('keeps a clip under what lies on it, and moves, turns and fades it with the page', async () => {
+    const run = (...args) => execFileSync(ffmpegBin, ['-v', 'error', '-y', ...args], { windowsHide: true });
+    run('-f', 'lavfi', '-i', 'color=red:s=160x90:r=30:d=1', '-pix_fmt', 'yuv420p', '-c:v', 'libx264', path.join(tmpDir, 'red.mp4'));
+    // A 200x100 clip at 100,100 with a green tape at 130,120 (40x40), which is on none of its corners.
+    const page = (css, script = '', attrs = '') => `<!doctype html><style>html,body{margin:0;height:100%;overflow:hidden;background:#000}
+      .card{position:absolute;left:100px;top:100px;width:200px;height:100px}video{display:block;width:100%;height:100%;object-fit:fill}
+      .tape{position:absolute;left:30px;top:20px;width:40px;height:40px;background:#0f0}${css}</style>
+      <div class="card"><video src="red.mp4" muted ${attrs}></video><div class="tape"></div></div>${script}`;
+    const seek = (code) => `<script>const v = document.querySelector('video'), card = document.querySelector('.card'); window.seek = (t) => { ${code} };</script>`;
+    const RED = [255, 0, 0]; const GREEN = [0, 255, 0]; const BLACK = [0, 0, 0];
+    const cases = [
+      ['still', page(''), [[150, 140, GREEN], [250, 150, RED], [90, 150, BLACK]]],
+      ['css', page('.card{animation:m 1s linear both}@keyframes m{to{left:300px}}'), [[250, 140, GREEN], [380, 150, RED], [150, 150, BLACK]]],
+      ['raf', page('', '<script>requestAnimationFrame(function f(n) { document.querySelector(".card").style.left = `${100 + n / 5}px`; requestAnimationFrame(f); });</script>'), [[250, 140, GREEN], [380, 150, RED], [150, 150, BLACK]]],
+      // A quarter turn about its middle (200,150): 100 wide, 200 high. Its tape goes to 190..230, 80..120.
+      ['turned', page('', seek("card.style.transform = 'rotate(90deg)'")), [[210, 100, GREEN], [200, 230, RED], [120, 150, BLACK]]],
+      ['faded', page('.half{opacity:.5}', seek("v.classList.toggle('half', t > 0.2)")), [[150, 140, GREEN], [250, 150, [128, 0, 0]]]],
+      ['hidden', page('.gone{visibility:hidden}', seek("v.classList.toggle('gone', t > 0.2)")), [[150, 140, GREEN], [250, 150, BLACK]]],
+      // The card has no position, so it would not cut off a positioned picture. Its corner is at 100,100.
+      ['round', page('body{padding:100px}.card{overflow:hidden;border-radius:40px}.tape{display:none}').replaceAll(/position:absolute;left:\d+px;top:\d+px;/g, ''), [[104, 104, BLACK], [150, 150, RED]]],
+      ['grid', page('.card{display:grid}.card>*{grid-area:1/1;min-height:0}.tape{position:static;margin:20px 0 0 30px}'), [[150, 140, GREEN], [250, 150, RED]]]
+    ];
+    for (const [name, html, points] of cases) {
+      const entry = path.join(tmpDir, `over-${name}.html`);
+      const out = path.join(tmpDir, `over-${name}.mp4`);
+      fs.writeFileSync(entry, html);
+      await render({ entry, output: out, width: W, height: H, fps: 30, duration: 0.8, workers: 1 });
+      const { buf, frameSize } = decodeRgbFrames(out, W, H);
+      for (const [x, y, want] of points) {
+        const o = 15 * frameSize + (y * W + x) * 3; // at 0.5 s
+        const got = [...buf.subarray(o, o + 3)];
+        assert.ok(got.every((c, k) => Math.abs(c - want[k]) < 40), `${name}: ${got} at ${x},${y}, want ${want}`);
+      }
+    }
+  });
+
+  // Four clips that turn from white to their own colour after 0.5 s; the page shows 0.2 s of each from there.
+  it('shows the right piece of each clip when the page seeks its clips itself', async () => {
+    const colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    colors.forEach((c, k) => execFileSync(ffmpegBin, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=white:s=160x90:r=30:d=0.5', '-f', 'lavfi', '-i',
+      `color=0x${c.map((x) => x.toString(16).padStart(2, '0')).join('')}:s=160x90:r=30:d=1`, '-filter_complex', '[0][1]concat,format=yuv420p', '-c:v', 'libx264', path.join(tmpDir, `cut${k}.mp4`)], { windowsHide: true }));
+    const setup = {
+      all: `const vs = [0, 1, 2, 3].map((k) => { const v = add(k); v.style.display = 'none'; return v; });
+        const show = (k, s) => { vs.forEach((v, n) => { v.style.display = n === k ? 'block' : 'none'; }); vs[k].currentTime = s; };`, // waits for nothing
+      made: `let v = null, now = -1; const show = async (k, s) => { if (k !== now) { if (v) v.remove(); v = add(now = k); await on(v, 'loadeddata'); } await go(v, s); };`,
+      switched: `const v = add(0); let now = 0; const show = async (k, s) => { if (k !== now) { v.src = 'cut' + (now = k) + '.mp4'; await on(v, 'loadeddata'); } await go(v, s); };`
+    };
+    for (const [name, code] of Object.entries(setup)) {
+      const entry = path.join(tmpDir, `cuts-${name}.html`);
+      fs.writeFileSync(entry, `<!doctype html><style>html,body{margin:0;height:100%;overflow:hidden;background:#000}video{position:absolute;inset:0;width:100%;height:100%;object-fit:fill}</style><body><script>
+        const on = (v, e) => new Promise((r) => v.addEventListener(e, r, { once: true }));
+        const add = (k) => { const v = document.createElement('video'); v.muted = true; v.src = 'cut' + k + '.mp4'; document.body.append(v); return v; };
+        const go = (v, s) => { const p = on(v, 'seeked'); v.currentTime = s; return p; };
+        ${code}
+        window.seek = (t) => { const k = Math.min(3, Math.floor(t * 5 + 1e-6)); return show(k, 0.51 + t - k / 5); };</script>`);
+      const hashes = [];
+      for (const workers of [1, 2]) {
+        const out = path.join(tmpDir, `cuts-${name}-${workers}.mp4`);
+        await render({ entry, output: out, width: W, height: H, fps: 30, duration: 0.8, workers, segmentSeconds: 0.4 });
+        hashes.push(sha256File(out));
+        const { buf, frameSize, count } = decodeRgbFrames(out, W, H);
+        assert.equal(count, 24);
+        for (let i = 0; i < count; i++) {
+          const o = i * frameSize + ((H >> 1) * W + (W >> 1)) * 3;
+          const got = [...buf.subarray(o, o + 3)];
+          const want = colors[Math.floor(i / 6)];
+          assert.ok(got.every((c, k) => Math.abs(c - want[k]) < 40), `${name}, ${workers} worker(s), frame ${i}: ${got}, want ${want}`);
+        }
+      }
+      assert.equal(hashes[0], hashes[1], `${name}: the same video with one worker and with two`);
+    }
+  });
+
+  // The native NVDEC driver would draw the first one lying down and stop early in the second.
+  it('turns a rotated clip and plays a fragmented one to its end', async () => {
+    const run = (...args) => execFileSync(ffmpegBin, ['-v', 'error', '-y', ...args], { windowsHide: true });
+    const clip = (name) => path.join(tmpDir, name);
+    run('-f', 'lavfi', '-i', 'color=red:s=128x64:r=30:d=1', '-f', 'lavfi', '-i', 'color=blue:s=128x64:r=30:d=1', '-filter_complex', '[0][1]hstack,format=yuv420p', '-c:v', 'libx264', clip('flat.mp4'));
+    run('-display_rotation', '-90', '-i', clip('flat.mp4'), '-c', 'copy', clip('rotated.mp4'));
+    run('-f', 'lavfi', '-i', 'color=red:s=128x64:r=30:d=1', '-f', 'lavfi', '-i', 'color=blue:s=128x64:r=30:d=1', '-filter_complex', '[0][1]concat,format=yuv420p', '-c:v', 'libx264', '-bf', '0', '-g', '15', '-movflags', 'frag_keyframe+empty_moov', clip('fragments.mp4'));
+    const isRed = ([r, g, b]) => r > 180 && g < 90 && b < 90;
+    const isBlue = ([r, g, b]) => b > 180 && r < 90 && g < 90;
+    for (const name of ['rotated', 'fragments']) {
+      const entry = path.join(tmpDir, `${name}.html`);
+      fs.writeFileSync(entry, `<!doctype html><style>html,body{margin:0;height:100%;overflow:hidden;background:#000}video{display:block;width:100%;height:100%;object-fit:fill}</style><video src="${name}.mp4" muted></video>`);
+      const out = path.join(tmpDir, `${name}-out.mp4`);
+      await render({ entry, output: out, width: W, height: H, fps: FPS, duration: name === 'rotated' ? 0.5 : 2, workers: 1 });
+      const decoded = decodeRgbFrames(out, W, H);
+      const at = (i, y) => { const o = i * decoded.frameSize + (y * W + (W >> 1)) * 3; return [...decoded.buf.subarray(o, o + 3)]; };
+      if (name === 'rotated') assert.ok(isRed(at(10, H >> 2)) && isBlue(at(10, (H * 3) >> 2)), `rotated: ${at(10, H >> 2)} above ${at(10, (H * 3) >> 2)}`);
+      else assert.ok(isRed(at(28, H >> 1)) && isBlue(at(31, H >> 1)) && isBlue(at(59, H >> 1)), `fragments: ${at(28, H >> 1)}, ${at(31, H >> 1)}, ${at(59, H >> 1)}`);
+    }
+  });
+
   // Two output frames per video frame: the first frames of each segment reuse the video frame the
   // segment warm-up already drew. macOS GPU capture dropped the <video> on those frames.
   it('keeps the <video> in the first frames of every segment when output fps is twice the clip fps', async () => {

@@ -13,10 +13,11 @@ import { createRequire } from 'node:module';
 import { after, before, describe, it } from 'node:test';
 import { render, resolveAudioTrackForEntry, resolveFfmpeg } from '../dist/index.js';
 import { mixArgs, parseHtml, planHyperframesAudio } from '../dist/hyperframes-audio.js';
+import { clipCodec, clipsIn, needsConversion } from '../dist/hyperframes-clips.js';
 
 const require = createRequire(import.meta.url);
 const timing = require('../electron/hf-timing.cjs');
-const { scopeSelectorList, resolveAsset } = require('../electron/hyperframes.cjs');
+const { scopeSelectorList, resolveAsset, loadsOwnRuntime } = require('../electron/hyperframes.cjs');
 
 const W = 320;
 const H = 180;
@@ -114,6 +115,42 @@ describe('HyperFrames scene scoping', () => {
     assert.equal(resolveAsset(win, 'compositions/a.html', 'assets/x.png'), 'assets/x.png');
     assert.equal(resolveAsset(win, 'compositions/a.html', 'https://x.test/a.png'), 'https://x.test/a.png');
     assert.equal(resolveAsset(win, 'compositions/a.html', '#clip'), '#clip');
+  });
+});
+
+describe('HyperFrames clips', () => {
+  it('finds the local clips of a page and how much of each it needs', () => {
+    for (const f of ['a.mov', 'scenes/b c.mov', 'd.mov']) write(`find/${f}`, '');
+    const root = path.join(dir, 'find');
+    const found = (text, from = '') => clipsIn(text, from, root).map((c) => [path.relative(root, c.file).replace(/\\/g, '/'), c.until]);
+    assert.deepEqual(found('<video src="a.mov?x=1" data-media-start="2" data-duration="3"></video><video src=\'gone.mov\'></video><img src="d.mov">'), [['a.mov', 6]]);
+    assert.deepEqual(found('<video loop src="a.mov" data-duration="3"></video><video src="a.mov" data-playback-rate="2" data-duration="3"></video>'), [['a.mov', null], ['a.mov', null]]);
+    assert.deepEqual(found('<video data-duration="1"><source src="b%20c.mov" type="video/quicktime"><source src="https://x.test/e.mov"></video><video src="d.mov"></video>', 'scenes/s.html'), [['scenes/b c.mov', 2], ['d.mov', null]]);
+  });
+
+  it('converts only what Chromium cannot play', () => {
+    const clip = (name, ...codec) => {
+      const file = path.join(dir, name);
+      ffmpeg('-f', 'lavfi', '-i', 'color=red:s=32x32:r=30:d=0.1', ...codec, file);
+      return file;
+    };
+    for (const [file, codec, convert] of [
+      [clip('c.mp4', '-c:v', 'libx264', '-pix_fmt', 'yuv420p'), 'avc1', false],
+      [clip('c.mov', '-c:v', 'prores_ks'), 'apch', true],
+      [clip('c.webm', '-c:v', 'libvpx-vp9'), 'V_VP9', false],
+      [clip('c.avi', '-c:v', 'mpeg4'), null, true],
+      [write('c.txt.mp4', 'no video'), null, false]
+    ]) {
+      assert.equal(clipCodec(file), codec, file);
+      assert.equal(needsConversion(file), convert, file);
+    }
+  });
+
+  it('knows a runtime it can take out of the page from one it cannot', () => {
+    assert.equal(loadsOwnRuntime('<script src="https://x.test/hyperframe.runtime.iife.js"></script>'), false);
+    assert.equal(loadsOwnRuntime('<script data-hyperframes-preview-runtime="1" src="/api/hyperframe.runtime.js"></script>'), false);
+    assert.equal(loadsOwnRuntime('<script type="module">import { play } from "https://x.test/@hyperframes/player";</script>'), true);
+    assert.equal(loadsOwnRuntime('<p>made with @hyperframes/core</p>'), false);
   });
 });
 
@@ -247,6 +284,108 @@ describe('HyperFrames renders', () => {
     near(at(33, 105, 45), [0, 0, 255], 'source second 1.1', 24);
     near(at(33, 130, 70), [255, 255, 255], 'a later element covers the video');
     near(at(46, 105, 45), [0, 0, 0], 'after the clip');
+  });
+
+  // Frame n of these clips is a flat grey of 7 * n, so a picture tells which source frame it is.
+  const greys = (name, ...codec) => {
+    fs.mkdirSync(path.join(dir, 'clips'), { recursive: true });
+    ffmpeg('-f', 'lavfi', '-i', "nullsrc=s=64x64:r=30:d=1,geq=lum='16+6*N':cb=128:cr=128,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv",
+      ...codec, path.join(dir, 'clips', name));
+  };
+  const X264 = ['-c:v', 'libx264', '-crf', '4', '-pix_fmt', 'yuv420p'];
+  const videoAt = (name, left, attrs = '') => `<video id="v${left}" muted src="${name}" data-start="0.5" data-duration="1.2" ${attrs} style="position:absolute;left:${left}px;top:40px;width:64px;height:64px"></video>`;
+  // Shown from output frame 15 to 50: the thirty frames of the clip, then its last one.
+  const follows = (at, x, what) => {
+    near(at(14, x, 70), [0, 0, 0], `${what}: before the clip`);
+    for (const i of [15, 16, 29, 43, 44, 50]) {
+      const grey = Math.min(29, i - 15) * 6 * 255 / 219;
+      near(at(i, x, 70), [grey, grey, grey], `${what}: output frame ${i}`, 3);
+    }
+    near(at(51, x, 70), [0, 0, 0], `${what}: after the clip`);
+  };
+
+  it('plays the clips of a page however the page is driven', async () => {
+    greys('a.mp4', ...X264);
+    // What HyperFrames' runtime does to a page it runs on: it owns the clips and stops them.
+    write('clips/lib/hyperframe.runtime.iife.js', 'window.runtimeRan = true; window.__hf = {}; window.__player = { getDuration: () => 2, renderSeek() { document.querySelector("video").currentTime = 0; } };');
+    const box = '<div class="box" id="m" style="background:#0f0"></div>';
+    const move = 'document.getElementById("m").style.left = t * 100 + "px"; if (window.runtimeRan) document.body.innerHTML = "";';
+    const pages = {
+      runtime: ['<script src="lib/hyperframe.runtime.iife.js?v=2"></script>', `<script>window.__timelines.main = bar(document.getElementById("m"));</script>`],
+      'runtime and a window.seek that calls it': ['<script src="lib/hyperframe.runtime.iife.js"></script>', `<script>window.seek = (t) => { window.__hf.seek(t); window.__player.renderSeek(t); ${move} };</script>`],
+      'window.seek': ['', `<script>window.seek = (t) => { ${move} };</script>`],
+      '__hf.seek': ['', `<script>window.__hf = { duration: 2, seek(t) { ${move} document.querySelector('video').currentTime = 0; } };</script>`]
+    };
+    for (const [what, [head, script]] of Object.entries(pages)) {
+      const entry = write('clips/index.html', indexPage(box + videoAt('a.mp4', 100), script).replace('</head>', `${head}</head>`));
+      const out = path.join(dir, 'driven.mp4');
+      await render({ ...base, entry, output: out, workers: 2, segmentSeconds: 0.5 });
+      const at = frames(out);
+      near(at(30, 110, 10), [0, 255, 0], `${what}: the page moves too`);
+      follows(at, 130, what);
+    }
+  });
+
+  it('plays fragmented MP4, WebM, ProRes and GIF clips', async () => {
+    greys('fragments.mp4', ...X264, '-bf', '0', '-g', '10', '-movflags', 'frag_keyframe+empty_moov');
+    greys('vp9.webm', '-c:v', 'libvpx-vp9', '-lossless', '1', '-pix_fmt', 'yuv420p');
+    greys('prores.mov', '-c:v', 'prores_ks', '-pix_fmt', 'yuv422p10le');
+    // Four frames of 0.1 s, for ever: red, green, blue, white.
+    ffmpeg('-f', 'lavfi', '-i', "color=red:s=64x64:r=10:d=0.4,format=rgb24,geq=r='255*(eq(N,0)+eq(N,3))':g='255*(eq(N,1)+eq(N,3))':b='255*(eq(N,2)+eq(N,3))'", '-loop', '0', path.join(dir, 'clips', 'four.gif'));
+    const entry = write('clips/index.html', indexPage(`${videoAt('fragments.mp4', 0)}${videoAt('vp9.webm', 64)}${videoAt('prores.mov', 128)}
+      <img src="four.gif" data-start="0.5" style="position:absolute;left:192px;top:40px;width:64px;height:64px">`));
+    const outs = [1, 2].map((workers) => path.join(dir, `formats${workers}.mp4`));
+    for (const [i, output] of outs.entries()) {
+      const res = await render({ ...base, entry, output, workers: i + 1, segmentSeconds: 0.5 });
+      assert.deepEqual(res.warnings ?? [], []);
+    }
+    assert.equal(sha256(outs[0]), sha256(outs[1]));
+    const at = frames(outs[0]);
+    follows(at, 30, 'fragmented MP4');
+    follows(at, 94, 'WebM');
+    follows(at, 158, 'ProRes');
+    near(at(14, 220, 70), [0, 0, 0], 'before the GIF');
+    for (const [i, color] of [[15, [255, 0, 0]], [18, [0, 255, 0]], [23, [0, 0, 255]], [24, [255, 255, 255]], [27, [255, 0, 0]], [59, [0, 0, 255]]]) near(at(i, 220, 70), color, `GIF, output frame ${i}`, 24);
+  });
+
+  it('turns a clip by its rotation and keeps the transparency of a WebM', async () => {
+    fs.mkdirSync(path.join(dir, 'clips'), { recursive: true });
+    const clip = (name) => path.join(dir, 'clips', name);
+    ffmpeg('-f', 'lavfi', '-i', 'color=red:s=64x32:r=30:d=1,format=yuv444p,drawbox=x=32:w=32:h=32:color=blue:t=fill,format=yuv420p', '-c:v', 'libx264', clip('flat.mp4'));
+    ffmpeg('-display_rotation', '-90', '-i', clip('flat.mp4'), '-c', 'copy', clip('turned.mp4'));
+    ffmpeg('-f', 'lavfi', '-i', "color=white:s=64x64:r=30:d=1,format=rgba,geq=r=255:g=255:b=255:a='255*lt(X,32)'", '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', clip('half.webm'));
+    const entry = write('clips/index.html', indexPage(`<div class="box" style="left:100px;top:40px;width:64px;height:64px;background:#0f0"></div>
+      <video id="t" muted src="turned.mp4" data-start="0" style="position:absolute;left:0;top:40px;width:32px;height:64px"></video>
+      <video id="h" muted src="half.webm" data-start="0" style="position:absolute;left:100px;top:40px;width:64px;height:64px"></video>`));
+    const out = path.join(dir, 'turned.mp4');
+    await render({ ...base, entry, output: out, workers: 1, duration: 0.5 });
+    const at = frames(out);
+    near(at(10, 16, 50), [255, 0, 0], 'the left half is on top', 40);
+    near(at(10, 16, 95), [0, 0, 255], 'the right half is below', 40);
+    near(at(10, 110, 70), [255, 255, 255], 'opaque', 24);
+    near(at(10, 150, 70), [0, 255, 0], 'transparent', 24);
+  });
+
+  it('puts back what was moved by hand in Studio', async () => {
+    // GSAP writes its own translate, width and rotate; bar() stands in for it.
+    const entry = write('studio/index.html', indexPage(`<div class="box" id="m" data-hf-studio-path-offset="true" data-hf-studio-box-size="true" style="background:#0f0;--hf-studio-offset-x:80px;--hf-studio-offset-y:50px;--hf-studio-width:60px"></div>`,
+      `<script>const m = document.getElementById("m"); window.__timelines.main = { pause() {}, totalTime() { m.style.translate = 'none'; m.style.width = '10px'; m.style.transform = 'translate(200px, 0px)'; return this; } };</script>`));
+    const out = path.join(dir, 'studio.mp4');
+    await render({ ...base, entry, output: out, workers: 1, duration: 0.5 });
+    const at = frames(out);
+    near(at(5, 85, 60), [0, 255, 0], 'moved');
+    near(at(5, 135, 60), [0, 255, 0], 'wider');
+    near(at(5, 145, 60), [0, 0, 0], 'the transform does not move it again');
+  });
+
+  it('fails when a clip is missing or is not a video', async () => {
+    write('clips/text.mp4', 'not a video');
+    for (const [name, message] of [['gone.mp4', /#v0 shows nothing: .*gone\.mp4 could not be loaded/], ['text.mp4', /#v0 shows nothing/]]) {
+      const entry = write('clips/index.html', indexPage(`<div class="box" style="background:#fff"></div>${videoAt(name, 0)}`));
+      await assert.rejects(render({ ...base, entry, output: path.join(dir, 'gone.mp4'), workers: 1, duration: 0.5 }), message);
+      const res = await render({ ...base, entry, output: path.join(dir, 'gone.mp4'), workers: 1, duration: 0.5, allowStatic: true });
+      assert.match((res.warnings ?? []).join('\n'), message);
+    }
   });
 
   it('seeks CSS animations, Lottie players and hf-seek listeners', async () => {

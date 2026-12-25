@@ -136,7 +136,7 @@ Keep the numbers honest:
 | `electron/arc-acc.cjs`, `native/arc/` (built by `native/arc/build.sh`, not committed) | Linux zero-copy engine: dma-buf → VA-API (`SEEK2MP4_ARC=1`) | 🔵 `docs/cpu-backend.md` "Linux zero-copy on Intel Arc (opt-in)" ~1.3k |
 | `src/pool.ts` | Workers, segments, shared queue, stealing | 🔵 `docs/architecture.md` "Process & GPU model", item 1 ~2k · 🟣 r28, r33, r46 |
 | `electron/virtual-time.cjs` | Virtual clock for pages without `window.seek` | 🔵 `docs/pages.md` "Pages without `window.seek` (virtual time)" ~1.5k · 🟣 r26, r30, r44, r47 |
-| `electron/media-seek.cjs`, `electron/video-source-redirect.cjs` | Seek adapters, `<video>` | 🟣 r02, r19, r42 |
+| `electron/media-seek.cjs`, `electron/webm-demux.cjs`, `electron/video-source-redirect.cjs` | Seek adapters, `<video>` | 🟣 r02, r19, r42 |
 | `electron/composite-transforms.cjs` | Cached layers for moving elements | 🟣 r28, r30, r36 |
 | `electron/hyperframes.cjs`, `electron/hf-*.cjs`, `src/hyperframes-*.ts`, `electron/vendor/` (built by `scripts/build-hyperframes.mjs`) | HyperFrames adapter | 🔵 `docs/pages.md` "HyperFrames" ~1.5k |
 | `electron/paint-rate.cjs`, `electron/sdft-gate.cjs` | Paint cadence, large canvas text | 🟣 r13, r31, r34 |

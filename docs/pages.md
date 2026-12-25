@@ -25,7 +25,7 @@ With the default `--seek auto`, seek2mp4 adapts, in this order:
 - a Remotion bundle, or a page exposing `window.remotion_setFrame(frame)` ([Remotion](#remotion));
 - HyperFrames: `window.__hf.seek` / `window.seekTo`, or a composition's `window.__timelines` ([HyperFrames](#hyperframes));
 - virtual time, if the page calls `requestAnimationFrame`, `setTimeout`, or `setInterval` ([virtual time](#pages-without-windowseek-virtual-time));
-- HTML5 `<video>` elements, decoded sequentially on the GPU (native NVDEC on NVIDIA, WebCodecs otherwise);
+- HTML5 `<video>` elements, decoded sequentially on the GPU ([`<video>` on a page](#video-on-a-page));
 - CSS / Web Animations (WAAPI), honoring `playbackRate` (including negative rates / `reverse()`), `startTime`, and `delay`, while leaving scroll-driven (`ScrollTimeline` / `ViewTimeline`) animations driven by scroll position;
 - SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`), including standalone SMIL pages, nested `<svg>` roots, and dynamically inserted `<svg>` elements.
 
@@ -58,6 +58,18 @@ seek2mp4 render player.html -o out.mp4 --element "#stage" --fps 60 --duration 60
 
 The page's clock then runs on virtual time, so the render is deterministic and byte-identical across worker counts. A player that measures its first `dt` from the frame after the click (`if (!lastTs) lastTs = ts`) starts one frame late, as it does in a browser. Sound the page makes with Web Audio is not recorded.
 
+### `<video>` on a page
+
+On any page that is not a HyperFrames composition, seek2mp4 decodes each clip itself and shows its frames on a `<canvas>` right after the hidden `<video>`:
+
+- **It stays part of the page.** A caption, a frame or a tape that lies on the clip stays on it, and the clip moves, turns, fades and is cut off with the elements around it.
+- **A clip your code does not seek shows the time of the film,** from its first frame at 0. A later `play()` does not change that.
+- **A clip your code seeks** (`video.currentTime = s`) shows that time, whether or not `window.seek(t)` waits for `seeked`. The code may use dozens of clips, make a `<video>` when it needs one, or give it another `src`.
+- **The extra element counts in CSS:** `video + .caption` and `:last-child` can stop matching. Use a class, or `video ~ .caption`.
+- **In plain block layout,** something that overlaps the clip only through a negative margin needs `position: relative` to stay on top. Grid and flex items do not.
+
+On NVIDIA GPUs, a page that shows one local MP4 and nothing else (no script, no animation) skips Chromium for the picture ([internals](internals.md#native-video-decoding-nvdec)).
+
 ### Pages without `window.seek` (virtual time)
 
 Ordinary web animation pages that do not define `window.seek(t)` are driven by a deterministic preload virtual-time shim (`electron/virtual-time.cjs`), installed before any page script executes so libraries that bind `Date.now` or `performance.now` at import time use the virtual clock.
@@ -70,7 +82,7 @@ Ordinary web animation pages that do not define `window.seek(t)` are driven by a
 - SVG SMIL (`<animate>`, `<animateTransform>`, `<animateMotion>`, `<set>`, including nested `<svg>` roots and elements added during playback) are paused and seeked via `setCurrentTime(t)` on every frame.
 - View Transitions (`document.startViewTransition()`) are supported: seek2mp4 isolates its internal frame markers (`#__mk` / `#__mk2`) from the root view-transition snapshot and hides marker pseudo-animations from `document.getAnimations()`.
 - `<audio>` elements (`play`, `pause`, `currentTime`, `paused`, `ended`, `timeupdate`, `playbackRate`) and `AudioContext.currentTime` (excluding `OfflineAudioContext`) are virtualized against virtual time so audio-synced visuals and Howler (HTML5 and WebAudio modes) stay locked to the capture timeline across workers (opt out via `SEEK2MP4_VIRTUAL_AUDIO=0`). Web Audio synthesis/DSP (`AudioContext` / `AnalyserNode`) still runs on Chromium's real-time audio clock and emits a non-fatal warning to stderr, `RenderResult.warnings`, and `--stats`.
-- `<video>` elements (visible, `display: none`, or created in JS without attaching to the DOM, including multiple videos) are seeked **before** the virtual-time step and before `window.seek(t)`, and pixel reads via Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`, `texSubImage2D`, `texImage3D`, `texSubImage3D`), and WebGPU (`copyExternalImageToTexture`, `importExternalTexture`) are redirected to the active decoded WebCodecs `VideoFrame` (opt out via `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0`). Pages that only display `<video>` in the DOM continue using the native NVDEC / overlay path unchanged.
+- `<video>` elements (visible, `display: none`, or created in JS without attaching to the DOM, including multiple videos) are seeked **before** the virtual-time step and before `window.seek(t)`, and pixel reads via Canvas 2D (`drawImage`, `createPattern`), `createImageBitmap()`, WebGL 1/2 (`texImage2D`, `texSubImage2D`, `texImage3D`, `texSubImage3D`), and WebGPU (`copyExternalImageToTexture`, `importExternalTexture`) are redirected to the active decoded WebCodecs `VideoFrame` (opt out via `SEEK2MP4_VIDEO_SOURCE_REDIRECT=0`). See [`<video>` on a page](#video-on-a-page).
 - `document.hidden = false`, `document.visibilityState = 'visible'`, and a seeded PRNG (`sfc32` for `Math.random`, `crypto.getRandomValues`, `crypto.randomUUID`, opt out via `SEEK2MP4_SEED_RANDOM=0`) are always active.
 
 **Verified libraries:**
@@ -123,18 +135,24 @@ seek2mp4 does not load HyperFrames' runtime. `electron/hyperframes.cjs` does its
 
 - **Scene files.** Every `data-composition-src` host gets its scene's markup, CSS and scripts, nested scenes included. Scenes may share ids and class names: a scene's CSS, `document`, `window.__timelines` and `gsap` selectors only reach its own host. `../assets/x.png` counts from the scene file, `assets/x.png` from the project. Render the `index.html`; a scene file alone is refused.
 - **Time.** Each GSAP timeline in `window.__timelines` runs on the clock of its composition. `data-start` is a number or a reference (`"intro"`, `"intro + 0.5"`) and counts from the start of the composition the element is in. A timed parent that is not a composition adds nothing. An element with `data-start` is visible from there for `data-duration` seconds (or to `data-end`).
-- **Media.** `<video data-start>` is decoded frame-accurately and drawn in its own place, so text can lie over it; `data-media-start`, `data-playback-rate`, speed ramps and `loop` work. Media on other servers is downloaded once before the render.
+- **Media.** `<video data-start>` is decoded frame-accurately and drawn in its own place, so text can lie over it; `data-media-start`, `data-playback-rate`, speed ramps and `loop` work. MP4 (fragmented and rotated files too), WebM and Matroska clips are read directly, transparent WebM included. A clip Chromium cannot play (ProRes, DNxHD, MPEG-2, AVI; HEVC on the CPU backend) is converted once with ffmpeg before the render, when its name is in the HTML. An animated GIF, WebP, PNG or AVIF in an `<img>` follows the film, not the clock of the browser. Media on other servers is downloaded once before the render.
 - **Sound.** `--audio auto` mixes every `<audio>` and unmuted `<video>` clip into one AAC track (needs ffmpeg): volume, fades, offsets, speed, `data-automation` lanes, `data-fx-chain` effects, `hf-audio-group`, effects on the root, and volume that a timeline or script changes. Without `--audio` the output is silent and seek2mp4 says so.
-- **Looks.** `data-color-grading`, `data-vfx-chain`, `data-motion-blur`, Studio's custom eases and position edits, and the shader transitions of `@hyperframes/shader-transitions`.
+- **Looks.** `data-color-grading`, `data-vfx-chain`, `data-motion-blur`, Studio's custom eases, what was moved, resized or turned by hand in Studio, and the shader transitions of `@hyperframes/shader-transitions`.
 - **Also driven:** CSS animations, Web Animations, Lottie (`lottie-web`, or players in `window.__hfLottie`), anime.js, and `hf-seek` listeners (three.js, WebGPU). `window.__hf.buildReady` promises are awaited before the first frame. Variables: `--variables '{"title":"Hi"}'` (or a JSON file), `data-composition-variables`, `data-variable-values`, `getVariables()`, `data-var-text`, `data-var-src`, and `var(--id)`.
 
-A missing scene file, a scene script that throws, a scene that registers no timeline within 5 s, a failed `buildReady` promise or a film in which nothing is ever drawn fails the render (`--allow-static` accepts the last one).
+A clip that is missing or cannot be played, a missing scene file, a scene script that throws, a scene that registers no timeline within 5 s, a failed `buildReady` promise or a film in which nothing is ever drawn fails the render (`--allow-static` accepts the last one, and turns a clip that cannot be shown into a warning).
 
 **Fonts:** as in HyperFrames, web fonts that a composition names in its HTML files without an `@font-face` come from Google Fonts (not those that only a linked `.css` file names), and a font list that starts with a generic family (`sans-serif`, `system-ui`, `monospace`...) gets Inter in front. Each font comes as one file with the characters of the project, also for a Google Fonts link in the page, so that accented words (Vietnamese) keep their kerning and lines break where HyperFrames breaks them. The names of the fonts and the set of characters the project uses go to Google in the request; the files are kept, so later renders work offline. To avoid the request, declare the fonts with `@font-face` and a local file. A warning lists fonts that could not be found.
 
 **Different from HyperFrames:** the output is SDR H.264 also for HDR sources; there is no alpha (WebM, ProRes) or GIF output; speed ramps in the sound use another time stretch (ffmpeg's `atempo`), with the same timing and loudness; the noise blocks of a shader transition such as `glitch` can fall elsewhere; the `box-shadow` of a `<video>` is drawn; `monospace` on Windows is Consolas, as in Chrome, where `hyperframes render` draws Courier New.
 
-Checked on Windows (RTX 3060 Laptop GPU) against `hyperframes render` 0.10.60 on the same machine, with HyperFrames' own test projects and catalog: eleven template films, compared frame by frame at their own frame rate, have a lowest PSNR of 27-43 dB each and a median of 30-48 dB. The two lowest have a `<video>` with a `box-shadow`, which HyperFrames loses and seek2mp4 draws. Audio with volume lanes, effects, groups and scripted volume has the same timing, with a difference of -51 to -85 dB. Of the 213 catalog blocks, 209 render (not compared); three are scene files without an `index.html`, one lacks an image in the repository. A page that loads HyperFrames' runtime itself is driven through `__hf.seek`. If the page also defines `window.seek(t)`, it is called after the scenes are in place.
+Checked on Windows (RTX 3060 Laptop GPU) against `hyperframes render` 0.10.60 on the same machine, with HyperFrames' own test projects and catalog: eleven template films, compared frame by frame at their own frame rate, have a lowest PSNR of 27-43 dB each and a median of 30-48 dB. The two lowest have a `<video>` with a `box-shadow`, which HyperFrames loses and seek2mp4 draws. Audio with volume lanes, effects, groups and scripted volume has the same timing, with a difference of -51 to -85 dB. Of the 213 catalog blocks, 209 render (not compared); three are scene files without an `index.html`, one lacks an image in the repository. Clips were checked against `hyperframes render` 0.10.63 on 39 small pages (codecs, containers, trims, speeds, loops, GIF, and the kinds of page below): on 37 of them every output frame shows the same source frame. With a 29.97 fps clip in a 30 fps film the two round some frames differently (45 of 150), and on the page that draws its clip into a canvas HyperFrames shows no picture.
+
+**Pages that move themselves:**
+
+- **HyperFrames' runtime in a `<script src>`:** seek2mp4 takes it out before it runs, as `hyperframes render` does, and drives the page like any other.
+- **`window.seek(t)`:** runs after the scenes, the timelines and the clips are in place. It may call `__hf.seek` or `__player.renderSeek`; they have nothing left to do.
+- **`window.__hf.seek(t)`, or a runtime that comes with a module or a bundle:** that seek moves the page, and seek2mp4 places the frames of its clips by `data-start` and the other attributes.
 
 ## Determinism
 

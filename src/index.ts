@@ -124,10 +124,10 @@ interface PreparedComposition extends PageComposition { project: HyperframesProj
 
 // A HyperFrames project names fonts, and may be served over http: read its files before the page opens.
 // Dispose the project when the render is over: the page reads its copies of remote media.
-async function prepareComposition(entry: string, seek: SeekMode | undefined, fps: number, variables?: HyperframesVariables, opts: { media?: boolean; sound?: boolean } = {}): Promise<PreparedComposition> {
+async function prepareComposition(entry: string, seek: SeekMode | undefined, fps: number, variables?: HyperframesVariables, opts: { media?: boolean; sound?: boolean; ffmpegPath?: string } = {}): Promise<PreparedComposition> {
   const none: PreparedComposition = { project: null, warnings: [] };
   if (seek !== undefined && seek !== 'auto' && seek !== 'hyperframes') return none;
-  const project = await loadHyperframesProject(entry, { variables, ...opts });
+  const project = await loadHyperframesProject(entry, { variables, media: opts.media, sound: opts.sound, ffmpeg: () => resolveFfmpeg(opts.ffmpegPath) });
   if (!project) return none;
   const sheet = await hyperframesFontSheet(project.texts, { styles: project.styles, remote: project.baseUrl !== null });
   const missing = sheet?.unavailable ?? [];
@@ -2581,7 +2581,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { sound: Boolean(options.audio) && options.audio !== 'none' });
+  const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { sound: Boolean(options.audio) && options.audio !== 'none', ffmpegPath: options.ffmpegPath });
   const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
   const audioWarnings: string[] = [...composition.warnings];
   const audioTempFiles: string[] = [];
@@ -2811,7 +2811,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     if (options.atlas && !url.startsWith('file:')) {
       throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
     }
-    const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables);
+    const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { ffmpegPath: options.ffmpegPath });
     const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
     const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
     const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
@@ -3029,7 +3029,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
       validateVariables(job.variables);
-      const composition = await prepareComposition(job.entry ?? jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { sound: Boolean(job.audio) && job.audio !== 'none' });
+      const composition = await prepareComposition(job.entry ?? jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { sound: Boolean(job.audio) && job.audio !== 'none', ffmpegPath: options.ffmpegPath });
       const seekWire = jobWire(job, composition);
       const audioWarnings: string[] = [...composition.warnings];
       const outPath = path.resolve(job.output);
@@ -3206,7 +3206,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
         }
         activeUrl = jobUrl;
-        const composition = await prepareComposition(jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables);
+        const composition = await prepareComposition(jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { ffmpegPath: options.ffmpegPath });
         const seekWire = jobWire(job, composition);
         const jobTmpDir = path.join(tmpDir, `stream-${++jobCounter}`);
         fs.mkdirSync(jobTmpDir, { recursive: true });

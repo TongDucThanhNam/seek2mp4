@@ -387,6 +387,7 @@ const runSegmentImpl = (segCfg) => new Promise((resolve, reject) => {
     return;
   }
 
+  if (mediaSeek) mediaSeek.segmentStarted();
   let targetCount = times.length;
   // Not 0 when the worker loaded the page again after a lost frame: the engine holds the frames before it.
   const startIdx = Math.max(0, Number(segCfg.startIdx) || 0);
