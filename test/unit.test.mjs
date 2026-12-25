@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it } from './parts.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
@@ -2761,6 +2761,35 @@ describe('page-prep: which controls count as a play button', () => {
     for (const label of ['⏸ Tạm dừng', 'Play/Pause', '↺ Xem lại', 'Replay', '▶ Phát lại', '⏺ Xuất video (.webm)',
       '▶ Export', '🔊 Âm thanh: Bật', '1. Giới thiệu', 'Play the full documentary about the history of film', '']) {
       assert.equal(isPlayLabel(label), false, label);
+    }
+  });
+});
+
+describe('scripts/test.mjs and test/parts.mjs', () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const namesRun = (shard, timing) => {
+    const env = { ...process.env, SEEK2MP4_TEST_SHARD: shard, SEEK2MP4_TEST_TIMING: timing };
+    delete env.NODE_TEST_CONTEXT; // this file runs under node --test itself
+    const r = spawnSync(process.execPath, ['--test', '--test-reporter=tap', path.join(root, 'test', 'fixtures', 'parts-of-the-suite.mjs')], { encoding: 'utf8', env, windowsHide: true });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    return [...r.stdout.matchAll(/^\s*ok \d+ - (.*?)( # SKIP.*)?$/gm)].map((m) => m[1]).filter((n) => /\d$|skipped here|at the top/.test(n));
+  };
+
+  it('runs every test in exactly one part, and the timed ones apart from the others', () => {
+    const plain = ['in a group 1', 'in a group 2', 'in a group 3', 'in a group 4', 'in a group 5', 'skipped here', 'at the top'];
+    const timed = ['timed 1', 'timed 2', 'timed 3'];
+    assert.deepEqual(namesRun('', '').sort(), [...plain, ...timed].sort(), 'a file run by hand runs everything');
+    for (const [timing, all] of [['skip', plain], ['only', timed]]) {
+      const parts = ['1/3', '2/3', '3/3'].map((shard) => namesRun(shard, timing));
+      assert.deepEqual(parts.flat().sort(), [...all].sort(), `timing=${timing}`);
+      assert.ok(parts.every((names) => names.length > 0), 'each part has some');
+    }
+  });
+
+  it('every test file chooses its tests through parts.mjs', () => {
+    // A file that imports node:test would run whole in every part, and its slow tests beside the timed ones.
+    for (const f of fs.readdirSync(path.join(root, 'test')).filter((n) => n.endsWith('.test.mjs'))) {
+      assert.doesNotMatch(fs.readFileSync(path.join(root, 'test', f), 'utf8'), /^import .* from 'node:test'/m, f);
     }
   });
 });

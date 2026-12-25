@@ -28,7 +28,8 @@ A version with a pre-release suffix (`0.3.0-beta.1`) is published under the npm 
 | Job | What it does | Stops the release when |
 | --- | --- | --- |
 | `plan` | `release-check.mjs plan`: reads the registry and the tags on origin | The version is already on npm (nothing to publish); or tag `v<version>` exists on another commit |
-| `test` | The CI workflow: Ubuntu 24.04, Node 22.12.0 (the `engines` minimum) and current 22, ffmpeg from apt, `setup`, the whole test suite | Any test fails. Windows GPU tests skip on Linux with a reason |
+| `test` | The CI workflow: Ubuntu 24.04, Node 22.12.0 (the `engines` minimum) and current 22, ffmpeg from apt, `setup`, the whole test suite in three parts. The push itself does not start CI a second time | Any test fails. Windows GPU tests skip on Linux with a reason |
+| `test-macos` | The macOS workflow: the whole suite on Apple Silicon | Any test fails, or GitHub has no Mac free. In that case the **macOS retry** workflow starts the job again up to three times; after that, use **Re-run failed jobs** |
 | `publish` | `release-check.mjs verify`, then `npm publish --provenance` | Version, lockfile or CHANGELOG disagree; `package.json` has an `os`/`cpu` restriction; the tarball misses a runtime file or ships `src/`, `test/`, `docs/` or secret-shaped files; the tarball, installed into an empty project, fails `--version`, `setup --json` or a 1 s render (checked with ffprobe: h264, 540x960, 30 frames) |
 | `github-release` | Creates tag `v<version>` on the published commit and the GitHub release from the CHANGELOG section | — |
 
@@ -57,4 +58,4 @@ GitHub's runners have no GPU. These are checked by hand before a release that to
 
 - The Windows GPU path (D3D11 capture, NVENC, NVOF): `npm test` on Windows with an NVIDIA GPU.
 - Colab: `scripts/colab-bench.py` on a CPU and a T4 runtime ([cpu-backend.md](cpu-backend.md#colab-what-to-expect)).
-- macOS: CI runs the suite on GitHub's arm64 runners, which are virtual machines. A physical Mac and Intel Macs are not tested. The Mac VM numbers and the options that failed there are in [cpu-backend.md](cpu-backend.md#macos) and research round 62.
+- macOS: the suite runs on GitHub's arm64 runners every night and before a release. They are virtual machines. A physical Mac and Intel Macs are not tested. The Mac VM numbers and the options that failed there are in [cpu-backend.md](cpu-backend.md#macos) and research round 62.

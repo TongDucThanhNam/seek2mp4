@@ -1,18 +1,18 @@
 #!/usr/bin/env node
 // Turns failed tests in a node:test TAP file into GitHub Actions error annotations, so a failure
 // shows its test name and message on the run page (and through the checks API) without opening
-// the log.  Usage: node scripts/ci-annotate.mjs test-results.tap
+// the log.  Usage: node scripts/ci-annotate.mjs <results.tap> [more.tap]
 import fs from 'node:fs';
 
-const file = process.argv[2];
-if (!file || !fs.existsSync(file)) {
-  console.log(`::error title=Tests::no TAP results at ${file || '(none)'}; the test run did not start or crashed`);
-  process.exit(0);
+const files = process.argv.slice(2);
+const missing = files.filter((f) => !fs.existsSync(f));
+if (files.length === 0 || missing.length > 0) {
+  console.log(`::error title=Tests::no TAP results at ${missing.join(', ') || '(none)'}; the test run did not start or crashed`);
 }
 
 const esc = (s) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 const escProp = (s) => esc(s).replace(/:/g, '%3A').replace(/,/g, '%2C');
-const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+const lines = files.filter((f) => !missing.includes(f)).flatMap((f) => fs.readFileSync(f, 'utf8').split(/\r?\n/));
 
 /** The YAML diagnostic block after a test line: `---` ... `...`, at a deeper indent. */
 function diagnostics(start, indent) {
@@ -41,7 +41,9 @@ lines.forEach((line, i) => {
   const d = diagnostics(i, m[1].length);
   // A suite fails because a test inside it failed; that test gets its own annotation.
   if (d.failureType === 'subtestsFailed') return;
-  const loc = /([^\s()]+\.m?[jt]s):(\d+):\d+/.exec(d.location || '');
+  // The line that failed, when the error came through the test file. A test that test/parts.mjs chose
+  // for a shard has that file as its location, which says nothing.
+  const loc = /([^\s()]+\.test\.mjs):(\d+):\d+/.exec(d.stack || '') || /([^\s()]+\.test\.mjs):(\d+):\d+/.exec(d.location || '');
   const props = [`title=${escProp(m[2])}`];
   if (loc) {
     const rel = loc[1].replace(/^file:\/\//, '').replace(/\\/g, '/').replace(new RegExp(`^${process.cwd().replace(/\\/g, '/')}/`), '');
@@ -51,4 +53,4 @@ lines.forEach((line, i) => {
   console.log(`::error ${props.join(',')}::${esc(msg)}`);
   count++;
 });
-if (!count) console.log('::error title=Tests::the test run failed but its TAP output has no failed test (crash or timeout?)');
+if (!count && missing.length < files.length) console.log('::error title=Tests::the test run failed but its TAP output has no failed test (crash or timeout?)');

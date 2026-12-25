@@ -41,9 +41,17 @@ jobs:
     needs: plan
     if: needs.plan.outputs.publish == 'true'
     uses: ./.github/workflows/ci.yml
+    with:
+      release: true
+
+  # macos-retry.yml starts it again when GitHub has no Mac free, so a release can take an hour longer.
+  test-macos:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/macos.yml
 
   publish:
-    needs: [plan, test]
+    needs: [plan, test, test-macos]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -78,7 +86,7 @@ jobs:
           fi
 
   github-release:
-    needs: [plan, test, publish]
+    needs: [plan, test, test-macos, publish]
     # Also runs when publish was skipped because the version is already on npm but has no tag yet
     # (a run that failed after publishing): it then tags the commit npm recorded (gitHead).
     if: >-

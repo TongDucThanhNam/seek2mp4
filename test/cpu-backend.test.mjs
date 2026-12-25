@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { describe, it } from './parts.mjs';
 import { buildFfmpegArgs, computeDefaultWorkers, cpuCanonicalSegmentSeconds, createRenderer, render, resolveEncoderChoice, resolveFfmpeg, resolveOutputFormat, shouldStreamFfmpegSegments } from '../dist/index.js';
 import { createSegmentWriter } from '../dist/stream-mux.js';
 import { CPU_BACKEND_ARGS, electronLaunchArgs, electronSpawnEnv, findLinuxGpuWebgl, findMesaWebgl, findVaapiDevice, resolveBackend } from '../dist/env.js';

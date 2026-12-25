@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it, timed } from './parts.mjs';
 import { chromiumArgsFor, createRenderer, getDaemonStatus, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, probeNvenc, render, renderStream, renderViaDaemon, resolveFfmpeg, startDaemon, stopDaemon } from '../dist/index.js';
 import { cpuBackendArgs, electronLaunchArgs, electronRuntimeStatus, electronSpawnEnv, resolveBackend, resolveElectronBinary } from '../dist/env.js';
 import { runWorkerPool } from '../dist/pool.js';
@@ -1855,7 +1855,7 @@ window.seek = (t) => {
     }
   });
 
-  it('pool.close() clears and unrefs its 400 ms shutdown timer so Node exits immediately after render()', () => {
+  timed('pool.close() clears and unrefs its 400 ms shutdown timer so Node exits immediately after render()', () => {
     const outPath = path.join(tmpDir, 'timer-cleared.mp4');
     const entryUrl = JSON.stringify(indexHtml);
     const outJson = JSON.stringify(outPath);
@@ -1926,21 +1926,25 @@ window.seek = (t) => {
     }
   });
 
-  it('non-blocking CLI exit handles 10 back-to-back renders cleanly with 0 leaks, 0 electron.exe after 2s, and cleans up on failure', async () => {
+  // Looks at every process of the machine, so it runs alone.
+  timed('non-blocking CLI exit handles 10 back-to-back renders cleanly with 0 leaks, 0 electron.exe after 2s, and cleans up on failure', async () => {
     const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const cliPath = path.join(rootDir, 'dist', 'cli.js');
     const cacheDir = path.join(tmpDir, 'back-to-back-cache');
     fs.mkdirSync(cacheDir, { recursive: true });
 
     const countSeek2mp4TmpDirs = () => fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('seek2mp4-')).length;
-    const countElectronProcs = () => {
+    const electronPids = () => {
       const r = spawnSync('tasklist', ['/FI', 'IMAGENAME eq electron.exe', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
-      return (r.stdout || '').split(/\r?\n/).filter((l) => /electron\.exe/i.test(l)).length;
+      return [...(r.stdout || '').matchAll(/^electron\.exe\s+(\d+)/gim)].map((m) => m[1]);
     };
 
     // Wait briefly for any prior test's teardown before snapshotting baseline
     await new Promise((r) => setTimeout(r, 300));
     const dirsBefore = countSeek2mp4TmpDirs();
+    // Other Electron apps may be open.
+    const pidsBefore = new Set(electronPids());
+    const countElectronProcs = () => electronPids().filter((pid) => !pidsBefore.has(pid)).length;
     const env = { ...process.env, SEEK2MP4_CACHE_DIR: cacheDir, SEEK2MP4_SKIP_SETUP_CHECK: '1' };
 
     // 10 back-to-back CLI renders with 0 ms delay
@@ -2204,7 +2208,7 @@ app.whenReady().then(async () => {
     assert.match(data.errs[0].msg, /cb-boom/);
   });
 
-  it('idle-ready fixture (toBlob + convertToBlob + requestIdleCallback in window.ready) is fast, byte-identical across w=1/2/4, and honors opt-outs', (t) => {
+  timed('idle-ready fixture (toBlob + convertToBlob + requestIdleCallback in window.ready) is fast, byte-identical across w=1/2/4, and honors opt-outs', (t) => {
     const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const cliPath = path.join(rootDir, 'dist', 'cli.js');
     const idleFixture = path.join(rootDir, 'test', 'fixtures', 'idle-ready.html');
@@ -2322,7 +2326,7 @@ describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, W
     return -1;
   };
 
-  it('sameRafTurn keeps multi-microtask timer VT at ~1.5 ms frame p50 (not 3.2 ms)', async () => {
+  timed('sameRafTurn keeps multi-microtask timer VT at ~1.5 ms frame p50 (not 3.2 ms)', async () => {
     const o1 = path.join(tmpDir, 'r41-raf-w1.mp4');
     const o2 = path.join(tmpDir, 'r41-raf-w2.mp4');
     // This measures page-side frame time. With QuickSync, the next segment's ffmpeg starts while the
@@ -2441,7 +2445,7 @@ describe('round 41 regression suite (sameRafTurn, convertToBlob/rIC, lazy img, W
     assert.equal(rep.noCtxErr, 'InvalidStateError');
   });
 
-  it('requestIdleCallback and OffscreenCanvas.convertToBlob inside window.seek complete fast and deterministically', async () => {
+  timed('requestIdleCallback and OffscreenCanvas.convertToBlob inside window.seek complete fast and deterministically', async () => {
     const o1 = path.join(tmpDir, 'r41-ric-w1.mp4');
     const o2 = path.join(tmpDir, 'r41-ric-w2.mp4');
     const t0 = performance.now();
@@ -2771,7 +2775,7 @@ describe('round 44 regression suite (net-idle, awaitReady pin, WAAPI/CSS FF even
     return [buf[o], buf[o + 1], buf[o + 2]];
   };
 
-  it('Proposal 1: waits for initial fetch/XHR before frame 0 (w1 == w2, SEEK2MP4_NET_IDLE=0 opt-out) and pins VT rAF/clock during window.ready', async () => {
+  timed('Proposal 1: waits for initial fetch/XHR before frame 0 (w1 == w2, SEEK2MP4_NET_IDLE=0 opt-out) and pins VT rAF/clock during window.ready', async () => {
     const timers = [];
     const srv = http.createServer((req, res) => {
       if (req.url === '/slow-fetch') {

@@ -1,0 +1,73 @@
+name: macOS
+
+# The whole suite on Apple Silicon. GitHub often has no Mac free: the job then ends as cancelled after
+# 15 minutes without running a step (34 of 61 times on 22-24 December 2026), and macos-retry.yml starts it
+# again. So it does not run on every pull request: only every night, before a release, for a change to a
+# macOS file, and by hand (Actions > macOS > Run workflow, also on a branch).
+on:
+  schedule:
+    - cron: '23 21 * * *'
+  pull_request:
+    paths:
+      - 'native/mac-*/**'
+      - 'electron/mac-*'
+      - 'scripts/build-mac-*'
+      - 'test/mac-*'
+      - '.github/workflows/macos.yml'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changed:
+    name: Is there anything new since the last pass?
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      passed: ${{ steps.look.outputs.passed }}
+    steps:
+      - id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/macos.yml/runs?head_sha=$GITHUB_SHA&status=success" --jq '[.workflow_runs[] | select(.event != "pull_request")] | length')
+          echo "This commit has passed on macOS $n times."
+          if [ "$n" -gt 0 ]; then echo "passed=true" >> "$GITHUB_OUTPUT"; fi
+
+  test:
+    name: Test (macOS arm64, Node 22)
+    needs: changed
+    # Also when changed was skipped or failed.
+    if: ${{ !cancelled() && needs.changed.outputs.passed != 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - name: ffmpeg
+        run: brew install ffmpeg
+      - run: npm ci
+      - run: npm run build
+      - name: Build macOS GPU capture addon from source
+        run: node scripts/build-mac-iosurface.mjs
+      - name: Build macOS Metal VideoToolbox addon from source
+        run: node scripts/build-mac-vt.mjs
+      - name: seek2mp4 setup
+        run: node dist/cli.js setup --json
+      - name: Pinned libraries of the bench/ai-pages corpus (one test renders a-gsap.html)
+        run: node bench/ai-pages/setup.mjs
+      - name: Tests
+        run: node scripts/test.mjs --tap=test-results
+      - name: Annotate failed tests
+        if: failure()
+        run: node scripts/ci-annotate.mjs test-results-1.tap test-results-2.tap

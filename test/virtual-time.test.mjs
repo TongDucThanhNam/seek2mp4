@@ -1,4 +1,4 @@
-import test from 'node:test';
+import { after, test, timed } from './parts.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +14,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const fixturesDir = path.join(root, 'test', 'fixtures');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-vt-'));
 
-test.after(() => {
+after(() => {
   try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
 });
 
@@ -93,7 +93,7 @@ test('virtual-time: i-slides-timers renders deterministically with explicit --se
   assert.equal(sha256(out1), sha256(out2), 'w=1 vs w=2 must be SHA-256 identical');
 });
 
-test('virtual-time: j-js-error fails loudly in < 2s with exact JS error text', async () => {
+timed('virtual-time: j-js-error fails loudly in < 2s with exact JS error text', async () => {
   const entry = path.join(fixturesDir, 'j-js-error.html');
   const out = path.join(tmpDir, 'j-err.mp4');
   const t0 = performance.now();

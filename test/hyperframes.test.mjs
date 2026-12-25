@@ -10,7 +10,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { after, before, describe, it } from 'node:test';
+import { after, before, describe, it } from './parts.mjs';
 import { render, resolveAudioTrackForEntry, resolveFfmpeg } from '../dist/index.js';
 import { mixArgs, parseHtml, planHyperframesAudio } from '../dist/hyperframes-audio.js';
 

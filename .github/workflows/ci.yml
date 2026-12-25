@@ -1,14 +1,24 @@
 name: CI
 
-# Linux runners have no GPU and macOS runners have only Apple's paravirtual one, so this covers the
-# portable CPU backend and everything that does not need Direct3D 11. Tests of the Windows GPU path skip here with a reason; run them on a
-# Windows machine with an NVIDIA GPU (npm test).
+# Linux runners have no GPU, so this covers the portable CPU backend and everything that does not need
+# Direct3D 11. Tests of the Windows GPU path skip here with a reason; run them on a Windows machine with
+# an NVIDIA GPU (npm test). macOS has its own workflow (macos.yml), because GitHub often has no Mac free.
+#
+# A change that touches only documentation does not run. If a check of this workflow is ever made
+# required in the repository's rules, such a pull request would wait for it forever.
 on:
   push:
     branches: [main]
+    paths: ['**', '!docs/**', '!assets/**', '!*.md', '!.github/ISSUE_TEMPLATE/**']
   pull_request:
+    paths: ['**', '!docs/**', '!assets/**', '!*.md', '!.github/ISSUE_TEMPLATE/**']
   workflow_dispatch:
   workflow_call:
+    inputs:
+      release:
+        description: Called by the Release workflow, which tests the commit it publishes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,15 +28,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: Test (Node ${{ matrix.node }})
+  plan:
+    # A push with a new version starts the Release workflow too, and that one runs these tests.
+    name: Is this a release?
+    if: github.event_name == 'push' && !inputs.release
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      - id: plan
+        run: node scripts/release-check.mjs plan
+
+  test:
+    name: Test (Node ${{ matrix.node }}, part ${{ matrix.part }} of 3)
+    needs: plan
+    # Also when plan was skipped or failed.
+    if: ${{ !cancelled() && needs.plan.outputs.publish != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # 22.12.0 is the minimum in package.json "engines"; 22 is the current 22.x.
-        node: ['22.12.0', '22']
+        # 22.12.0 is the minimum in package.json "engines"; 22 is the current 22.x, enough for a pull request.
+        node: ${{ fromJSON(github.event_name == 'pull_request' && '["22"]' || '["22.12.0", "22"]') }}
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -44,45 +74,7 @@ jobs:
       - name: Pinned libraries of the bench/ai-pages corpus (one test renders a-gsap.html)
         run: node bench/ai-pages/setup.mjs
       - name: Tests
-        run: >-
-          node --test
-          --test-reporter=spec --test-reporter-destination=stdout
-          --test-reporter=tap --test-reporter-destination=test-results.tap
-          "test/*.test.mjs"
+        run: node scripts/test.mjs --shard=${{ matrix.part }}/3 --tap=test-results
       - name: Annotate failed tests
         if: failure()
-        run: node scripts/ci-annotate.mjs test-results.tap
-
-  test-macos:
-    # The portable CPU backend on Apple Silicon (macos-latest runners are arm64 VMs).
-    name: Test (macOS arm64, Node 22)
-    runs-on: macos-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22'
-          cache: npm
-      - name: ffmpeg
-        run: brew install ffmpeg
-      - run: npm ci
-      - run: npm run build
-      - name: Build macOS GPU capture addon from source
-        run: node scripts/build-mac-iosurface.mjs
-      - name: Build macOS Metal VideoToolbox addon from source
-        run: node scripts/build-mac-vt.mjs
-      - name: seek2mp4 setup
-        run: node dist/cli.js setup --json
-      - name: Pinned libraries of the bench/ai-pages corpus (one test renders a-gsap.html)
-        run: node bench/ai-pages/setup.mjs
-      - name: Tests
-        run: >-
-          node --test
-          --test-reporter=spec --test-reporter-destination=stdout
-          --test-reporter=tap --test-reporter-destination=test-results.tap
-          "test/*.test.mjs"
-      - name: Annotate failed tests
-        if: failure()
-        run: node scripts/ci-annotate.mjs test-results.tap
-
+        run: node scripts/ci-annotate.mjs test-results-1.tap test-results-2.tap
