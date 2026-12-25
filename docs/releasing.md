@@ -42,7 +42,16 @@ Linux needs about 3 minutes. What can take long is waiting for a Mac.
 - **Before the release:** after the last code change is on `main`, open **Actions**, **macOS**, **Run workflow**. Once it has passed, the release commit does not need a Mac. The nightly run does the same.
 - **Urgent fix, and no Mac free:** cancel the waiting run, then open **Actions**, **Release**, **Run workflow** and tick **Publish without the macOS tests**. All other checks still apply. macOS does find mistakes that Linux does not (6 CI runs between 19 and 24 December 2026 failed there with a real error or different bytes), so look at the next nightly run.
 
-The **Known vulnerabilities** workflow runs `npm audit` every night and when a dependency changes. It does not hold back a release.
+## A new Electron version
+
+seek2mp4 ships the Chromium of one exact Electron version, and turns off the sandbox that would contain a flaw in it. So a Chromium fix reaches users only through a release of seek2mp4.
+
+- **Dependabot** looks for a new version of the same major every weekday and opens a pull request three days after it came out. That one runs the Linux and the macOS tests.
+- **Before you merge it**, run `npm test` on a Windows machine with an NVIDIA GPU, because CI has none, and compare the speed with `npm run bench`.
+- **Then release.** When the [Chrome release notes](https://chromereleases.googleblog.com/) say that an exploit for one of the fixed flaws exists in the wild, do not wait for Dependabot: `npm install electron@<version> --save-exact`.
+- **A new major** is not proposed: it can change the offscreen API, and needs its own measurements. Electron supports its [latest three majors](https://www.electronjs.org/docs/latest/tutorial/electron-timelines).
+
+The **Known vulnerabilities** workflow runs `npm audit` every night and when a dependency changes. It does not see flaws in Chromium: it reported nothing for Electron 45.0.0, which has CVE-2026-125350. It does not hold back a release.
 
 ## One-time setup: npm trusted publishing
 
