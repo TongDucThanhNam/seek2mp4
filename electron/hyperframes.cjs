@@ -582,8 +582,7 @@ function releasePage(win) {
 // that is cut out of one recording has dozens. seek2mp4 decodes the clips itself (openMedia). With a poster
 // and preload="metadata", Chromium reads the length and the size of the file and stops there. A box can
 // take its size from the poster, so it is as large as a <video> without a file, then as large as the
-// file. It has to stay: when it goes, Chromium shows a video that has no picture yet and stops
-// drawing the page, until the worker resizes the window 2 s later (kickCompositor in worker.cjs).
+// file.
 const emptyPicture = (w, h) => `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'/%3E`;
 const NO_PICTURE = emptyPicture(300, 150);
 function lightenVideos(win, state) {

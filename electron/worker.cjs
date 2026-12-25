@@ -1789,12 +1789,14 @@ async function runWorkerSlot(slotId) {
   // using stale transforms from the end of the previous segment, snapping subpixel tile/text
   // rasterization differently between warm run 1 (segSeq===0) and warm run 2+ (segSeq>=1).
   // Recovery for a page compositor that stops producing frames during a segment reset: the reset
-  // hides <body> and waits for two native requestAnimationFrame callbacks, and rarely (about 1 in
-  // 30 renders of a <video> page with 2 workers on a busy 4-core machine) neither callback ever
-  // runs. invalidate(), setFrameRate() and stopPainting()/startPainting() do not bring frames back;
-  // resizing the offscreen window by 1 px and back does, within ~150 ms (it allocates a new
-  // compositor surface). Only a reset waiting for frames (not one still in window.seek or a
-  // virtual-time fast-forward) for COMPOSITOR_KICK_AFTER_MS is kicked.
+  // hides <body> and waits for two native requestAnimationFrame callbacks, and sometimes neither ever
+  // runs. The one known cause is a <video> that was hidden before its first picture, which Chromium
+  // then waits for without a limit; media-seek.cjs (hideVideosFromStart) keeps that from happening,
+  // except for a <video> in a shadow tree. invalidate(), setFrameRate() and
+  // stopPainting()/startPainting() do not bring frames back; resizing the offscreen window by 1 px and
+  // back usually does, within ~150 ms (it allocates a new compositor surface). Only a reset waiting for
+  // frames (not one still in window.seek or a virtual-time fast-forward) for COMPOSITOR_KICK_AFTER_MS
+  // is kicked.
   //
   // The renderer applies the restored size asynchronously, so a kick is not done when setSize()
   // returns: until the page sees its own size again, window.seek(t) can lay out from the wrong

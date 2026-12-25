@@ -1026,6 +1026,7 @@ if (typeof window !== 'undefined') {
         window.__seek2mp4FlushCompositeTransforms = promoter.flush;
       }
       if (window === window.top) keepMarkerOnTop = installMarkerGuard(window);
+      if (window === window.top && mediaSeek) mediaSeek.hideVideosFromStart();
       if (pageCfg && typeof pageCfg === 'object' && pageCfg.testSlowSeek) {
         const [t, ms] = String(pageCfg.testSlowSeek).split(':').map(Number);
         if (Number.isFinite(t) && ms > 0) testSlowSeek = { t, ms };
