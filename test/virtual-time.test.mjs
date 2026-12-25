@@ -157,6 +157,39 @@ test('virtual-time: a frame Chromium drops is rendered again, byte-identically, 
   }
 });
 
+test('a frame is never drawn with half of what an async window.seek does for the next one', async () => {
+  // Frame 18 moves #a at once and #b later. SEEK2MP4_TEST_OVERTAKE_FRAME asks for it before Chromium
+  // could draw frame 17, which happened by itself on a loaded Mac: frame 17 then had the #a of 18.
+  const entry = path.join(tmpDir, 'half-seek.html');
+  fs.writeFileSync(entry, `<!doctype html><html><head><style>
+html,body{margin:0;background:#000}i{position:absolute;width:20px;height:40px;background:#fff}#b{top:60px}
+</style></head><body><i id="a"></i><i id="b"></i><script>
+const put = (id, n) => { document.getElementById(id).style.left = 5 * n + 'px'; };
+window.seek = (t) => {
+  const n = Math.round(t * 30);
+  put('a', n);
+  if (n !== 18) { put('b', n); return undefined; }
+  return new Promise((r) => setTimeout(r, 300)).then(() => put('b', n));
+};
+</script></body></html>`);
+  const [W, H] = [320, 120];
+  const output = path.join(tmpDir, 'half-seek.mp4');
+  process.env.SEEK2MP4_TEST_OVERTAKE_FRAME = '17';
+  process.env.SEEK2MP4_SHM_CAPTURE = '0'; // Linux: shared-memory capture reads frame 17 first
+  let res;
+  try {
+    res = await render({ entry, output, width: W, height: H, fps: 30, duration: 1, workers: 1, audio: 'none' });
+  } finally {
+    delete process.env.SEEK2MP4_TEST_OVERTAKE_FRAME;
+    delete process.env.SEEK2MP4_SHM_CAPTURE;
+  }
+  assert.ok(res.segmentStats.some((s) => s.rewinds > 0), 'frame 17 must have been overtaken');
+  const gray = execFileSync(ffmpegBin, ['-v', 'error', '-i', output, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], { maxBuffer: 1 << 28, windowsHide: true });
+  const at = (i, y) => Math.round(gray.subarray((i * H + y) * W, (i * H + y + 1) * W).findIndex((v) => v > 128) / 5);
+  const drawn = Array.from({ length: 30 }, (_, i) => [at(i, 20), at(i, 80)]);
+  assert.deepEqual(drawn, Array.from({ length: 30 }, (_, i) => [i, i]));
+});
+
 test('virtual-time: deferred Canvas 2D fillStyle/strokeStyle during fast-forward is semantically invisible', async () => {
   const pagePath = path.join(tmpDir, 'c2d-deferred-style-semantics.html');
   fs.writeFileSync(pagePath, `<!doctype html><html><head><style>
