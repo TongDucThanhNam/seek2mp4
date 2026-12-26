@@ -485,16 +485,19 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
   const nvidiaGpus = caps.gpus.map((g) => g.name).filter(Boolean);
   let renderer = '';
   // Linux CPU backend with an NVIDIA or Intel/AMD Mesa driver: try WebGL on the GPU; keep it only
-  // if the page really gets a hardware WebGL renderer, otherwise stay on SwiftShader.
+  // if the page really gets a hardware WebGL renderer, otherwise stay on SwiftShader. Mesa's CPU
+  // rasterizer goes the same way when SEEK2MP4_CPU_WEBGL=llvmpipe asks for it.
   const linuxGpuWebgl = backend === 'cpu' ? findLinuxGpuWebgl() : null;
   let cpuWebglKey: string | undefined;
   let gpuWebglNote = '';
   let metalWebgl = false;
   if (electronBin && linuxGpuWebgl) {
-    const label = linuxGpuWebgl.vendor === 'mesa' ? 'Mesa' : 'NVIDIA';
+    const label = linuxGpuWebgl.vendor === 'nvidia' ? 'NVIDIA' : linuxGpuWebgl.vendor === 'llvmpipe' ? 'Mesa llvmpipe' : 'Mesa';
+    // Asked for by name, llvmpipe is the wanted answer; from a GPU driver it means the GPU did not start.
+    const unwanted = linuxGpuWebgl.vendor === 'llvmpipe' ? /swiftshader|softpipe|^no webgl$/i : /swiftshader|llvmpipe|softpipe|^no webgl$/i;
     try {
       const r = await probeGpu(electronBin, backend, { args: CPU_BACKEND_GPU_WEBGL_ARGS, env: linuxGpuWebgl.env });
-      if (/swiftshader|llvmpipe|softpipe|^no webgl$/i.test(r) || !r) gpuWebglNote = `${label} WebGL unavailable (got ${r || 'no WebGL'}); using SwiftShader.`;
+      if (unwanted.test(r) || !r) gpuWebglNote = `${label} WebGL unavailable (got ${r || 'no WebGL'}); using SwiftShader.`;
       else { cpuWebglKey = linuxGpuWebgl.key; renderer = r; }
     } catch (err) {
       gpuWebglNote = `${label} WebGL failed to start (${errorMessage(err).slice(0, 200)}); using SwiftShader.`;
@@ -521,6 +524,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupReport>
               ? 'SEEK2MP4_BACKEND=cpu is set. Unset it to use the Direct3D 11 GPU path, which is several times faster.'
               : (metalWebgl
                 ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the GPU through Metal. `
+                : cpuWebglKey && linuxGpuWebgl?.vendor === 'llvmpipe'
+                ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the CPU through Mesa llvmpipe for pages that use it while SEEK2MP4_CPU_WEBGL=llvmpipe is set. `
                 : cpuWebglKey
                 ? `${process.platform} has no Direct3D 11, so pages are composited on the CPU; WebGL runs on the ${gpuVendorLabel} GPU (${linuxGpuWebgl?.libDir}). `
                 : `${process.platform} has no Direct3D 11, so pages are composited on the CPU (WebGL through SwiftShader). `)

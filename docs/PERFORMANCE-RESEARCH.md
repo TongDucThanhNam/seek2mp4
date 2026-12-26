@@ -11,7 +11,7 @@ Trang này trả lời hai câu: đã thử những gì, và kết quả ra sao.
 
 **Hiện trạng (12/2026).** Mỗi frame đi qua hai nửa. Nửa ống dẫn (texture → encoder → MP4) đã sát trần NVENC trên trang nhẹ. Nửa Chromium (JS, layout, raster) là nút thắt trên trang nặng. Máy không có NVIDIA thì bị chặn bởi CPU. "Sát trần" chỉ đúng với máy và cài đặt đã đo: đã nhiều lần kết luận "hết mức" rồi vòng sau lại nhanh hơn (r00, r14, r50, r52).
 
-r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630, r64–r67 trên AMD RX 9060 XT; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
+r00–r49 đo trên RTX 3060 Laptop, r50–r53, r61 và r69–r72 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630, r64–r67 trên AMD RX 9060 XT; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
 
 ## Đã thử gì, theo chủ đề
 
@@ -166,9 +166,13 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 | [r61](research/rounds/r61.md) ✅ | Linux x64: đọc thẳng shared memory của Chromium; x264 và chia đoạn mới | `dom-motion` 6 s 5,19 → 3,72 s; blur 8 nhanh hơn 1,45×; sửa `showModal()` | 3.0k |
 | [r62](research/rounds/r62.md) 📏 | macOS trên máy ảo Apple Silicon: capture Metal, `--encoder vt`, lần chờ decode 15 s | `dom-motion` 6 s 1,84 s (Playwright 1 trình duyệt PNG 48,55 s); `--encoder vt` không chạy được trên máy ảo (OSStatus -12903) | 1.0k |
 | [r63](research/rounds/r63.md) 📏 | macOS theo từng tầng: chép, đổi màu, x264, capture không nén, số worker | chép ~0,2 ms/frame; bỏ hẳn việc nén chỉ nhanh hơn 1,47×; tự động 5 worker chậm hơn 2 worker 1,1–2,0× | 3.0k |
+| [r69](research/rounds/r69.md) ✅ | WebGL không GPU: Mesa llvmpipe thay SwiftShader (tuỳ chọn); 3 s chờ một frame đã nhận khi WebGL chạy qua `gl-egl` | `webgl` 1 s 16,31 → 7,45 s, three.js 7,35 → 5,04 s; lệch SwiftShader ≥ 46 dB; đường NVIDIA chưa đo | 1.3k |
+| [r70](research/rounds/r70.md) ❌ | Thay Chromium bằng Servo (Rust), vẽ bằng llvmpipe rồi `swgl` | `dom-motion` nhanh hơn 1,3×, `motion-dom` chậm hơn 1,7×; thiếu `mask-image` và chữ gradient. GPU chưa đo | 1.2k |
+| [r71](research/rounds/r71.md) ❌ | Encoder H.264 tự viết, chỉ mã hoá khối đổi; đo phần thừa còn lại mà không đánh đổi | Trang đổi ~1% khối nhanh hơn 1,4–1,6×, nhưng file ×2,5–4 ở trang chuyển động nên không đưa vào. Không đánh đổi thì trên CPU còn tối đa ~8% | 1.6k |
+| [r72](research/rounds/r72.md) ❌ | Engine viết từ đầu: Blood Browser, Obscura, jillclimb; trần khi engine vẽ mất 0 ms | Nhanh hơn 1,2–1,3× ở trang nhẹ, chậm 1,6–5,6× ở trang nặng, sai hình. Trần 2,3× trên GSAP và `dom-motion` | 1.3k |
 
-- **Đã bác bỏ:** chỉnh malloc, chỉ lấy vùng dirty, `getBitmap()`, `crop()`, tắt lookahead của x264 (r50); huge page, `hwupload_cuda`, x264 1 luồng (r51); ffmpeg tốn ẩn, CRC32 làm chậm, tách layer grain (r52); phải vá Electron mới bỏ được 2 bản copy, chạy lockstep, đổi nhịp paint, quá 3 worker trên 4 vCPU (r61); các lần chép làm Mac chậm, thêm frame trong ống, nới hàng đợi YUV trên Mac (r63). [Bằng chứng](research/refuted.md#cpu-linux-macos-colab)
-- **Còn mở:** đo lại Colab sau r61; trang có GIF, `<video>`, iframe vẫn đi đường cũ (mất 1,2–1,4×); Linux Arm; đo Mac thật bằng `bench/mac-probe.mjs`, số worker trên Mac ([macos.md](research/macos.md)); `mmap` qua addon (2–3%); capture bằng GPU trên Linux.
+- **Đã bác bỏ:** chỉnh malloc, chỉ lấy vùng dirty, `getBitmap()`, `crop()`, tắt lookahead của x264 (r50); huge page, `hwupload_cuda`, x264 1 luồng (r51); ffmpeg tốn ẩn, CRC32 làm chậm, tách layer grain (r52); phải vá Electron mới bỏ được 2 bản copy, chạy lockstep, đổi nhịp paint, quá 3 worker trên 4 vCPU (r61); WebGL trên Mesa cho mọi trang (r69); thay Chromium bằng Servo (r70), Blood Browser, Obscura trên CPU (r72); encoder tự viết, vì file to (r71); các lần chép làm Mac chậm, thêm frame trong ống, nới hàng đợi YUV trên Mac (r63). [Bằng chứng](research/refuted.md#cpu-linux-macos-colab)
+- **Còn mở:** đo lại Colab sau r61, nhất là WebGL trên T4 sau bản sửa của r69; Servo trên GPU thật (r70); đổi màu chỉ hàng đổi, vá x264 bỏ phần cố định (r71); trang có GIF, `<video>`, iframe vẫn đi đường cũ (mất 1,2–1,4×); Linux Arm; đo Mac thật bằng `bench/mac-probe.mjs`, số worker trên Mac ([macos.md](research/macos.md)); `mmap` qua addon (2–3%); capture bằng GPU trên Linux.
 - **Xem thêm:** r55, r59, r60.
 
 ### Mốc và so sánh
@@ -186,10 +190,10 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 | [macos.md](research/macos.md) | mới | Làm gì trên Mac: đường đi của một frame, API của Apple, lệnh đo sẵn, nghi phạm chưa đo | 2.8k |
 | [method.md](research/method.md) | 2 | Cần cách nghĩ: vòng lặp (2.1), 13 mẫu suy luận (2.2), các tầng đo (2.3), 14 quy tắc (2.4), câu hỏi hai bước (2.5) | 3.9k |
 | [tools.md](research/tools.md) | 3 | Cần một phép đo: từng chặng, trần silicon, CPU theo luồng, Perfetto, D3D11, shader, PSNR | 2.9k |
-| [refuted.md](research/refuted.md) | 5 | Sắp thử một ý tưởng: bằng chứng của từng giả thuyết đã bác bỏ, chia theo chủ đề | 7.6k |
+| [refuted.md](research/refuted.md) | 5 | Sắp thử một ý tưởng: bằng chứng của từng giả thuyết đã bác bỏ, chia theo chủ đề | 8.0k |
 | [no-gain.md](research/no-gain.md) | 6 | Sắp dọn code trên đường nóng: những thay đổi không nhanh hơn, và vì sao | 1.2k |
 | [limits.md](research/limits.md) | 1.2, 7 | Cần biết khối nào chặn workload nào, theo máy | 2.2k |
-| [open-work.md](research/open-work.md) | 8 | Tìm việc để làm: lý do và lợi ích dự kiến | 3.0k |
+| [open-work.md](research/open-work.md) | 8 | Tìm việc để làm: lý do và lợi ích dự kiến | 3.7k |
 | [checklists.md](research/checklists.md) | 9.1–9.3 | Trước khi tối ưu, lệnh benchmark chuẩn, sau khi sửa | 0.9k |
 | [capture-invariants.md](research/capture-invariants.md) | 9.4 | **Bắt buộc** trước khi sửa capture hoặc cờ Chromium: vỡ một điều là hình rách mà không báo lỗi | 0.3k |
 | [reference.md](research/reference.md) | 10 | Tra biến môi trường để A/B, đường đi của một frame, thuật ngữ | 2.4k |
@@ -197,7 +201,7 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 
 ## Thêm một vòng
 
-1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r68), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
+1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r73; r68 đang nằm ở nhánh khác), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
 2. Thêm **một dòng** vào bảng chủ đề ở trang này: đã thử gì, kết quả bằng số, giá token (số byte / 3).
 3. Ý tưởng bị bác bỏ: thêm một hàng vào [refuted.md](research/refuted.md) và vài chữ vào dòng **Đã bác bỏ**.
 4. Vòng mới lật kết luận cũ: ghi "Về sau" ở đầu file vòng cũ và ⚠️ ở dòng của nó.
