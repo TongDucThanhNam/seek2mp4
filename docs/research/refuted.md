@@ -153,3 +153,6 @@
 | Chạy WebGL qua Mesa thì trang nào cũng lợi | Trang không WebGL chậm đi 1,8–2,0×, byte y hệt (`dom-motion` 2 s: 2,81 so với 5,09 s) | [r69](rounds/r69.md) |
 | Sau `stopPainting()`, Electron không gửi `paint` nữa | Đúng với SwiftShader, sai với `--use-angle=gl-egl`: `paint` nhận frame trước, đường shared memory chờ đủ 3 s | [r69](rounds/r69.md) |
 | Thay Chromium bằng Servo thì backend CPU nhanh hơn hẳn | 1,1–1,3× ở trang nhẹ, chậm 1,7× ở `motion-dom`, và sai hình ở `mask-image`, `background-clip: text` | [r70](rounds/r70.md) |
+| Encoder chỉ mã hoá khối đổi là lợi không mất gì | CPU encode giảm tới 12× ở trang đổi 1% khối, nhưng file ×2,5 ở `dom-motion`, ×4,1 ở `motion-dom`, và `motion-dom` không nhanh hơn | [r71](rounds/r71.md) |
+| Sau khi bỏ x264, chỉ đổi màu vùng đổi sẽ nhanh thêm nhiều | 1,1 ms/frame ở GSAP, 0,6 ms ở `dom-motion`, và chậm đi 0,5–0,7 ms khi mọi hàng đều đổi | [r71](rounds/r71.md) |
+| Engine viết từ đầu nhanh hơn Chromium hẳn, vì gọn | Blood Browser và Obscura nhanh hơn 1,2–1,3× ở GSAP, chậm hơn 2,4–5,6× ở `motion-dom`. Engine vẽ 0 ms cũng chỉ được 2,3× trên GSAP | [r72](rounds/r72.md) |

@@ -104,23 +104,23 @@ Keep the numbers honest:
 | `<video>` pages | Own demuxer with sequential decode, `VideoFrame` | | r02, r19, r42 |
 | Repeatable bytes | 240 Hz for canvas to canvas, x264 `sync-lookahead=0` | Cheap syncs on the shared texture; heavy DOM still differs invisibly | r12, r34, r55, r59, r60 |
 | Intel iGPU | Direct QuickSync, low-power encoder | 2 workers on 2 cores, tuning the ffmpeg path | r56–r58 |
-| Linux, macOS, Colab | Reading Chromium's shared memory, x264 `superfast` with mbtree back on, WebGL on Mesa llvmpipe (option) | malloc tuning, huge pages, lockstep capture, Servo instead of Chromium | r50–r53, r61–r63, r69, r70 |
+| Linux, macOS, Colab | Reading Chromium's shared memory, x264 `superfast` with mbtree back on, WebGL on Mesa llvmpipe (option) | malloc tuning, huge pages, lockstep capture, other browser engines, own H.264 encoder | r50–r53, r61–r63, r69–r72 |
 | Baseline, Playwright | | "It's Chromium's limit" was wrong by 2–3x | r00, r08 |
 
 ## Index: performance research
 
 | | File | Open it to | Cost |
 | --- | --- | --- | --- |
-| 🟣 | `docs/PERFORMANCE-RESEARCH.md` | **Start here for speed work.** Every round in one line with its result; refuted ideas and open work per topic | ~7.3k |
+| 🟣 | `docs/PERFORMANCE-RESEARCH.md` | **Start here for speed work.** Every round in one line with its result; refuted ideas and open work per topic | ~8.4k |
 | 🔴 | `docs/research/machines.md` | Tune for a machine: reference numbers, steps, which default was tuned on which hardware | ~2.5k |
 | 🔵 | `docs/research/macos.md` | Work on macOS: a frame's path, Apple's APIs, one command to measure a Mac | ~2.8k |
 | 🔴 | `docs/research/capture-invariants.md` | Touch capture or a Chromium switch | ~0.3k |
-| 🔴 | `docs/research/refuted.md` | See the evidence against an idea, by topic | ~7.6k |
+| 🔴 | `docs/research/refuted.md` | See the evidence against an idea, by topic | ~8.0k |
 | 🔴 | `docs/research/no-gain.md` | See which clean-ups on the hot path gained nothing, and why | ~1.2k |
 | 🔵 | `docs/research/method.md` | Learn the method: 13 reasoning patterns, layers and tools, 14 rules, two-step questions | ~3.9k |
 | 🔵 | `docs/research/tools.md` | Find a way to measure something | ~2.9k |
 | 🟣 | `docs/research/limits.md` | See which unit limits which workload | ~2.2k |
-| ⚖️ | `docs/research/open-work.md` | Pick work, with the gain expected from it | ~3.0k |
+| ⚖️ | `docs/research/open-work.md` | Pick work, with the gain expected from it | ~3.7k |
 | 🔵 | `docs/research/checklists.md` | Run the standard benchmarks; check before and after | ~0.9k |
 | 🔵 | `docs/research/reference.md` | Look up A/B variables, the path of one frame, terms | ~2.4k |
 | 🟣 | `docs/research/results.md` | See before and after of the first rounds, and their commits | ~2.1k |
