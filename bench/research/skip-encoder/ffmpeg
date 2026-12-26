@@ -1,0 +1,25 @@
+#!/bin/bash
+# Stands in for ffmpeg at the front of PATH. seek2mp4's x264 segments go to skipenc, and the real
+# ffmpeg only wraps the result in fragmented MP4. Every other call goes to the real ffmpeg.
+#   SKIPENC_QP=16       quantizer
+#   SKIPENC_RAW=<dir>   keep x264 and save the raw frames of every segment there instead
+here=$(cd "$(dirname "$0")" && pwd)
+real=${REAL_FFMPEG:-/usr/bin/ffmpeg}
+case "$*" in
+*rawvideo*libx264*pipe:1*) ;;
+*) exec "$real" "$@" ;;
+esac
+if [ -n "$SKIPENC_RAW" ]; then
+  tee "$SKIPENC_RAW/$$.yuv" | "$real" "$@"
+  exit "${PIPESTATUS[1]}"
+fi
+a=("$@")
+for ((i = 0; i < ${#a[@]}; i++)); do
+  case ${a[i]} in -s:v) size=${a[i + 1]} ;; -r) fps=${a[i + 1]} ;; esac
+done
+"$here/skipenc" "${size%x*}" "${size#*x}" "$fps" "${SKIPENC_QP:-16}" 2>/dev/null |
+  "$real" -v error -f h264 -framerate "$fps" -probesize 32k -analyzeduration 0 -i pipe:0 -c copy \
+    -movflags +frag_keyframe+empty_moov+default_base_moof -f mp4 pipe:1
+s=("${PIPESTATUS[@]}")
+[ "${s[0]}" = 0 ] && exit "${s[1]}"
+exit "${s[0]}"
