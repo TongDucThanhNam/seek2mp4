@@ -5,6 +5,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
+require('./page-permissions.cjs').denyPermissionsInApp(require('electron'));
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
 const { createVtAddon } = require('./vt-acc.cjs');
@@ -110,6 +111,13 @@ const nativeVideoHandlers = new Map();
 ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
   const fn = nativeVideoHandlers.get(ev.sender.id);
   if (!fn) return { ok: false, error: 'no handler' };
+  // Media Foundation opens any path or URL it is given: only a clip of a local page, on a local drive
+  // (a \\host\share path would also send the user's login to that host).
+  if (req && req.op === 'open') {
+    let pageIsLocal = false;
+    try { pageIsLocal = new URL(ev.sender.getURL()).protocol === 'file:'; } catch {}
+    if (!pageIsLocal || typeof req.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(req.path)) return { ok: false, error: 'not a local file' };
+  }
   return await fn(req);
 });
 const MAX_PAGE_REPLAYS = 3; // per segment, see capturePage()

@@ -18,7 +18,8 @@
 
 const fs = require('fs');
 const path = require('path');
-const { fileURLToPath, pathToFileURL } = require('url');
+const { pathToFileURL } = require('url');
+const { readableLocalPath } = require('./local-files.cjs');
 const { installFilmClock } = require('./hf-clock.cjs');
 const { primeEffects, waitForBuild, createEffects } = require('./hf-effects.cjs');
 const { createStudioEdits } = require('./hf-studio.cjs');
@@ -66,13 +67,12 @@ function getState(win) {
 // Files and asset paths
 // ---------------------------------------------------------------------------------------------
 
-const localPath = (url) => {
-  try { return new URL(url).protocol === 'file:' ? fileURLToPath(url.split(/[?#]/)[0]) : null; } catch { return null; }
-};
+// Only for a page that is itself a local file, and never a network share (local-files.cjs).
+const localPath = (win, url) => readableLocalPath(win, url);
 
 // Synchronous on purpose: the parser must not reach the page's own scripts first.
 function readText(win, url) {
-  const file = localPath(url);
+  const file = localPath(win, url);
   if (file) {
     try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
   }
@@ -99,7 +99,7 @@ function resolveAsset(win, scenePath, raw) {
   const beside = path.posix.resolve('/', path.posix.dirname(scenePath), base).slice(1);
   if (!base.startsWith('../')) {
     if (beside === base) return raw;
-    const file = localPath(new URL(beside, win.document.baseURI).href);
+    const file = localPath(win, new URL(beside, win.document.baseURI).href);
     if (!file || !fs.existsSync(file)) return raw;
   }
   return beside + (cut < 0 ? '' : value.slice(cut));

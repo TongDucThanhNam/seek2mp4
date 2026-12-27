@@ -2820,3 +2820,23 @@ describe('scripts/ci-macos-passed.mjs', () => {
     for (const f of changes) assert.deepEqual(filesThatMatter([f]), [f.filename]);
   });
 });
+
+describe('local files for page code (electron/local-files.cjs)', () => {
+  const { readableLocalPath } = createRequire(import.meta.url)('../electron/local-files.cjs');
+  const page = (href) => ({ location: new URL(href), top: null, document: { baseURI: href } });
+  const local = page(pathToFileURL(path.join(os.tmpdir(), 'index.html')).href);
+  const inside = pathToFileURL(path.join(os.tmpdir(), 'clip.mp4')).href;
+  it('reads through Node only for a local page, as Chromium would', () => {
+    assert.equal(readableLocalPath(local, inside), path.join(os.tmpdir(), 'clip.mp4'));
+    assert.equal(readableLocalPath(page('https://example.com/'), inside), null);
+    assert.equal(readableLocalPath({ document: { baseURI: 'https://example.com/' } }, inside), null);
+  });
+  it('never opens a network share', () => {
+    assert.equal(readableLocalPath(local, 'file://example.com/share/a.mp4'), null);
+    assert.equal(readableLocalPath(local, 'file:////example.com/share/a.mp4'), null);
+  });
+  it('treats a local frame inside a page from elsewhere as not local', () => {
+    const frame = { location: new URL(inside), document: { baseURI: inside }, get top() { return { location: { get protocol() { throw new Error('cross-origin'); } } }; } };
+    assert.equal(readableLocalPath(frame, inside), null);
+  });
+});

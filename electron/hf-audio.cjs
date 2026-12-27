@@ -165,6 +165,7 @@ function addTo(bus, samples, atSeconds) {
 
 async function openBrowser(job) {
   const { app, BrowserWindow, ipcMain } = require('electron');
+  require('./page-permissions.cjs').denyPermissionsInApp(require('electron'));
   app.setPath('userData', path.join(job.dir, 'electron'));
   app.commandLine.appendSwitch('force-device-scale-factor', '1');
   if (!job.page) app.disableHardwareAcceleration();

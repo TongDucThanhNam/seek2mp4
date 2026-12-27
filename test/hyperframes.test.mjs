@@ -9,6 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 import { after, before, describe, it } from './parts.mjs';
 import { assertSamePicture } from './same-picture.mjs';
 import { render, resolveAudioTrackForEntry, resolveFfmpeg } from '../dist/index.js';
@@ -636,6 +637,28 @@ describe('HyperFrames renders', () => {
       }
       near(frames(outs[1])(15, 160, 90), [255, 0, 0], 'the scene');
       assertSamePicture(outs[0], outs[1]);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('reads a local scene only for a local page, as Chromium would', async () => {
+    const outside = write('private/scene.html', scene('s', '#00ff00', ''));
+    const entry = write('web2/index.html', indexPage(`<div data-composition-id="s" data-composition-src="${pathToFileURL(outside).href}" data-start="0" data-duration="2"></div>`));
+    const local = path.join(dir, 'web2-file.mp4');
+    await render({ ...base, entry, output: local, workers: 1 });
+    near(frames(local)(15, 160, 90), [0, 255, 0], 'a local page reads the scene');
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { Connection: 'close', 'Content-Type': 'text/html' });
+      res.end(fs.readFileSync(entry));
+    });
+    await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
+    try {
+      await assert.rejects(
+        render({ ...base, entry: `http://127.0.0.1:${server.address().port}/index.html`, output: path.join(dir, 'web2-http.mp4'), workers: 1 }),
+        /cannot read/,
+        'a page served over http does not'
+      );
     } finally {
       server.close();
     }

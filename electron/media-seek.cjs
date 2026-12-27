@@ -6,6 +6,7 @@
 const videoRedirectMod = require('./video-source-redirect.cjs');
 const { isMatroska, parseWebmVideoTrack } = require('./webm-demux.cjs');
 const { fromBuffer, fromFile, mp4Index } = require('./media-file.cjs');
+const { isNetworkPath, readableLocalPath } = require('./local-files.cjs');
 
 // macOS GPU capture only (worker.cjs passes macGpu): Chromium can drop the pixels of the overlay
 // canvas in a segment's compositor reset, and they stay missing until the next draw. So draw on
@@ -440,11 +441,13 @@ function parseVideoTrack(input) {
 
 async function readMediaBytes(urlStr) {
   if (!urlStr) return null;
-  if (/^file:\/\//i.test(urlStr)) {
+  if (/^file:/i.test(urlStr)) {
+    // Through Node only for a local page, never a network share (local-files.cjs); a web page gets
+    // nothing, as Chromium would give it.
+    const file = readableLocalPath(typeof window === 'undefined' ? null : window, urlStr);
+    if (!file) return null;
     try {
-      const fs = require('node:fs');
-      const { fileURLToPath } = require('node:url');
-      return fs.readFileSync(fileURLToPath(urlStr));
+      return require('node:fs').readFileSync(file);
     } catch {
       return null;
     }
@@ -465,8 +468,9 @@ async function openVideoTrack(url) {
   const known = tracks.get(url) && tracks.get(url).deref();
   if (known) return { found: true, track: known };
   let source = null;
-  if (/^file:\/\//i.test(url)) {
-    try { source = fromFile(require('node:url').fileURLToPath(url)); } catch { /* not there */ }
+  if (/^file:/i.test(url)) {
+    const file = readableLocalPath(typeof window === 'undefined' ? null : window, url);
+    if (file) { try { source = fromFile(file); } catch { /* not there */ } }
   } else {
     const bytes = await readMediaBytes(url);
     source = bytes && fromBuffer(bytes);
@@ -1192,8 +1196,8 @@ async function createNativeD3D11VideoDriver(videoEl, srcUrl) {
   const eligible = isNativeD3D11VideoEligible(videoEl);
   if (hidden) hideUntilDriven(videoEl);
   if (!eligible) return null;
-  const winPath = fileUrlToWinPath(srcUrl);
-  if (!winPath || !/\.(mp4|m4v|mov)$/i.test(winPath)) return null;
+  const winPath = readableLocalPath(window, new URL(srcUrl, window.location.href).href) && fileUrlToWinPath(srcUrl);
+  if (!winPath || isNetworkPath(winPath) || !/\.(mp4|m4v|mov)$/i.test(winPath)) return null;
   try { if (!isPlainMp4(winPath)) return null; } catch { return null; }
   const r = videoEl.getBoundingClientRect();
   const cs = getComputedStyle(videoEl);
