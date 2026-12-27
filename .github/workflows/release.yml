@@ -61,10 +61,17 @@ jobs:
     with:
       release: true
 
+  # The Windows addon is not committed: build it from this commit's source on a Windows runner.
+  windows-native:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/build-windows-native.yml
+
   publish:
-    needs: [plan, test, test-macos]
+    needs: [plan, test, test-macos, windows-native]
     if: >-
       !cancelled() && needs.plan.outputs.publish == 'true' && needs.test.result == 'success' &&
+      needs.windows-native.result == 'success' &&
       (needs.test-macos.result == 'success' || (inputs.without_macos && needs.test-macos.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -83,6 +90,18 @@ jobs:
           sudo apt-get install -y -qq ffmpeg libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2
       - name: npm with trusted publishing (npm 11.5.1+; setup-node gives Node 22.14+)
         run: npm install -g npm@^11.5.1
+      - name: The Windows addon built by the windows-native job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: seek2mp4-gpu-node
+          path: native
+      - name: Check that it is the file that job built
+        env:
+          EXPECTED: ${{ needs.windows-native.outputs.sha256 }}
+        run: |
+          actual=$(sha256sum native/seek2mp4_gpu.node | cut -d' ' -f1)
+          echo "native/seek2mp4_gpu.node sha256 $actual"
+          [ -n "$EXPECTED" ] && [ "$actual" = "$EXPECTED" ] || { echo "::error::native/seek2mp4_gpu.node is $actual, the windows-native job built ${EXPECTED:-nothing}"; exit 1; }
       - run: npm ci
       - name: Release checks (metadata, tarball contents, install + setup + render from the tarball)
         run: node scripts/release-check.mjs verify

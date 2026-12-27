@@ -10,3 +10,6 @@ bench/ai-pages/vendor/
 # macOS addons built from source on the Mac (scripts/build-mac-*.mjs); not shipped yet
 electron/mac-iosurface.node
 electron/mac-vt.node
+# Windows D3D11/NVENC addon: built from native/seek2mp4_gpu.cpp by `npm run build:native` on Windows,
+# and by the release workflow on a GitHub Windows runner for the npm package
+native/seek2mp4_gpu.node

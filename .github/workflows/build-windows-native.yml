@@ -1,0 +1,79 @@
+name: Build seek2mp4_gpu.node
+
+# Builds the Windows D3D11 / NVENC addon from native/seek2mp4_gpu.cpp on a GitHub Windows runner,
+# so the binary in the npm package comes from the source of the released commit and not from a
+# personal machine. The release workflow calls this and publishes the artifact; it runs on its own
+# for pull requests that touch the addon, and by hand (Actions > this workflow > Run workflow).
+# Runners have no GPU: this proves the build, the loading and the exported functions, not the
+# GPU path. That is npm test on a Windows machine with an NVIDIA GPU.
+on:
+  workflow_call:
+    outputs:
+      sha256:
+        description: SHA-256 of the built native/seek2mp4_gpu.node
+        value: ${{ jobs.build.outputs.sha256 }}
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - native/seek2mp4_gpu.cpp
+      - native/*.h
+      - scripts/build-native.mjs
+      - scripts/check-native-addon.mjs
+      - .github/workflows/build-windows-native.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    outputs:
+      sha256: ${{ steps.check.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+      - name: Build from source (fails without MSVC or fxc, instead of skipping)
+        run: node scripts/build-native.mjs --strict
+      - name: Binary from the base branch, to compare exports with
+        id: base
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          if git cat-file -e "$BASE:native/seek2mp4_gpu.node" 2>/dev/null; then
+            git show "$BASE:native/seek2mp4_gpu.node" > "$RUNNER_TEMP/base-seek2mp4_gpu.node"
+            echo "file=$RUNNER_TEMP/base-seek2mp4_gpu.node" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check that it loads and exports what the source declares
+        id: check
+        shell: bash
+        env:
+          COMPARE: ${{ steps.base.outputs.file }}
+        run: |
+          node scripts/check-native-addon.mjs ${COMPARE:+--compare "$COMPARE"}
+          echo "sha256=$(sha256sum native/seek2mp4_gpu.node | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Summary (hashes, DLL dependencies)
+        shell: pwsh
+        run: |
+          $vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Auxiliary\Build\vcvars64.bat' | Select-Object -First 1
+          $deps = cmd /c "`"$vc`" >nul && dumpbin /nologo /dependents native\seek2mp4_gpu.node"
+          $lines = @(
+            "Built from ``$env:GITHUB_SHA``",
+            '```',
+            (Get-FileHash native\seek2mp4_gpu.node, native\seek2mp4_gpu.cpp -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" }),
+            ($deps | Select-String -Pattern '\.dll' | ForEach-Object { $_.Line.Trim() }),
+            '```'
+          )
+          $lines | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: seek2mp4-gpu-node
+          path: native/seek2mp4_gpu.node
+          if-no-files-found: error
