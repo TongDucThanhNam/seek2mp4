@@ -444,7 +444,7 @@ async function readMediaBytes(urlStr) {
   if (/^file:/i.test(urlStr)) {
     // Through Node only for a local page, never a network share (local-files.cjs); a web page gets
     // nothing, as Chromium would give it.
-    const file = readableLocalPath(typeof window === 'undefined' ? null : window, urlStr);
+    const file = readableLocalPath(typeof window === 'undefined' ? null : window, urlStr, 'load');
     if (!file) return null;
     try {
       return require('node:fs').readFileSync(file);
@@ -469,7 +469,7 @@ async function openVideoTrack(url) {
   if (known) return { found: true, track: known };
   let source = null;
   if (/^file:/i.test(url)) {
-    const file = readableLocalPath(typeof window === 'undefined' ? null : window, url);
+    const file = readableLocalPath(typeof window === 'undefined' ? null : window, url, 'load');
     if (file) { try { source = fromFile(file); } catch { /* not there */ } }
   } else {
     const bytes = await readMediaBytes(url);
@@ -1196,7 +1196,7 @@ async function createNativeD3D11VideoDriver(videoEl, srcUrl) {
   const eligible = isNativeD3D11VideoEligible(videoEl);
   if (hidden) hideUntilDriven(videoEl);
   if (!eligible) return null;
-  const winPath = readableLocalPath(window, new URL(srcUrl, window.location.href).href) && fileUrlToWinPath(srcUrl);
+  const winPath = readableLocalPath(window, new URL(srcUrl, window.location.href).href, 'load') && fileUrlToWinPath(srcUrl);
   if (!winPath || isNetworkPath(winPath) || !/\.(mp4|m4v|mov)$/i.test(winPath)) return null;
   try { if (!isPlainMp4(winPath)) return null; } catch { return null; }
   const r = videoEl.getBoundingClientRect();

@@ -30,6 +30,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `query` | `--query` | none | Query string added to the entry URL (`render=1`), local files included; repeat `--query` to add more |
 | `seek` | `--seek` | `'auto'` | `'auto'`, `'custom'`, `'media'`, `'remotion'`, `'hyperframes'`, `'fx-bridge'` or `'virtual-time'` ([pages](pages.md#pages-without-windowseek)) |
 | `allowStatic` | `--allow-static` | `false` | Render a static page even when no `window.seek`, rAF, timer, WAAPI, or `<video>` driver is detected, or when virtual time produces identical frames throughout |
+| `strictFiles` | `--strict-files` | `false` | A page opened from a file loads only the files of its own project, and seek2mp4 reads no other file for it. Use it for pages you did not write ([pages](pages.md#local-files)) |
 | `element` | `--element` | none | CSS selector of one element to render on its own (a player's `<canvas>`): it fills the frame, the rest of the page is hidden, and a `<canvas>`/`<video>`/`<img>` keeps its aspect ratio on black (or transparent with `--transparent`) ([pages](pages.md#player-pages-without-a-seek-api)) |
 | `click` | `--click` (repeatable) | automatic | CSS selectors clicked in order at time 0, before the first frame. When left out, `--seek auto` on virtual time clicks a lone play button (`▶`, "Play", "Phát"); `'none'` turns that off |
 | `remotion` | `--composition`, `--props` | — | Remotion bundles: `{ composition, props }`. `--props` takes JSON or a `.json` file ([pages](pages.md#remotion)) |
@@ -75,6 +76,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | --- | --- |
 | `SEEK2MP4_FFMPEG=<path>` | ffmpeg binary |
 | `SEEK2MP4_CACHE_DIR=<dir>\|off` | Chromium cache location, or disable it ([pages](pages.md#fonts-and-caching-between-renders)) |
+| `SEEK2MP4_PAGE_FILES=<dir>[:<dir>...]` | With `--strict-files`: more folders a local page may load files from, besides its project (`;` between folders on Windows) ([pages](pages.md#local-files)) |
 | `SEEK2MP4_SETUP_STATE=<path>` | Where `setup` stores its result (default `%LOCALAPPDATA%\seek2mp4\setup-<id>.json`, one per install folder) |
 | `SEEK2MP4_SKIP_SETUP_CHECK=1` | Let `render` start without a passed setup |
 | `SEEK2MP4_GPU_CAPS_CACHE=0` | Disable reusing cached GPU capabilities from the setup state file (forces a live ~230 ms D3D11/NVENC/NVML probe in `checkSetup()` and `getGpuCapabilities()`; with two GPUs it runs in Electron, plus that process's start) |

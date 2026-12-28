@@ -15,6 +15,7 @@ seek2mp4 is made for rendering pages that you or your team wrote. It does not is
 - On every platform, the windows that load your page run with Chromium's renderer sandbox and Electron's context isolation turned off (`sandbox: false`, `contextIsolation: false` in [`electron/worker.cjs`](electron/worker.cjs)). seek2mp4's preload script needs this to replace the page's clock (`requestAnimationFrame`, timers, `Date`) inside the page's own JavaScript context and to load its helper modules with Node.js.
 - On Linux, Electron also starts with `--no-sandbox` for the whole browser, because Chromium's sandbox refuses to run as root, which is how Colab and most containers run.
 - `render` accepts local files and any `http(s)://` URL, and the page has normal network access while it renders.
+- A page opened from a file can read any file you can read: Electron allows it, Chromium does not. Render pages you did not write with `--strict-files`, which keeps such a page to the files of its own project ([pages](docs/pages.md#local-files)). A page served over `http(s)` gets no local file in either case.
 
 A hostile page that exploits a Chromium bug, or that tampers with the JavaScript environment it shares with the preload, may be able to act with the permissions of the user who started seek2mp4: read and write files, and start programs. This is a known limit of the design, not something a report needs to tell us about. Reports of a concrete way for a page to break out are still welcome.
 

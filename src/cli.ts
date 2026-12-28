@@ -76,6 +76,7 @@ Render options:
                               auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes | fx-bridge | virtual-time (default: auto)
   --allow-static              Render a static page even if no animation driver is detected
+  --strict-files              A local page loads only the files of its own project (use for pages you did not write)
   --element <selector>        Render only this element (a player's canvas): it fills the frame and the
                               rest of the page is hidden. Without --width/--height, the frame takes
                               the element's own size (a canvas's width/height attributes)
@@ -178,6 +179,7 @@ function parseArgs(argv: string[]) {
   let segmentSeconds: number | 'auto' | undefined;
   let seek: SeekMode | undefined;
   let allowStatic: boolean | undefined;
+  let strictFiles: boolean | undefined;
   let element: string | undefined;
   const clickParts: string[] = [];
   let composition: string | undefined;
@@ -223,6 +225,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--segment-seconds') { const v = take(i++, a); segmentSeconds = v.toLowerCase() === 'auto' ? 'auto' : Number(v); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
     else if (a === '--allow-static') { allowStatic = true; }
+    else if (a === '--strict-files') { strictFiles = true; }
     else if (a === '--element') { element = take(i++, a); }
     else if (a === '--click') { clickParts.push(take(i++, a)); }
     else if (a === '--composition') { composition = take(i++, a); }
@@ -265,7 +268,7 @@ function parseArgs(argv: string[]) {
   const query = queryParts.length > 0 ? queryParts.join('&') : undefined;
   if (clickParts.includes('none') && clickParts.length > 1) throw new Error('--click none cannot be combined with other --click selectors.');
   const click: string[] | 'none' | undefined = clickParts.length === 0 ? undefined : (clickParts[0] === 'none' ? 'none' : clickParts);
-  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, element, click, variables,
+  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, strictFiles, element, click, variables,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
     encoder, transparent, holdFrames, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }

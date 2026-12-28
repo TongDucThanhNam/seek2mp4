@@ -2840,3 +2840,63 @@ describe('local files for page code (electron/local-files.cjs)', () => {
     assert.equal(readableLocalPath(frame, inside), null);
   });
 });
+describe('files a local page may read (electron/page-files.cjs)', () => {
+  const { inProject, mayRead, pageFiles, projectOf, shown } = createRequire(import.meta.url)('../electron/page-files.cjs');
+  const url = (file) => pathToFileURL(file).href;
+  const t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-pagefiles-')));
+  const put = (rel, text = 'x') => { const f = path.join(t, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); return f; };
+  put('proj/package.json', '{}');
+  const entry = put('proj/pages/index.html');
+  const asset = put('proj/assets/a.png');
+  const secret = put('secret.txt');
+  const link = path.join(t, 'proj', 'pages', 'link.txt');
+  fs.symlinkSync(secret, link);
+  const strict = (file) => pageFiles(url(file), { strict: true });
+
+  it('reads any local file by default, as 0.2.12 did, and never a network share', () => {
+    const open = pageFiles(url(entry));
+    assert.equal(mayRead(open, secret), true);
+    assert.equal(inProject(open, secret), false, 'but it is not a file of the project, which the render reports');
+    assert.equal(mayRead(open, '\\\\host\\share\\a.mp4'), false);
+    assert.equal(pageFiles('https://example.com/'), null, 'Chromium gives a page from the web no file');
+  });
+  it('with strict reads the files of its project, up to package.json, and none outside, not through a link either', () => {
+    assert.equal(mayRead(strict(entry), asset), true);
+    assert.equal(mayRead(strict(entry), secret), false);
+    assert.equal(mayRead(strict(entry), link), false);
+    assert.equal(mayRead(strict(put('loose/index.html')), secret), false, 'a folder without package.json is its own project');
+  });
+  it('takes the root of a workspace for a package in it: pnpm, npm workspaces, git', () => {
+    put('pn/pnpm-workspace.yaml', '');
+    put('pn/packages/app/package.json', '{}');
+    assert.equal(projectOf(put('pn/packages/app/index.html')).dir, path.join(t, 'pn'));
+    put('nw/package.json', '{"workspaces":["packages/*"]}');
+    put('nw/packages/app/package.json', '{}');
+    assert.equal(projectOf(put('nw/packages/app/src/index.html')).dir, path.join(t, 'nw'));
+    fs.mkdirSync(path.join(t, 'gr', '.git'), { recursive: true });
+    assert.equal(projectOf(put('gr/site/shared-less/index.html')).dir, path.join(t, 'gr'));
+  });
+  it('gets the folders named in SEEK2MP4_PAGE_FILES, with strict only', () => {
+    const before = process.env.SEEK2MP4_PAGE_FILES;
+    process.env.SEEK2MP4_PAGE_FILES = t;
+    try {
+      assert.equal(mayRead(strict(entry), secret), true);
+      assert.equal(inProject(pageFiles(url(entry)), secret), false);
+    } finally {
+      if (before === undefined) delete process.env.SEEK2MP4_PAGE_FILES; else process.env.SEEK2MP4_PAGE_FILES = before;
+    }
+  });
+  it('never makes the home folder a project: a page kept there gets only the files beside it that are not hidden', () => {
+    const home = fs.realpathSync(os.homedir());
+    const policy = pageFiles(url(path.join(home, 'clip.html')), { strict: true });
+    assert.equal(mayRead(policy, path.join(home, 'notes.txt')), true);
+    assert.equal(mayRead(policy, path.join(home, '.netrc')), false);
+    assert.equal(mayRead(policy, path.join(home, '.ssh', 'id_ed25519')), false);
+    assert.equal(mayRead(policy, path.join(home, 'Documents', 'a.pdf')), false);
+  });
+  it('shows a path in a warning without control characters', () => {
+    assert.equal(shown('/tmp/a\u001b[31m\nb\u202e'), '/tmp/a?[31m?b?');
+  });
+});
+
+

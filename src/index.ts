@@ -114,6 +114,13 @@ export interface PageOptions {
    * button). 'none' turns off the automatic play click of --seek auto.
    */
   click?: string[] | 'none';
+  /**
+   * A page opened from a file may load only the files of its project (the folder of the entry, or
+   * the root of its package or workspace, never the home folder), and seek2mp4 reads no other file
+   * for it. Without it, such a page can read any file the user can, as in 0.2.12, and a render warns
+   * when it reads one outside its project. Use it for pages that you did not write.
+   */
+  strictFiles?: boolean;
 }
 
 /** Values for a HyperFrames composition's variables, like `hyperframes render --variables`. */
@@ -165,6 +172,7 @@ function seekModeWire(seek: SeekMode | undefined, remotion: RemotionOptions | un
   if (composition?.fps) payload.fps = composition.fps;
   if (page?.element) payload.element = page.element;
   if (page?.click === 'none' || (Array.isArray(page?.click) && page.click.length > 0)) payload.click = page.click;
+  if (page?.strictFiles) payload.strictFiles = true;
   if (Object.keys(payload).length === 0) return mode;
   return `${mode}:${JSON.stringify(payload)}`;
 }
@@ -268,6 +276,8 @@ export interface RenderOptions {
   seek?: SeekMode;
   /** Allow rendering a static page with no seek(), rAF, timers, WAAPI, or <video>. */
   allowStatic?: boolean;
+  /** See PageOptions.strictFiles. */
+  strictFiles?: boolean;
   /** See PageOptions.element. */
   element?: string;
   /** See PageOptions.click. */
@@ -374,6 +384,7 @@ export interface RendererOptions {
   workers?: number;
   seek?: SeekMode;
   allowStatic?: boolean;
+  strictFiles?: boolean;
   element?: string;
   click?: string[] | 'none';
   /** HyperFrames: values for the composition's variables. */
@@ -404,6 +415,7 @@ export interface RendererJobOptions {
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
   allowStatic?: boolean;
+  strictFiles?: boolean;
   element?: string;
   click?: string[] | 'none';
   /** HyperFrames: values for the composition's variables. */
@@ -2938,9 +2950,9 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   initial?.project?.dispose();
   const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...initial, media: undefined, variables: options.variables });
   // The wire names the font sheet, and one that differs from the warm page's makes the job load it again.
-  const jobWire = (job: Pick<RendererJobOptions, 'seek' | 'remotion' | 'allowStatic' | 'element' | 'click' | 'variables'>, composition: PreparedComposition): string => seekModeWire(
+  const jobWire = (job: Pick<RendererJobOptions, 'seek' | 'remotion' | 'allowStatic' | 'strictFiles' | 'element' | 'click' | 'variables'>, composition: PreparedComposition): string => seekModeWire(
     job.seek ?? options.seek, job.remotion ?? options.remotion, job.allowStatic ?? options.allowStatic,
-    { element: job.element ?? options.element, click: job.click ?? options.click }, { ...composition, variables: job.variables ?? options.variables }
+    { element: job.element ?? options.element, click: job.click ?? options.click, strictFiles: job.strictFiles ?? options.strictFiles }, { ...composition, variables: job.variables ?? options.variables }
   );
   let rc = resolveRuntimeConfig(options);
   await ensureElectronRuntime();

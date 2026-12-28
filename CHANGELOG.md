@@ -2,6 +2,23 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.13 - 2026-12-28
+
+A security fix: a page from the web gets no file of this computer into the sound, and the EGL vendor file on Linux is private. A new `--strict-files` keeps a local page to the files of its project.
+
+**Please update:** in 0.2.12 and earlier, a HyperFrames page served over `http(s)` and rendered with `--audio auto` could name a local sound or video file and get it into the output. On Linux, the EGL vendor file that turns on GPU WebGL was written under a fixed name in the shared temp folder, where another user of the computer could choose the library it loads.
+
+**Still true by default:** a page opened from a file can read any file you can read, through `fetch()`, `XMLHttpRequest`, an `<iframe>` or a worker, because Electron allows it and Chromium does not. A script that such a page loads from the web could read your private files and send them away. 0.2.13 keeps this behaviour, so that no project breaks, and warns once per render when a page reads a file outside its project. Render pages that you did not write with `--strict-files`.
+
+**Check before you update:**
+
+- A HyperFrames page served over `http(s)` gets no local sound file or clip. A sound named with a path from the root of the server (`/audio/a.wav`) is now read from that server.
+- A render may print a new warning that the page read a file outside its project folder.
+
+- **`--strict-files`** (`strictFiles` in the API and the daemon): a page opened from a file loads only the files of its project, through Chromium and through seek2mp4's readers of scenes and clips. The project is the folder of the entry file, the nearest folder above it with `package.json` or `hyperframes.json`, or above that the root of a workspace (`pnpm-workspace.yaml`, `package.json` with `workspaces`, `.git`), never your home folder. `SEEK2MP4_PAGE_FILES` adds folders (`docs/pages.md`, "Local files").
+- **A page from the web gets no local sound or clip** in HyperFrames, and the warning about it no longer repeats what the page wrote.
+- **Linux: the EGL vendor file** goes into a new folder for each process that only you can open, removed at exit.
+
 ## 0.2.12 - 2026-12-28
 
 A security fix: a page reads a local file only when the page itself is a local file, and rendered pages get no permissions.
@@ -12,7 +29,7 @@ A security fix: a page reads a local file only when the page itself is a local f
 
 - A page served over `http(s)` can no longer load a local HyperFrames scene file or a local `<video>` clip through seek2mp4. Open the page as a local file, or serve those files over HTTP.
 
-- **Local files only for a local page** (#31). Page code reads a local file through Node only when the page itself is a local file, as Chromium does, and never from a network share. The Windows native video driver opens only clips of a local page on a local drive.
+- **Local files only for a local page** (#31). Page code reads a local file through Node only when the page itself is a local file, and never from a network share. The Windows native video driver opens only clips of a local page on a local drive. A local page can still load any other local file through Chromium (see 0.2.13, `--strict-files`), and a page from the web could still name local sound files (fixed in 0.2.13).
 - **No page permissions.** Rendered pages get no permissions, fullscreen aside.
 
 ## 0.2.11 - 2026-12-25

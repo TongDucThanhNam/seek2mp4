@@ -173,7 +173,7 @@ export async function loadHyperframesProject(entry: string, opts: { variables?: 
   };
   const texts = [html];
   const styles: string[] = [];
-  const clips: Clip[] = clipsIn(html, '', root);
+  const clips: Clip[] = clipsIn(html, '', root, remote);
   const seen = new Set<string>();
   const follow = async (text: string, from: string): Promise<void> => {
     const refs = [
@@ -193,7 +193,7 @@ export async function loadHyperframesProject(entry: string, opts: { variables?: 
         if (next === null) continue;
         seen.add(file);
         texts.push(next);
-        clips.push(...clipsIn(next, file, root));
+        clips.push(...clipsIn(next, file, root, remote));
         if (/\.css$/i.test(file)) styles.push(next);
         if (remote && opts.sound) await copySounds(next, file);
         await follow(next, file);
