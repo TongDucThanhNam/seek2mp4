@@ -2,6 +2,19 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.12 - 2026-12-28
+
+A security fix: a page reads a local file only when the page itself is a local file, and rendered pages get no permissions.
+
+**Please update:** 0.2.11 and earlier let any page, including a page from the web, read local files through Node for HyperFrames scenes and `<video>` clips. Chromium does not allow that. A path on a network share could also send a Windows login to that host. Rendered pages also got Electron's default permissions: camera, microphone, location, notifications, and opening another program through a link.
+
+**Check before you update:**
+
+- A page served over `http(s)` can no longer load a local HyperFrames scene file or a local `<video>` clip through seek2mp4. Open the page as a local file, or serve those files over HTTP.
+
+- **Local files only for a local page** (#31). Page code reads a local file through Node only when the page itself is a local file, as Chromium does, and never from a network share. The Windows native video driver opens only clips of a local page on a local drive.
+- **No page permissions.** Rendered pages get no permissions, fullscreen aside.
+
 ## 0.2.11 - 2026-12-25
 
 A security update of Chromium; pages with footage, and films cut with HyperFrames, come out right; an aborted render stops at any moment. Thanks to @SagLe26 for three pull requests in this release.
