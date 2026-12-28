@@ -11,7 +11,7 @@ Trang này trả lời hai câu: đã thử những gì, và kết quả ra sao.
 
 **Hiện trạng (12/2026).** Mỗi frame đi qua hai nửa. Nửa ống dẫn (texture → encoder → MP4) đã sát trần NVENC trên trang nhẹ. Nửa Chromium (JS, layout, raster) là nút thắt trên trang nặng. Máy không có NVIDIA thì bị chặn bởi CPU. "Sát trần" chỉ đúng với máy và cài đặt đã đo: đã nhiều lần kết luận "hết mức" rồi vòng sau lại nhanh hơn (r00, r14, r50, r52).
 
-r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630, r64–r67 trên AMD RX 9060 XT; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
+r00–r49 đo trên RTX 3060 Laptop, r50–r53, r61 và r73 trên Linux và Colab, r62 và r63 trên máy ảo macOS, r54 trên RTX 5060, r56–r58 trên Intel HD 630, r64–r67 trên AMD RX 9060 XT; r55, r59, r60 là lỗi lệch byte. Chỉ so số trong cùng một máy.
 
 ## Đã thử gì, theo chủ đề
 
@@ -166,9 +166,10 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 | [r61](research/rounds/r61.md) ✅ | Linux x64: đọc thẳng shared memory của Chromium; x264 và chia đoạn mới | `dom-motion` 6 s 5,19 → 3,72 s; blur 8 nhanh hơn 1,45×; sửa `showModal()` | 3.0k |
 | [r62](research/rounds/r62.md) 📏 | macOS trên máy ảo Apple Silicon: capture Metal, `--encoder vt`, lần chờ decode 15 s | `dom-motion` 6 s 1,84 s (Playwright 1 trình duyệt PNG 48,55 s); `--encoder vt` không chạy được trên máy ảo (OSStatus -12903) | 1.0k |
 | [r63](research/rounds/r63.md) 📏 | macOS theo từng tầng: chép, đổi màu, x264, capture không nén, số worker | chép ~0,2 ms/frame; bỏ hẳn việc nén chỉ nhanh hơn 1,47×; tự động 5 worker chậm hơn 2 worker 1,1–2,0× | 3.0k |
+| [r73](research/rounds/r73.md) 📏 | Canvas đi thẳng tới encoder, WebCodecs, Skia native, Ultralight | bỏ compositor, giữ x264: nhanh hơn 1,15–1,34×, blur 8 nhanh hơn 2,1×, trùng từng frame, chưa đưa vào; ba thứ còn lại không lợi | 2.8k |
 
-- **Đã bác bỏ:** chỉnh malloc, chỉ lấy vùng dirty, `getBitmap()`, `crop()`, tắt lookahead của x264 (r50); huge page, `hwupload_cuda`, x264 1 luồng (r51); ffmpeg tốn ẩn, CRC32 làm chậm, tách layer grain (r52); phải vá Electron mới bỏ được 2 bản copy, chạy lockstep, đổi nhịp paint, quá 3 worker trên 4 vCPU (r61); các lần chép làm Mac chậm, thêm frame trong ống, nới hàng đợi YUV trên Mac (r63). [Bằng chứng](research/refuted.md#cpu-linux-macos-colab)
-- **Còn mở:** đo lại Colab sau r61; trang có GIF, `<video>`, iframe vẫn đi đường cũ (mất 1,2–1,4×); Linux Arm; đo Mac thật bằng `bench/mac-probe.mjs`, số worker trên Mac ([macos.md](research/macos.md)); `mmap` qua addon (2–3%); capture bằng GPU trên Linux.
+- **Đã bác bỏ:** chỉnh malloc, chỉ lấy vùng dirty, `getBitmap()`, `crop()`, tắt lookahead của x264 (r50); huge page, `hwupload_cuda`, x264 1 luồng (r51); ffmpeg tốn ẩn, CRC32 làm chậm, tách layer grain (r52); phải vá Electron mới bỏ được 2 bản copy, chạy lockstep, đổi nhịp paint, quá 3 worker trên 4 vCPU (r61); các lần chép làm Mac chậm, thêm frame trong ống, nới hàng đợi YUV trên Mac (r63); WebCodecs phần mềm, Skia native, Ultralight, giảm layout (r73). [Bằng chứng](research/refuted.md#cpu-linux-macos-colab)
+- **Còn mở:** đường tắt cho trang canvas, clip ngắn mà nặng chỉ chạy 1 worker (r73); đo lại Colab sau r61; trang có GIF, `<video>`, iframe vẫn đi đường cũ (mất 1,2–1,4×); Linux Arm; đo Mac thật bằng `bench/mac-probe.mjs`, số worker trên Mac ([macos.md](research/macos.md)); `mmap` qua addon (2–3%); capture bằng GPU trên Linux.
 - **Xem thêm:** r55, r59, r60.
 
 ### Mốc và so sánh
@@ -197,7 +198,7 @@ r00–r49 đo trên RTX 3060 Laptop, r50–r53 và r61 trên Linux và Colab, r6
 
 ## Thêm một vòng
 
-1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r68), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
+1. Viết `research/rounds/rNN.md` với số kế tiếp (tới là r74; r68–r72 nằm ở các nhánh chưa gộp), theo khung: khởi nguồn → đo → phát hiện → sửa → kết quả. Ghi máy, trang, lệnh, commit, và phần chưa giải thích được.
 2. Thêm **một dòng** vào bảng chủ đề ở trang này: đã thử gì, kết quả bằng số, giá token (số byte / 3).
 3. Ý tưởng bị bác bỏ: thêm một hàng vào [refuted.md](research/refuted.md) và vài chữ vào dòng **Đã bác bỏ**.
 4. Vòng mới lật kết luận cũ: ghi "Về sau" ở đầu file vòng cũ và ⚠️ ở dòng của nó.

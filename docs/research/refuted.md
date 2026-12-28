@@ -150,3 +150,8 @@
 | Các lần chép frame qua CPU là thứ làm Mac chậm | Ba lần chép trong tiến trình chính cộng lại ~0,2 ms/frame, đổi màu ~0,8 ms; x264 ~5 ms | [r63](rounds/r63.md) |
 | Chỉ cần encoder phần cứng là Mac nhanh lên nhiều lần | Bỏ hẳn việc nén chỉ nhanh hơn 1,37–1,47× trên máy ảo M6; sau đó nghẽn ở Chromium và Electron. Mac thật chưa đo | [r63](rounds/r63.md) |
 | Thêm frame trong ống (6), nhịp paint 1440 Hz, hoặc hàng đợi YUV 192 MB giúp Mac nhanh hơn | Chậm hơn ~6%; không đổi ngoài nhiễu; chậm hơn 2–6% dù hết khựng ở frame 20 | [r63](rounds/r63.md) |
+| Encode bằng WebCodecs ngay trong trang nhanh hơn mà không mất gì | Linux không GPU chỉ có OpenH264: 9,1 Mbps ở 50,6 dB, x264 `ultrafast` 8,8 Mbps ở 55,1 dB; ba lượt ra ba file khác nhau. Encoder phần cứng trên Windows chưa đo | [r73](rounds/r73.md) |
+| Vẽ canvas bằng Skia native nhanh hơn Chromium | Cùng một Skia: `canvas.html` 3,8 so với 2,2 ms/frame, cảnh hạt 153 so với 160 ms | [r73](rounds/r73.md) |
+| wgpu native cứu được WebGL trên CPU | 208 trong 219 ms mỗi frame là driver phần mềm; bỏ hết phần trình duyệt chỉ lợi ~1,08× | [r73](rounds/r73.md) |
+| Ultralight thay được Chromium trên CPU | Thiếu blur, mask, `backdrop-filter`, WebGL2 (12–32 dB); `motion-dom` tốn CPU gấp 2,4 lần; mã đóng, giới hạn thương mại | [r73](rounds/r73.md) |
+| Giảm layout làm trang DOM nặng nhanh hơn | Layout + style ≤ 0,45 ms trong 85–350 ms CPU mỗi frame; nút thắt là luồng compositor | [r73](rounds/r73.md) |
