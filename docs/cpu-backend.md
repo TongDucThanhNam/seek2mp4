@@ -86,7 +86,7 @@ Tried and rejected, with the measurement: a lower paint rate (360 or 180 Hz inst
 
 `--encoder vt` needs that addon and a second one, `electron/mac-vt.node` (Metal NV12 packing and the VideoToolbox session, from `native/mac-vt/`). It is not shipped either: build it with `node scripts/build-mac-vt.mjs` on the Mac, after `node scripts/build-mac-iosurface.mjs`. Once it is built, `setup` checks it with the same hardware probe that `render` uses.
 
-On a Mac the page is not composited on the CPU. Chromium rasterizes and composites on Metal and paints offscreen into an IOSurface (Electron's shared texture); `electron/mac-iosurface.node` reads that surface in place, because Apple Silicon shares memory between GPU and CPU, and copies it into a reused buffer. From there the frame takes the CPU pipeline unchanged: marker check, WASM subframe sums and YUV conversion, ffmpeg.
+On a Mac the page is not composited on the CPU. Chromium rasterizes and composites on Metal and paints offscreen into an IOSurface (Electron's shared texture); `electron/mac-iosurface.node` reads that surface in place, because Apple Silicon shares memory between GPU and CPU. On Apple Silicon a NEON kernel (`native/mac-iosurface/neon.h`) converts the surface straight into the YUV buffer that goes to ffmpeg, or adds it to the subframe sums; on an Intel Mac, with `--transparent` or `--hold-frames`, and with `SEEK2MP4_MAC_NATIVE=0`, the surface is copied into a reused buffer and converted by the WASM kernels. Both give the same bytes.
 
 Measured on a MacBook Pro with an M4 (Mac16,1: 10 cores, 16 GB; macOS 27.0, ffmpeg 9.0.2, Node.js 24.3; other apps running), 1080x1920 at 60 fps, libx264, wall clock including start-up, median of 3 interleaved runs:
 
@@ -112,6 +112,27 @@ Three things changed for macOS:
 - **GPU capture.** Capturing 120 frames of `dom-motion` took a worker 3.4 s with software compositing (a `top` sample during that render showed 47% system time machine-wide; Electron makes two fresh 8 MB copies per frame there) and 1.0-1.2 s from the IOSurface. Output with libx264 is still byte-identical across runs and worker counts. Against software compositing, frames differ only in anti-aliasing (lowest per-frame PSNR: 49.1 dB on `dom-motion`, 52.4 dB on `canvas`, 46.5 dB on `effects`; `bench/pages/webgl.html` is identical).
 - **A real pipe to ffmpeg.** Node gives a child's stdin a socketpair and writes it from the event loop a few KB per wakeup. With 3 MB frames that held six ffmpeg processes to 230 fps in total while 60% of the CPU was idle. A pipe written by `fs.write` on the libuv threadpool reached 480 fps in the same test (ffmpeg reading a file: 605 fps). `SEEK2MP4_MAC_PIPE=0` goes back to Node's stdin.
 - **A bound on frames waiting for ffmpeg.** Capture is now faster than libx264, and the queue of converted frames had no limit on the CPU backend: 8 workers held 4-5 GB, and a 16 GB Mac started compressing memory. On macOS the queue is held to 64 MB per worker (`SEEK2MP4_YUV_BACKLOG_MB`).
+
+Four more changes came from [round 68](research/rounds/r68.md), measured on a virtual Mac (Apple M5 Pro, 6 cores) and not yet on a physical one:
+
+- **Fewer workers.** With libx264 the default is one worker per three cores (2 on 6 cores, 3 on 8 or 10), with and without blur. Each worker is a whole Electron with its own GPU process and up to two ffmpeg processes. `SEEK2MP4_MAC_WORKERS=0` restores the general CPU backend count.
+- **Overlapping ffmpeg processes.** The next segment's ffmpeg starts while the previous one finishes its last frames. `SEEK2MP4_FF_OVERLAP=0` waits as before.
+- **Conversion in place.** The addon keeps the 12 most recent IOSurfaces mapped (at most 256 MB), because a new reference to the same surface faulted all of its pages in again, and converts them with NEON. `SEEK2MP4_MAC_NATIVE=0` goes back to the copy and WASM.
+- **The MP4 is written once**, as on Linux ([below](#the-video-is-written-once-linux-and-macos)). This also applies to software compositing on macOS. `SEEK2MP4_MUX=ffmpeg` goes back to segment files.
+
+| Clip, 60 fps | Before | After | After, `--workers 1` |
+| --- | ---: | ---: | ---: |
+| `dom-motion` 6 s, 1080x1920 | 3.49 s | 1.90 s | 1.68 s |
+| `dom-motion` 12 s, 1080x1920 | 4.33 s | 2.74 s | 2.56 s |
+| `dom-motion` 2 s, `--subframes 8` | 3.88 s | 2.20 s | 2.58 s |
+| `canvas` 6 s, 1080x1920 | 2.83 s | 1.70 s | 1.62 s |
+| `motion-dom` 4 s, 1920x1080 | 8.09 s | 4.39 s | 3.15 s |
+| `effects` 3 s, 1920x1080 | 9.68 s | 8.53 s | 7.23 s |
+| `webgl` 4 s, 1920x1080 | 2.33 s | 1.91 s | 1.91 s |
+| `intro` 6 s, 1920x1080 | 3.08 s | 1.89 s | 2.36 s |
+| `motion-reel` 6 s, 1920x1080 | 3.50 s | 2.16 s | 2.54 s |
+
+Wall clock including start-up, median of 3 interleaved runs. `intro` and `motion-reel` were measured again with a 3 s pause between runs, because the workers of the run before were still exiting; their `--workers 1` times are from the first pass. On heavy DOM and CSS pages `--workers 1` is faster on this VM. The encoded frames are the same as before; the container now states a pixel aspect ratio of 1:1 where ffmpeg left it unset.
 
 Not measured: an Intel Mac (the addon is built for x86_64 too, but its GPU memory is not shared the same way), other Apple Silicon chips, 4K frames. `SEEK2MP4_MAC_GPU=0` returns to software compositing with WebGL on Metal. The addon is built by `node scripts/build-mac-iosurface.mjs` (clang and this Node.js's headers).
 
@@ -144,7 +165,7 @@ Tried on this VM and not kept:
 | `--preset fast` on that clip | 0.81 s against 0.84 s, file 1244.2 KB against 369.5 KB, different hash |
 | Half-precision blur instead of the Q16 packer | 4.42–6.05% of pixels differed |
 
-**On a virtual Mac, try `--workers 2`.** On a second VM (Apple M6, 6 CPUs) the automatic count of 5 was slower than 2 on all four pages measured, by 1.1x to 2.0x. The default has not changed, because no physical Mac has been measured for it. Where each frame goes, which Apple APIs are still unused and what to measure next is in [research/macos.md](research/macos.md) (Vietnamese); `node bench/mac-probe.mjs` measures a Mac in one command.
+On a second VM (Apple M6, 6 CPUs) the automatic count of 5 was slower than 2 on all four pages measured, by 1.1x to 2.0x. The default is now one worker per three cores ([above](#macos-on-apple-silicon-gpu-capture)). Where each frame goes, which Apple APIs are still unused and what to measure next is in [research/macos.md](research/macos.md) (Vietnamese); `node bench/mac-probe.mjs` measures a Mac in one command.
 
 Everything except the M4 numbers above comes from virtual machines. One comment on [PR #5](https://github.com/TongDucThanhNam/seek2mp4/pull/5) reported that `--encoder vt` ran on an M4 Max; that comment was not remeasured here, and it did not check repeatability, `<video>`, WebGL or long clips.
 
@@ -252,7 +273,7 @@ DISPLAY=:56 SEEK2MP4_ARC=1 node dist/cli.js render page.html -o out.mp4 --width 
 | Live fMP4 streaming (`-o -`, `renderStream()`) | NVIDIA only | no: render to a file | Streaming is built on Direct NVENC (same limit as Windows with an Intel or AMD GPU) |
 | x264 settings for `--preset fast / balanced / quality` | superfast / veryfast / medium | superfast + mbtree + 10-frame lookahead + `subme=0` / superfast + mbtree + 10-frame lookahead / medium | x264 is the largest single stage on CPU. Against `veryfast` on the same source frames of 8 clips, the default uses 13-40% less CPU per frame, with files 28% smaller to 7% larger and PSNR within -0.20 to +0.29 dB. Pass `--preset quality` for the GPU-path quality |
 | Default segment length | 2 s | `duration / 12`, kept within 1–2 s without blur and within max(0.25, 1/N)–2 s with `--subframes N` (N > 1). A 2 s clip is 2 segments at `--subframes 1` and 8 at `--subframes 4`; 24 s or longer always gets 2 s segments | Each segment starts with a keyframe, so a fixed length keeps output byte-identical for any worker count. `--segment-seconds auto` splits by worker count instead: 6–9% faster, but the bytes then depend on the core count |
-| Default workers | cores, VRAM and NVENC engines | `cores - 1` with libx264 (or software ProRes/VP9) and no blur; `cores` with blur or with a hardware encoder (`h264_nvenc`, QSV, VA-API, VideoToolbox, AMF); at most 8 | Only CPU software encoders need a core of their own. On 2 cores with a near-free encoder, 2 workers beat 1 by ~1.3x |
+| Default workers | cores, VRAM and NVENC engines | `cores - 1` with libx264 (or software ProRes/VP9) and no blur; `cores` with blur or with a hardware encoder (`h264_nvenc`, QSV, VA-API, VideoToolbox, AMF); one per three cores with libx264 on macOS GPU capture; at most 8 | Only CPU software encoders need a core of their own. On 2 cores with a near-free encoder, 2 workers beat 1 by ~1.3x |
 | WebGL | hardware | SwiftShader (software); the GPU on Linux with an NVIDIA driver (Mesa opt-in), or Metal on macOS | Heavy WebGL/Three.js pages are much slower on SwiftShader |
 | `<video>` colour | exact BT.709 | blue-difference chroma ~4.6% weaker | Chromium's software YUV→RGB conversion; Playwright on the same machine shows the same shift. Frame timing is unaffected |
 
@@ -291,9 +312,9 @@ window.seek(t) / virtual time
 
 The CPU accumulator (`electron/cpu-acc.cjs`) implements the native addon's interface, so the rest of the pipeline (segments, workers, streaming, audio, the daemon) is shared. The WASM module is built from `native/cpu-pack/pack.c` with `npm run build:cpu-wasm` (needs clang with the wasm32 target); at load time it is checked byte-for-byte against the JavaScript kernels and is not used if they differ.
 
-## The video is written once (Linux)
+## The video is written once (Linux and macOS)
 
-Joining segment files with ffmpeg writes the video to disk four times: every segment and the output are each written, then rewritten by `+faststart` to move the index to the front. On Linux seek2mp4 writes it once, as Direct NVENC does on Windows:
+Joining segment files with ffmpeg writes the video to disk four times: every segment and the output are each written, then rewritten by `+faststart` to move the index to the front. On Linux and macOS seek2mp4 writes it once, as Direct NVENC does on Windows:
 
 - ffmpeg writes each segment to a pipe as fragmented MP4 (`electron/frag-mp4.cjs` reads it). Unlike raw H.264, the fragments say when each frame is shown, which libx264's B-frames need.
 - The worker hands the finished segment to the parent process over loopback, and `src/stream-mux.ts` appends it to the output file, after a reserved header that is filled in at the end. Audio is stored between the segments.

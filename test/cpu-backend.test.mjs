@@ -507,8 +507,14 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
       assert.equal(joined.muxer, 'ffmpeg');
       assertSamePicture(out('w1.mp4'), out('w3.mp4'), 'the picture must not depend on the worker count');
       assert.deepEqual(decoded(out('w1.mp4')), decoded(out('ff.mp4')));
-      const sound = (f) => run(['-i', f, '-map', '0:a', '-f', 'md5', '-']).toString();
-      assert.equal(sound(out('w1.mp4')), sound(out('ff.mp4')));
+      const packets = (f) => run(['-i', f, '-map', '0:a', '-c', 'copy', '-f', 'framemd5', '-']).toString().split('\n')
+        .filter((l) => l && !l.startsWith('#')).map((l) => l.split(',').slice(0, 6).join(','));
+      assert.deepEqual(packets(out('w1.mp4')), packets(out('ff.mp4')));
+      // ffmpeg 9 keeps a few ms past the end of the clip when it joins segment files.
+      const sound = (f) => run(['-i', f, '-map', '0:a', '-f', 's16le', '-']);
+      const a = sound(out('w1.mp4')), b = sound(out('ff.mp4'));
+      assert.ok(a.length > 0 && b.length >= a.length && b.length - a.length < 1024 * 4);
+      assert.ok(a.equals(b.subarray(0, a.length)));
     } finally {
       if (prev === undefined) delete process.env.SEEK2MP4_MUX; else process.env.SEEK2MP4_MUX = prev;
       fs.rmSync(dir, { recursive: true, force: true });

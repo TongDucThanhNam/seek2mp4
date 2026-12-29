@@ -27,7 +27,9 @@
 | `SEEK2MP4_ASYNC_GPU=0\|1`, `SEEK2MP4_ASYNC_PAINT` | Bật/tắt `gpuThread` / paint bất đồng bộ |
 | `SEEK2MP4_NATIVE_VIDEO=0\|1` | Giải mã `<video>` bằng NVDEC native hay WebCodecs |
 | `SEEK2MP4_MUX=ffmpeg\|memory` | Ép đường mux cũ |
-| `SEEK2MP4_FF_OVERLAP=<n>` | Số ffmpeg của segment trước còn được chạy khi segment mới bắt đầu (mặc định 1 với `h264_qsv`, 0 với encoder khác; `h264_nvenc` luôn 0) |
+| `SEEK2MP4_FF_OVERLAP=<n>` | Số ffmpeg của segment trước còn được chạy khi segment mới bắt đầu (mặc định 1 với `h264_qsv` và với libx264 trên capture GPU của macOS, 0 với encoder khác; `h264_nvenc` luôn 0) |
+| `SEEK2MP4_MAC_WORKERS=0` | Capture GPU của macOS: dùng công thức worker chung của backend CPU thay vì 1 worker mỗi 3 nhân |
+| `SEEK2MP4_MAC_NATIVE=0` | Capture GPU của macOS: chép IOSurface ra Buffer rồi đổi màu bằng WASM, thay vì giữ ánh xạ surface và đổi màu tại chỗ bằng NEON |
 | `SEEK2MP4_YUV_BACKLOG_MB` | Trần bộ đệm frame đọc về đang chờ ffmpeg khi chồng ffmpeg bật (mặc định 256) |
 | `SEEK2MP4_AMF=0` | `0`: tắt Direct AMF (`amfrt64.dll`) trên AMD, quay về Media Foundation (`AMDh264Encoder`) |
 | `SEEK2MP4_MF=0\|1` | `0`: tắt cả Direct AMF (`amfrt64.dll`) lẫn Media Foundation (Intel QuickSync / AMD `AMDh264Encoder`) để encode qua ffmpeg (mặc định bật) |
