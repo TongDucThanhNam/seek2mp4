@@ -1356,8 +1356,14 @@ function installRemotionAdapter(opts, remotionOpts) {
     });
     // Composition mode mounts asynchronously (React): wait until its timeline has replaced the
     // evaluation-mode frame setter, then until its delayRender() handles are released.
+    // Older bundles (seen with Remotion 4.0.540) use the same root component in both modes, so React
+    // keeps the timeline and its setter; there, the composition inside #remotion-canvas is the sign.
+    const mounted = () => {
+      const canvas = document.getElementById('remotion-canvas');
+      return !!canvas && canvas.hasChildNodes();
+    };
     const mountDeadline = Date.now() + 30000;
-    while (typeof window.remotion_setFrame !== 'function' || window.remotion_setFrame === evaluationSetFrame) {
+    while (typeof window.remotion_setFrame !== 'function' || (window.remotion_setFrame === evaluationSetFrame && !mounted())) {
       if (Date.now() > mountDeadline) throw new Error(`Remotion composition "${id}" did not mount within 30 s.`);
       await new Promise((r) => setTimeout(r, 2));
     }
