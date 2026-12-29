@@ -5,4 +5,4 @@ import { fileURLToPath } from 'node:url';
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const inc = path.join(path.dirname(path.dirname(process.execPath)), 'include', 'node');
 execFileSync('clang', ['-O2', '-arch', 'arm64', '-arch', 'x86_64', '-bundle', '-undefined', 'dynamic_lookup', '-I', inc,
-  '-framework', 'IOSurface', path.join(root, 'native/mac-iosurface/iosurface.c'), '-o', path.join(root, 'electron/mac-iosurface.node')], { stdio: 'inherit' });
+  '-framework', 'IOSurface', '-framework', 'CoreFoundation', path.join(root, 'native/mac-iosurface/iosurface.c'), '-o', path.join(root, 'electron/mac-iosurface.node')], { stdio: 'inherit' });

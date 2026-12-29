@@ -123,7 +123,7 @@ function createYuvRing({ frameBytes, poolSize, getStream, isDeferred, isClosed, 
 
 // `addonOverride` swaps in another engine with the same API: electron/cpu-acc.cjs on the CPU backend,
 // electron/vt-acc.cjs for --encoder vt on macOS, electron/arc-acc.cjs for SEEK2MP4_ARC=1 on Linux.
-async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = false, holdFrames = false, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null }) {
+async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = false, holdFrames = false, encoder, fps, qp, preset = 'balanced', atlasCols = 1, atlasRows = 1, blurMode = 'subframe', shutter = 0.5, onFfmpegSpawn, onProgress, onDrainDone, onFatal, onPaintResult, onLiveChunk, addonOverride = null, macGpu = false }) {
   const addon = addonOverride || tryLoadNativeAddon();
   if (!addon) return null;
 
@@ -183,6 +183,8 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
   // boundary on an Intel HD 630 with one worker (round 56). Other encoders keep one process per worker
   // unless SEEK2MP4_FF_OVERLAP=N sets how many may still be finishing (0 turns it off for QuickSync).
   // h264_nvenc never overlaps: consumer NVIDIA drivers limit concurrent NVENC sessions.
+  // libx264 with macOS GPU capture overlaps too: capture outruns the encoder there, and waiting for
+  // each segment's ffmpeg to exit left the cores idle (round 68).
   const drainingFfs = new Set();
   let overlapLimit = 0;
   let pendingFfmpegArgs = null;
@@ -554,7 +556,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
         ? 0
         : (ovEnv !== undefined && ovEnv !== '' && Number.isFinite(Number(ovEnv))
             ? Math.min(4, Math.max(0, Math.floor(Number(ovEnv))))
-            : (args.includes('h264_qsv') ? 1 : 0));
+            : (args.includes('h264_qsv') || (macGpu && args.includes('libx264')) ? 1 : 0));
       checkBacklog();
       curLane.expect = args.length > 0;
       if (!curLane.expect) curLane.resolveSpawned();
@@ -941,6 +943,7 @@ async function createNativeAccumulator({ W, H, sub, ditherSeed, transparent = fa
 
   return {
     gpuRenderer,
+    surfaceFrames: Boolean(initRes.surfaceFrames),
     nvencActive,
     directEncoder,
     nvofActive,

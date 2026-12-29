@@ -49,6 +49,10 @@ const gpuEngine = macVt || arcCapture;
 // Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
 const shmCapture = cpuBackend && !arcCapture && shmCaptureSupported();
 const macSurface = macGpu && !macVt ? require('./mac-iosurface.node') : null;
+const { surfaceFramesSupported, createSurfaceFrame } = require('./mac-surface.cjs');
+// Apple Silicon: convert the IOSurface in place. --hold-frames repeats the last bitmap, so it keeps the copy.
+const macSurfaceFrames = surfaceFramesSupported(macSurface) && !cfg.holdFrames;
+const releaseMacSurfaces = () => { if (macSurface && typeof macSurface.release === 'function') macSurface.release(); };
 
 app.setPath('userData', cfg.userDataDir);
 // Force Chromium's compositor to wait for all raster tiles before drawing (no 5 ms timeout fallback
@@ -521,6 +525,7 @@ async function runWorkerSlot(slotId) {
   const cleanupSlot = async () => {
     slotClosing = true;
     try { if (nativeAcc) { nativeAcc.destroy(); nativeAcc = null; } } catch {}
+    releaseMacSurfaces();
     try {
       if (acc && !acc.isDestroyed()) {
         await acc.webContents.executeJavaScript('window.__abort && window.__abort()').catch(() => {});
@@ -1031,6 +1036,28 @@ async function runWorkerSlot(slotId) {
       if (macGpu) {
         if (!tex) return;
         const r = tex.textureInfo.visibleRect;
+        if (macSurfaceFrames && nativeAcc.surfaceFrames && r.width === W && r.height === H + 1) {
+          const frame = createSurfaceFrame(macSurface, tex.textureInfo.handle.ioSurface, r.x, r.y, W, H);
+          if (!frame) { tex.release(); return; }
+          totalTexCaptured++;
+          totalTexReleased++;
+          let res;
+          try {
+            res = nativeAcc.processPaint(frame, () => {});
+            if (frame.settle) frame.settle();
+          } finally {
+            tex.release();
+          }
+          if (!slotClosing && !globalClosing && !wc.isDestroyed()) {
+            if (res.status === 'ok') {
+              sendNativeAck(res);
+            } else if (res.status === 'rewind') {
+              pendingPaintReq = null;
+              sendRewind(res);
+            }
+          }
+          return;
+        }
         bmp = macPool.pop();
         if (!bmp || bmp.length !== r.width * r.height * 4) {
           bmp = Buffer.allocUnsafeSlow(r.width * r.height * 4);
@@ -1594,6 +1621,7 @@ async function runWorkerSlot(slotId) {
       ditherSeed: cfg.ditherSeed,
       transparent: Boolean(cfg.transparent),
       holdFrames: Boolean(cfg.holdFrames),
+      macGpu,
       encoder: cfg.encoder || 'nvenc',
       fps: Number(cfg.fps) || 60,
       qp: Number.isFinite(Number(cfg.qp)) ? Number(cfg.qp) : 11,

@@ -408,11 +408,12 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
     maxWaitingBytes: 1 << 20, spillDir: dir, ...extra
   });
 
-  it('is on for Linux only, off with SEEK2MP4_MUX=ffmpeg and for segments too long for one buffer', () => {
+  it('is on for Linux and macOS, off with SEEK2MP4_MUX=ffmpeg and for segments too long for one buffer', () => {
     assert.equal(shouldStreamFfmpegSegments(2, 3840, 2160, 60, {}, 'linux'), true);
     assert.equal(shouldStreamFfmpegSegments(2, 3840, 2160, 60, { SEEK2MP4_MUX: 'ffmpeg' }, 'linux'), false);
     assert.equal(shouldStreamFfmpegSegments(60, 3840, 2160, 60, {}, 'linux'), false);
-    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'darwin'), false);
+    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'darwin'), true);
+    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, { SEEK2MP4_MUX: 'ffmpeg' }, 'darwin'), false);
     assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'win32'), false);
   });
 
@@ -487,7 +488,7 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
     assert.deepEqual(fs.readdirSync(dir).sort(), ['link.mp4', 'real.mp4']);
   }));
 
-  it('renders the same picture and sound as SEEK2MP4_MUX=ffmpeg, without segment files', { skip: process.platform !== 'linux' ? 'Linux only' : false }, async () => {
+  it('renders the same picture and sound as SEEK2MP4_MUX=ffmpeg, without segment files', { skip: process.platform !== 'linux' && process.platform !== 'darwin' ? 'Linux and macOS only' : false }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-stream-mux-'));
     const prev = process.env.SEEK2MP4_MUX;
     try {
