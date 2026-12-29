@@ -508,7 +508,8 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
       assertSamePicture(out('w1.mp4'), out('w3.mp4'), 'the picture must not depend on the worker count');
       assert.deepEqual(decoded(out('w1.mp4')), decoded(out('ff.mp4')));
       const packets = (f) => run(['-i', f, '-map', '0:a', '-c', 'copy', '-f', 'framemd5', '-']).toString().split('\n')
-        .filter((l) => l && !l.startsWith('#')).map((l) => l.split(',').slice(0, 6).join(','));
+        // Stream, DTS, PTS and hash: the muxers may state a different duration for the last packet.
+        .filter((l) => l && !l.startsWith('#')).map((l) => l.split(',').slice(0, 6).filter((_, i) => i !== 4).join(','));
       assert.deepEqual(packets(out('w1.mp4')), packets(out('ff.mp4')));
       // ffmpeg 9 keeps a few ms past the end of the clip when it joins segment files.
       const sound = (f) => run(['-i', f, '-map', '0:a', '-f', 's16le', '-']);
