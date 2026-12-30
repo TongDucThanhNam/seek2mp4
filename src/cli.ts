@@ -19,7 +19,7 @@ import {
   type SegmentStats
 } from './index.js';
 import { applyGpuPreference, checkSetup, packageVersion, printSetupReport, revertGpuPreference, runSetup, SetupRequiredError } from './setup.js';
-import { packageRoot } from './env.js';
+import { packageRoot, printable } from './env.js';
 import { getDaemonStatus, renderViaDaemon, runDaemonServer, startDaemon, stopDaemon } from './daemon.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
@@ -447,7 +447,7 @@ async function main(): Promise<void> {
       console.error(`Error [${err.code}]: ${err.message}`);
       process.exit(3);
     }
-    console.error('Error:', err instanceof Error ? err.message : String(err));
+    console.error('Error:', printable(err instanceof Error ? err.message : String(err)));
     process.exit(1);
   }
 }

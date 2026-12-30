@@ -26,6 +26,18 @@ export interface DaemonStatus {
 }
 
 const DEFAULT_IDLE_MS = 5 * 60 * 1000;
+// Any program on this computer can connect, and the token is only known once a whole line is in: a line may
+// not grow without end, nor a connection wait for ever. A request is options and page variables, not media.
+const MAX_REQUEST_CHARS = 64 * 1024 * 1024;
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_CONNECTIONS = 256;
+
+/** Compares two secrets in a time that does not tell how much of them agrees. */
+export function sameToken(given: unknown, token: string): boolean {
+  if (typeof given !== 'string') return false;
+  const digest = (s: string) => crypto.createHash('sha256').update(s).digest();
+  return crypto.timingSafeEqual(digest(given), digest(token));
+}
 
 export function resolveDaemonStatePath(): string {
   const envPath = String(process.env.SEEK2MP4_DAEMON_FILE || '').trim();
@@ -229,24 +241,35 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
     return res;
   };
 
+  server.maxConnections = MAX_CONNECTIONS;
   server.on('connection', (sock) => {
     sock.setNoDelay(true);
     sock.setEncoding('utf8');
-    let buf = '';
+    const parts: string[] = [];
+    let chars = 0;
+    let done = false;
+    const waiting = setTimeout(() => sock.destroy(), REQUEST_TIMEOUT_MS);
+    sock.on('close', () => clearTimeout(waiting));
     const reply = (obj: Record<string, unknown>) => {
       if (!sock.destroyed) {
         try { sock.end(JSON.stringify(obj) + '\n'); } catch {}
       }
     };
-    sock.on('data', (chunk) => {
-      buf += chunk;
-      const nl = buf.indexOf('\n');
+    sock.on('data', (data) => {
+      if (done) return;
+      const chunk = String(data);
+      const nl = chunk.indexOf('\n');
+      parts.push(nl === -1 ? chunk : chunk.slice(0, nl));
+      chars += chunk.length;
+      if (chars > MAX_REQUEST_CHARS) { sock.destroy(); return; }
       if (nl === -1) return;
-      const line = buf.slice(0, nl).trim();
-      buf = '';
+      done = true;
+      clearTimeout(waiting);
+      const line = parts.join('').trim();
+      parts.length = 0;
       let msg: any;
       try { msg = JSON.parse(line); } catch { reply({ ok: false, error: 'Malformed JSON' }); return; }
-      if (!msg || msg.token !== token) { reply({ ok: false, error: 'Unauthorized' }); return; }
+      if (!msg || !sameToken(msg.token, token)) { reply({ ok: false, error: 'Unauthorized' }); return; }
 
       if (msg.cmd === 'ping') {
         resetIdleTimer();

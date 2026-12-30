@@ -98,7 +98,7 @@ export interface CacheLease {
 /** Locks the first free cache set under root, or returns null if none is free. */
 export function acquireCacheSet(root: string): CacheLease | null {
   try {
-    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 }); // what pages loaded is nobody else's business
   } catch {
     return null;
   }

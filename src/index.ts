@@ -47,6 +47,7 @@ import {
   waitProcessGroupsExit,
   resolveBackend,
   type Backend,
+  printable,
   resolveElectronBinary,
   resolveFfmpeg,
   shutterTimes
@@ -1986,6 +1987,11 @@ function createJobSegmentWriter(
   });
 }
 
+/** Removes what a failed render wrote. Never a device or a pipe that the user named as the output. */
+function removeOutputFile(file: string): void {
+  try { if (fs.lstatSync(file).isFile()) fs.unlinkSync(file); } catch {}
+}
+
 function prepareDirectMp4File(outputPath: string, reserveBytes: number): void {
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
   const fd = fs.openSync(outputPath, 'w');
@@ -2605,8 +2611,12 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     }
     const outPath = path.resolve(options.output);
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    // A new file grows in place, so a player can open it while it renders. A video that is there already is
+    // only replaced once the new one is complete, and a device such as /dev/null is never removed.
+    const isNew = !fs.existsSync(outPath);
+    const target = isNew ? { writePath: outPath, finalPath: null, mode: undefined } : resolveWriteTarget(outPath);
     const { stream, done } = renderStream(options);
-    const ws = fs.createWriteStream(outPath);
+    const ws = fs.createWriteStream(target.writePath);
     const pipeDone = new Promise<void>((resolve, reject) => {
       ws.once('finish', resolve);
       ws.once('error', reject);
@@ -2615,10 +2625,17 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
     stream.pipe(ws);
     try {
       const [res] = await Promise.all([done, pipeDone]);
+      if (target.finalPath) {
+        if (target.mode !== undefined) fs.chmodSync(target.writePath, target.mode);
+        fs.renameSync(target.writePath, target.finalPath);
+      }
       return res;
     } catch (err) {
-      try { ws.destroy(); } catch {}
-      try { fs.unlinkSync(outPath); } catch {}
+      // The file may only be opened after this point: wait, or it would come back after it was removed.
+      const ours = isNew || target.finalPath;
+      if (ours && !ws.closed) await new Promise<void>((resolve) => { ws.once('close', () => resolve()); ws.destroy(); });
+      else ws.destroy();
+      if (ours) removeOutputFile(target.writePath);
       throw err;
     }
   }
@@ -3370,7 +3387,8 @@ function buildRenderWarnings(params: {
 }): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  const add = (w: string) => {
+  const add = (text: string) => {
+    const w = text && printable(text);
     if (w && !seen.has(w)) {
       seen.add(w);
       out.push(w);

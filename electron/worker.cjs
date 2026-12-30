@@ -118,7 +118,7 @@ ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
   if (req && req.op === 'open') {
     let pageIsLocal = false;
     try { pageIsLocal = new URL(ev.sender.getURL()).protocol === 'file:'; } catch {}
-    if (!pageIsLocal || typeof req.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(req.path) || pageFileAccess.isNetworkFile(req.path)) return { ok: false, error: 'not a local file' };
+    if (!pageIsLocal || typeof req.path !== 'string' || !/^[A-Za-z]:[\\/].*\.(?:mp4|m4v|mov)$/is.test(req.path) || pageFileAccess.isNetworkFile(req.path)) return { ok: false, error: 'not a local clip' };
     if (!pageFileAccess.webContentsMayRead(ev.sender.id, req.path)) return { ok: false, error: 'not a file of this page\'s project' };
   }
   return await fn(req);

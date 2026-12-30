@@ -310,11 +310,12 @@ function parseMp4VideoTrack(input) {
       if (keys.length > 0) videoTrack = describe(samples, keys, endUs / 1e6);
       return;
     }
+    // The count comes from the file: a few bytes must not be able to ask for gigabytes of memory.
+    if (uniformSize !== 0 ? sampleCount * uniformSize > source.length : stsz[0] + 12 + sampleCount * 4 > stsz[1]) return;
     const sizes = new Uint32Array(sampleCount);
     if (uniformSize !== 0) {
       sizes.fill(uniformSize);
     } else {
-      if (stsz[0] + 12 + sampleCount * 4 > stsz[1]) return;
       for (let i = 0; i < sampleCount; i++) sizes[i] = dv.getUint32(stsz[0] + 12 + i * 4);
     }
 

@@ -1629,6 +1629,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     const onData = (chunk: string) => {
       buf += chunk;
       const nl = buf.indexOf('\n');
+      // A worker's first line is short. Any other program on this computer can connect too.
+      if (nl === -1 && buf.length > 4096) sock.destroy();
       if (nl === -1) return;
       const line = buf.slice(0, nl).trim();
       sock.removeListener('data', onData);
