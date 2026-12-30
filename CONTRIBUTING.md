@@ -13,6 +13,8 @@ Thanks for helping. The most useful contribution is a bug report that someone el
 
 Please report security problems privately, as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
+Do not post a command that downloads something and runs it, or attach a program or an archive, and do not run one that somebody else posted. An automatic check answers such comments with a warning, and hides those of people who are new here. If it got yours wrong, the maintainer shows it again.
+
 ## Building and testing
 
 Needs Node.js `>= 22.12` and ffmpeg (on Windows with an NVIDIA GPU, ffmpeg is optional).
@@ -38,6 +40,10 @@ npm test                      # builds, then runs test/*.test.mjs (scripts/test.
 ## Pull requests
 
 - Keep one change per pull request, with a test that fails without it.
+- **PR rules** checks every pull request, and **CI result** sums up the tests. Both have to pass. The rules, with the reasons, are in the [security standard](docs/security-standard.md#pull-requests). In short: no binaries (send the source, CI builds it), no install scripts, no new dependency without a reason, no hidden characters.
+- Changes to workflows, scripts, native code, `package.json` and the files for coding agents get read line by line, so they take longer. Keep them apart from the rest if you can.
+- If your change opens files, listens on a port, starts a program or passes something from the page to Node.js, say what a hostile page or file could do with it.
+- An AI may write the code. You read every line before you send it, and you answer for it.
 - Update the docs in `docs/` when behaviour visible to users changes. Leave `package.json`'s version and `CHANGELOG.md` to the maintainer: a version that is not on npm yet is published as soon as it reaches `main` ([releasing](docs/releasing.md)).
 
 By contributing you agree that your contribution is licensed under the Apache-2.0 license of this project.

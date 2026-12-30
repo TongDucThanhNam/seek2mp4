@@ -2,6 +2,17 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## Unreleased
+
+- **Releases wait for a person.** A version is built and tested on GitHub, and reaches npm users only after the maintainer has approved it with a second factor (`docs/security-standard.md`).
+- **A page opens no window and saves no file.** `window.open()` gives `null` during a render, and a download is dropped.
+- **`--format fmp4`**: a failed render leaves the video that was at the output path before, and never removes a device or a pipe.
+- **Damaged MP4 and M4A files** with impossible sample counts end with a clear error instead of using up the memory.
+- **The daemon** drops connections that send without end or never say who they are.
+- **Warnings** show what a page wrote without control characters.
+- **Windows:** `taskkill`, `tasklist`, `reg` and the GPU driver's DLLs are taken from the system folder only.
+- `setup` on Linux suggests the Node.js snap, no longer a script that is downloaded and run as root.
+
 ## 0.2.13 - 2026-12-28
 
 A security fix: a page from the web gets no file of this computer into the sound, and the EGL vendor file on Linux is private. A new `--strict-files` keeps a local page to the files of its project.
