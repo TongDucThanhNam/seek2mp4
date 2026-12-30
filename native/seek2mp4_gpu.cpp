@@ -1816,6 +1816,12 @@ struct GpuCaps {
   bool amfAvailable = false; // direct amfrt64.dll encoder available on an AMD render adapter
 };
 
+// The driver's DLLs live in System32. By name alone, Windows would go on to the current folder and PATH when
+// one is missing (nvml.dll on a computer without NVIDIA), and run a DLL that a download left there.
+static HMODULE load_system_dll(const wchar_t* name) {
+  return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
 struct SharedGpu {
   std::mutex initMtx; // Protects shared adapter info and lazy NVENC/NVOF DLL loading across threads
   bool ready = false;
@@ -1839,7 +1845,7 @@ struct SharedGpu {
     std::lock_guard<std::mutex> lk(initMtx);
     if (amfChecked) return amfFactory != nullptr;
     amfChecked = true;
-    amfDll = LoadLibraryW(L"amfrt64.dll");
+    amfDll = load_system_dll(L"amfrt64.dll");
     if (!amfDll) return false;
     auto pInit = (AMFInit_Fn)GetProcAddress(amfDll, AMF_INIT_FUNCTION_NAME);
     if (!pInit) return false;
@@ -1872,7 +1878,7 @@ struct SharedGpu {
   bool ensureNvencApi() {
     std::lock_guard<std::mutex> lk(initMtx);
     if (nvApiLoaded) return true;
-    nvDll = LoadLibraryW(L"nvEncodeAPI64.dll");
+    nvDll = load_system_dll(L"nvEncodeAPI64.dll");
     if (!nvDll) return false;
     auto pCreate = (PFN_NvEncodeAPICreateInstance)GetProcAddress(nvDll, "NvEncodeAPICreateInstance");
     if (!pCreate) return false;
@@ -1887,7 +1893,7 @@ struct SharedGpu {
     std::lock_guard<std::mutex> lk(initMtx);
     if (nvofChecked) return nvofApiLoaded && nvofHwSupported;
     nvofChecked = true;
-    nvofDll = LoadLibraryW(L"nvofapi64.dll");
+    nvofDll = load_system_dll(L"nvofapi64.dll");
     if (!nvofDll) return false;
     auto pMaxVer = (PFN_NvOFGetMaxSupportedApiVersion)GetProcAddress(nvofDll, "NvOFGetMaxSupportedApiVersion");
     auto pCreate = (PFN_NvOFAPICreateInstanceD3D11)GetProcAddress(nvofDll, "NvOFAPICreateInstanceD3D11");
@@ -2113,7 +2119,7 @@ struct SharedGpu {
         caps.nvofApiVersion = vbuf;
       }
     }
-    HMODULE nvml = LoadLibraryW(L"nvml.dll");
+    HMODULE nvml = load_system_dll(L"nvml.dll");
     if (nvml) {
       auto pInit = (PFN_nvmlInit_v2)GetProcAddress(nvml, "nvmlInit_v2");
       auto pShut = (PFN_nvmlShutdown)GetProcAddress(nvml, "nvmlShutdown");
@@ -3157,7 +3163,10 @@ struct Engine {
       UINT subIdx = 0;
       if (SUCCEEDED(dxgiBuf->GetResource(__uuidof(ID3D11Texture2D), (void**)&decTex)) && decTex) {
         dxgiBuf->GetSubresourceIndex(&subIdx);
-        D3D11_BOX box = { 0, 0, 0, (UINT)vidW, (UINT)vidH, 1 };
+        // A clip can change its size on the way: never copy from outside the decoder's texture.
+        D3D11_TEXTURE2D_DESC decDesc = {};
+        decTex->GetDesc(&decDesc);
+        D3D11_BOX box = { 0, 0, 0, vidW < (int)decDesc.Width ? (UINT)vidW : decDesc.Width, vidH < (int)decDesc.Height ? (UINT)vidH : decDesc.Height, 1 };
         ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
         decTex->Release();
         copied = true;
