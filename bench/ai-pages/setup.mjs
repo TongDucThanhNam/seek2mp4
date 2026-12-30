@@ -10,28 +10,13 @@ const srcDir = path.join(root, 'src');
 
 fs.mkdirSync(vendorDir, { recursive: true });
 
-const pkg = {
-  name: 'seek2mp4-ai-pages-vendor',
-  private: true,
-  version: '1.0.0',
-  dependencies: {
-    animejs: '5.0.1',
-    esbuild: '0.28.2',
-    'framer-motion': '15.0.3',
-    gsap: '3.15.1',
-    'lottie-web': '5.13.0',
-    'pixi.js': '8.23.0',
-    react: '19.3.1',
-    'react-dom': '19.3.1',
-    three: '0.187.0'
-  }
-};
-
-fs.writeFileSync(path.join(vendorDir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+// The versions of every library and of everything they need are fixed in libs/package-lock.json, with a hash for
+// each: this runs in CI and in the release tests. No install script runs; esbuild works without its own.
+for (const f of ['package.json', 'package-lock.json']) fs.copyFileSync(path.join(root, 'libs', f), path.join(vendorDir, f));
 
 const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 console.log('Installing pinned AI-page corpus libraries into bench/ai-pages/vendor/ ...');
-execFileSync(npmCmd, ['install', '--no-audit', '--no-fund'], {
+execFileSync(npmCmd, ['ci', '--ignore-scripts', '--no-audit', '--no-fund'], {
   cwd: vendorDir,
   stdio: 'inherit',
   shell: process.platform === 'win32'

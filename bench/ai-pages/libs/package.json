@@ -1,0 +1,17 @@
+{
+  "name": "seek2mp4-ai-pages-vendor",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Libraries of the bench/ai-pages corpus. setup.mjs installs exactly the versions in package-lock.json, without install scripts.",
+  "dependencies": {
+    "animejs": "5.0.1",
+    "esbuild": "0.28.2",
+    "framer-motion": "15.0.3",
+    "gsap": "3.15.1",
+    "lottie-web": "5.13.0",
+    "pixi.js": "8.23.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "three": "0.187.0"
+  }
+}
