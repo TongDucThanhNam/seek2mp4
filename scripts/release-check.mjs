@@ -1,23 +1,28 @@
 #!/usr/bin/env node
-// Release checks for seek2mp4, used by .github/workflows/release.yml and runnable by hand.
+// Release checks for seek2mp4, used by .github/workflows/release.yml and release-tag.yml, and runnable by hand.
 //
-//   node scripts/release-check.mjs plan                 decide what the release job must do
-//   node scripts/release-check.mjs verify [--no-smoke]  check the package that `npm publish` would upload
+//   node scripts/release-check.mjs plan                 decide what the workflows must do
+//   node scripts/release-check.mjs pack <dir>           build and check the package, and leave the .tgz in <dir>
+//   node scripts/release-check.mjs smoke <file.tgz>     install that file like a user would, setup, render 1 s
+//   node scripts/release-check.mjs verify [--no-smoke]  pack and smoke in one go, in a temporary folder
+//   node scripts/release-check.mjs compare <file.tgz>   compare a staged package with this checkout, file by file
 //   node scripts/release-check.mjs notes <out.md>       write this version's CHANGELOG section
 //
-// plan prints JSON and, inside GitHub Actions, writes `version`, `publish` and `tag` to $GITHUB_OUTPUT:
-//   publish=true  this version is not on npm yet
-//   tag=true      the git tag v<version> does not exist on origin yet
-// Both are decided separately, so a run that published but failed before tagging is finished by the
-// next run instead of being skipped.
+// plan prints JSON and, inside GitHub Actions, writes its fields to $GITHUB_OUTPUT:
+//   publish=true  this version is not on npm yet (release.yml builds and stages it)
+//   tag=true      the git tag v<version> does not exist on origin yet (release-tag.yml makes it, once
+//                 the version is on npm, on the commit that npm's provenance names)
+// plan fails when a version that users get now ("latest", "next") was not built by release.yml from main:
+// then someone published it another way.
 //
-// verify fails (exit 1) on the first problem; every check prints one line.
+// Every check prints one line, and the first problem ends the script with exit code 1.
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -89,13 +94,41 @@ function tagCommit(tag) {
   return refs[`refs/tags/${tag}^{}`] || refs[`refs/tags/${tag}`] || '';
 }
 
-/** The git commit npm recorded for a published version (gitHead), or '' if it has none. */
-function npmGitHead(name, v) {
-  const r = run(NPM, ['view', `${name}@${v}`, 'gitHead', '--json'], { cwd: os.tmpdir() });
-  if (r.status !== 0 || !r.stdout.trim()) return '';
-  const head = JSON.parse(r.stdout);
-  return typeof head === 'string' && /^[0-9a-f]{40}$/.test(head) ? head : '';
+/**
+ * The commit that a published version was built from, by its provenance: what GitHub signed about the run
+ * that made it, and npm checked when it took the package. Throws when there is no provenance, or when it
+ * names anything but release.yml on main of this repository. `doc` is for tests.
+ */
+export function commitFromProvenance(doc, v) {
+  const slsa = (doc?.attestations || []).find((a) => a.predicateType === 'https://slsa.dev/provenance/v1');
+  if (!slsa) throw new Error(`${pkg.name}@${v} on npm has no provenance: release.yml did not publish it`);
+  const statement = JSON.parse(Buffer.from(slsa.bundle.dsseEnvelope.payload, 'base64').toString('utf8'));
+  const repo = pkg.repository.url.replace(/^git\+/, '').replace(/\.git$/, '');
+  const build = statement.predicate?.buildDefinition;
+  const from = build?.externalParameters?.workflow || {};
+  if (from.repository !== repo || from.path !== '.github/workflows/release.yml' || from.ref !== 'refs/heads/main') {
+    throw new Error(`${pkg.name}@${v} on npm was built by ${from.path} on ${from.ref} of ${from.repository}, not by release.yml on main`);
+  }
+  if (!(statement.subject || []).some((x) => x.name === `pkg:npm/${pkg.name}@${v}`)) throw new Error(`the provenance of ${pkg.name}@${v} is about another package`);
+  const commit = (build.resolvedDependencies || []).map((d) => d.digest?.gitCommit).find((c) => /^[0-9a-f]{40}$/.test(c || ''));
+  if (!commit) throw new Error(`the provenance of ${pkg.name}@${v} names no commit`);
+  return commit;
 }
+
+async function registry(what, tries = 3) {
+  try {
+    const res = await fetch(`https://registry.npmjs.org/${what}`, { signal: AbortSignal.timeout(30000) });
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`answered ${res.status}`);
+    return await res.json();
+  } catch (err) {
+    if (tries <= 1) throw new Error(`registry.npmjs.org/${what}: ${err.message}`);
+    await new Promise((r) => { setTimeout(r, 5000); });
+    return registry(what, tries - 1);
+  }
+}
+
+const publishedCommit = async (v) => commitFromProvenance(await registry(`-/npm/v1/attestations/${pkg.name}@${v}`), v);
 
 function setOutput(values) {
   const file = process.env.GITHUB_OUTPUT;
@@ -103,8 +136,13 @@ function setOutput(values) {
   fs.appendFileSync(file, Object.entries(values).map(([k, v]) => `${k}=${v}\n`).join(''));
 }
 
-function plan() {
+async function plan() {
   const head = process.env.GITHUB_SHA || run('git', ['rev-parse', 'HEAD'], { cwd: ROOT }).stdout.trim();
+  // What users get at this moment. A failure here is the alarm for a version that did not come from here.
+  const tags = await registry(`-/package/${pkg.name}/dist-tags`) || {};
+  for (const [tag, v] of Object.entries(tags)) {
+    log(true, `npm ${tag} is ${v}, built by release.yml from ${(await publishedCommit(v)).slice(0, 7)}`);
+  }
   const state = npmState(pkg.name, version);
   const tagSha = tagCommit(`v${version}`);
   const publish = state === 'absent';
@@ -113,11 +151,9 @@ function plan() {
   if (publish && tagSha && tagSha !== head) {
     fail(`tag v${version} already points at ${tagSha}, not at ${head}: bump the version or move the tag`);
   }
-  // The commit to tag: this one when it is published now, else the one npm recorded for the version.
-  const target = publish ? head : (tagSha ? '' : npmGitHead(pkg.name, version));
+  const target = !publish && !tagSha ? await publishedCommit(version) : '';
   const result = { name: pkg.name, version, head, npm: state, publish, tag: !tagSha, target, prerelease: version.includes('-') };
   console.log(JSON.stringify(result));
-  if (!publish && !tagSha && !target) console.log(`warning: ${version} is on npm without a gitHead, so no tag is created`);
   setOutput({ version, publish: String(publish), tag: String(result.tag), target, prerelease: String(result.prerelease) });
 }
 
@@ -173,7 +209,6 @@ function checkContents(info) {
   if (forbidden.length) fail(`tarball contains files that must not ship: ${forbidden.join(', ')}`);
   if (info.size > MAX_PACKED_BYTES) fail(`tarball is ${info.size} bytes, more than ${MAX_PACKED_BYTES}`);
   log(true, `tarball ${info.filename}: ${files.length} files, ${(info.size / 1024).toFixed(0)} KB packed`);
-
 }
 
 function frameCount(ffprobe, file) {
@@ -223,16 +258,30 @@ function smoke(tarball) {
   }
 }
 
-function verify(args) {
+function buildPackage(dest) {
   checkMetadata();
   checkNativeAddon();
   const b = run(NPM, ['run', 'build'], { cwd: ROOT });
   if (b.status !== 0) fail(`build failed: ${b.stdout}${b.stderr}`);
   log(true, 'build');
+  const { file, info } = packTarball(dest);
+  checkContents(info);
+  return file;
+}
+
+const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+
+function pack(dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  const file = buildPackage(dest);
+  log(true, `${path.basename(file)} sha256 ${sha256(file)}`);
+  setOutput({ file: path.basename(file), sha256: sha256(file) });
+}
+
+function verify(args) {
   const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-pack-'));
   try {
-    const { file, info } = packTarball(dest);
-    checkContents(info);
+    const file = buildPackage(dest);
     if (args.includes('--no-smoke')) log(true, 'smoke test skipped (--no-smoke)');
     else smoke(file);
   } finally {
@@ -241,20 +290,65 @@ function verify(args) {
   console.log(`release checks passed for ${pkg.name}@${version}`);
 }
 
-const [cmd, ...rest] = process.argv.slice(2);
-try {
-  if (cmd === 'plan') plan();
+/** The regular files of an npm .tgz (ustar) by path without `package/`. Links and odd entries are refused. */
+export function tarFiles(tgz) {
+  const tar = zlib.gunzipSync(tgz);
+  const files = new Map();
+  for (let o = 0; o + 512 <= tar.length && tar[o] !== 0;) {
+    const text = (at, n) => tar.toString('utf8', o + at, o + at + n).split('\0')[0];
+    const size = parseInt(text(124, 12), 8), type = text(156, 1) || '0';
+    const name = (text(345, 155) ? `${text(345, 155)}/` : '') + text(0, 100);
+    if (type !== '0' || !Number.isSafeInteger(size)) throw new Error(`unexpected entry in the package: ${name} (type ${type})`);
+    files.set(name.replace(/^package\//, ''), tar.subarray(o + 512, o + 512 + size));
+    o += 512 + Math.ceil(size / 512) * 512;
+  }
+  return files;
+}
+
+// Before approving a staged release: is it what this commit makes? dist/ is compiled again here. The
+// Windows addon cannot be (MSVC does not repeat its bytes), so its hash is shown, to look up in the run.
+function compare(tarball) {
+  const staged = tarFiles(fs.readFileSync(tarball));
+  const b = run(NPM, ['run', 'build'], { cwd: ROOT });
+  if (b.status !== 0) fail(`build failed: ${b.stdout}${b.stderr}`);
+  const dirty = run('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: ROOT }).stdout.trim();
+  if (dirty) fail(`this checkout has changes of its own, so it proves nothing:\n${dirty}`);
+  const bad = [];
+  for (const [name, data] of staged) {
+    if (name === 'native/seek2mp4_gpu.node') {
+      log(true, `${name} sha256 ${crypto.createHash('sha256').update(data).digest('hex')}: must be the one in the summary of the run's windows-native job`);
+      continue;
+    }
+    const here = path.join(ROOT, name);
+    // Only what git tracks, or what tsc just made: an ignored file lying around here is no proof.
+    const known = name.startsWith('dist/') || run('git', ['ls-files', '--error-unmatch', '--', name], { cwd: ROOT }).status === 0;
+    if (!known || !fs.existsSync(here)) bad.push(`${name}: not in this commit`);
+    else if (!fs.readFileSync(here).equals(data)) bad.push(`${name}: differs from this commit`);
+  }
+  for (const name of REQUIRED_FILES) if (!staged.has(name)) bad.push(`${name}: missing`);
+  if (bad.length) fail(`${tarball} is not what ${run('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT }).stdout.trim()} makes. Do not approve it:\n  ${bad.join('\n  ')}`);
+  log(true, `${staged.size} files, all the same as in this commit`);
+}
+
+async function main([cmd, ...rest]) {
+  const needs = (what) => rest[0] || fail(`${cmd} needs ${what}`);
+  if (cmd === 'plan') await plan();
+  else if (cmd === 'pack') pack(needs('an output folder'));
+  else if (cmd === 'smoke') smoke(path.resolve(needs('a .tgz')));
   else if (cmd === 'verify') verify(rest);
+  else if (cmd === 'compare') compare(path.resolve(needs('a .tgz')));
   else if (cmd === 'notes') {
-    if (!rest[0]) fail('notes needs an output path');
+    needs('an output path');
     const notes = changelogSection(fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8'), version);
     if (!notes) fail(`CHANGELOG.md has no "## ${version}" section`);
     fs.writeFileSync(rest[0], notes + '\n');
     log(true, `wrote ${version} notes to ${rest[0]}`);
   } else {
-    console.error('usage: node scripts/release-check.mjs plan | verify [--no-smoke] | notes <out.md>');
+    console.error('usage: node scripts/release-check.mjs plan | pack <dir> | smoke <tgz> | verify [--no-smoke] | compare <tgz> | notes <out.md>');
     process.exit(2);
   }
-} catch (err) {
-  fail(err instanceof Error ? err.message : String(err));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try { await main(process.argv.slice(2)); } catch (err) { fail(err instanceof Error ? err.message : String(err)); }
 }
