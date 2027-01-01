@@ -673,17 +673,24 @@ describe('HyperFrames renders', () => {
 
   // Not in `dir`: a page may read seek2mp4's own copies in the temp folder, and `dir` looks like one.
   const own = (name, text) => {
-    const file = path.join(os.tmpdir(), `seek2mp4-pagetest-${process.pid}`, name);
+    const file = path.join(os.tmpdir(), `s2m-pagetest-${process.pid}`, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, text);
     return file;
   };
   const link = (target, name) => {
-    const file = path.join(os.tmpdir(), `seek2mp4-pagetest-${process.pid}`, name);
+    const file = path.join(os.tmpdir(), `s2m-pagetest-${process.pid}`, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.rmSync(file, { force: true });
     fs.symlinkSync(target, file);
     return file;
+  };
+  const READS = ['the project file', 'fetch() of the outside file', 'fetch() through the link', 'an <iframe>', 'a worker'];
+  const assertReads = (px, what) => {
+    if (Math.abs(px[1] - 255) <= 12 && px[0] <= 12 && px[2] <= 12) return;
+    const mask = Math.round(px[0] / 8) * 8; // the video is within a few levels of the colour
+    const bad = READS.filter((_, i) => mask & (128 >> i));
+    assert.fail(`${what}: wrong for ${bad.join(', ') || 'an unknown read'} (pixel ${px})`);
   };
   const fileOutside = () => own('proj4-private/secret.txt', 'secret');
   // Green when the project's file loads and the other ways to read come back as `others`.
@@ -700,7 +707,9 @@ describe('HyperFrames renders', () => {
       window.ready = (async () => {
         const got = [await get(${JSON.stringify(pathToFileURL(secret).href)}), await get('../data/link.txt'), await frame(${JSON.stringify(pathToFileURL(secret).href)}), await worker()];
         const want = ${JSON.stringify(others)};
-        document.body.style.background = (await get('../data/inside.txt')) === 'inside' && got.every((t) => t === want) ? '#0f0' : '#00f';
+        // Red tells which reads went wrong: 128 the project's file, then 64, 32, 16, 8 for the four others in order.
+        const bad = ((await get('../data/inside.txt')) === 'inside' ? 0 : 128) | got.reduce((m, t, i) => m | (t === want ? 0 : 64 >> i), 0);
+        document.body.style.background = bad ? 'rgb(' + bad + ',0,255)' : '#0f0';
       })();
     </script></body>`);
   };
@@ -708,7 +717,7 @@ describe('HyperFrames renders', () => {
   it('by default lets a local page read any file, as 0.2.12 did, and warns once about one outside its project', async () => {
     const out = path.join(dir, 'files-open.mp4');
     const res = await render({ ...base, entry: readingPage('secret'), output: out, workers: 1, allowStatic: true });
-    near(frames(out)(15, 160, 90), [0, 255, 0], 'green: every file loaded (blue: one did not)');
+    assertReads(frames(out)(15, 160, 90), 'every file loaded');
     const warned = (res.warnings ?? []).filter((w) => /outside its project folder/.test(w));
     assert.equal(warned.length, 1, String(res.warnings));
     assert.match(warned[0], /secret\.txt.*--strict-files/);
@@ -717,7 +726,7 @@ describe('HyperFrames renders', () => {
   it('with strictFiles lets a local page load the files of its project and no other, as a web server would', async () => {
     const out = path.join(dir, 'files-strict.mp4');
     const res = await render({ ...base, entry: readingPage(null), output: out, workers: 1, allowStatic: true, strictFiles: true });
-    near(frames(out)(15, 160, 90), [0, 255, 0], 'green: only the project file loaded (blue: another file loaded too)');
+    assertReads(frames(out)(15, 160, 90), 'only the project file loaded');
     assert.ok(!(res.warnings ?? []).some((w) => /outside its project/.test(w)), 'nothing to warn about: it was not read');
   });
 

@@ -591,7 +591,7 @@ describe('VA-API, Mesa WebGL, and alpha encoder selection', () => {
       t.skip('this computer registers Mesa itself, so no vendor file is written');
       return;
     }
-    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-egltest-'));
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 's2m-egltest-'));
     const lib = path.join(work, 'lib');
     fs.mkdirSync(lib);
     fs.writeFileSync(path.join(lib, 'libEGL_mesa.so.0'), '');

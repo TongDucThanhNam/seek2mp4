@@ -2843,7 +2843,7 @@ describe('local files for page code (electron/local-files.cjs)', () => {
 describe('files a local page may read (electron/page-files.cjs)', () => {
   const { inProject, mayRead, pageFiles, projectOf, shown } = createRequire(import.meta.url)('../electron/page-files.cjs');
   const url = (file) => pathToFileURL(file).href;
-  const t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-pagefiles-')));
+  const t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 's2m-pagefiles-')));
   const put = (rel, text = 'x') => { const f = path.join(t, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); return f; };
   put('proj/package.json', '{}');
   const entry = put('proj/pages/index.html');
