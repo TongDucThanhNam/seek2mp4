@@ -593,6 +593,38 @@ describe('VA-API, Mesa WebGL, and alpha encoder selection', () => {
     assert.equal(findLinuxGpuWebgl({ SEEK2MP4_CPU_WEBGL: 'swiftshader' }, 'linux'), null);
     assert.notEqual(findLinuxGpuWebgl({}, 'linux')?.vendor, 'mesa', 'Mesa only on request');
   });
+
+  it('writes the EGL vendor file where no other user can choose the library it names', { skip: process.platform !== 'linux' ? 'Linux only' : false }, (t) => {
+    if (['/etc/glvnd/egl_vendor.d', '/usr/share/glvnd/egl_vendor.d'].some((d) => { try { return fs.readdirSync(d).some((f) => /mesa/i.test(fs.readFileSync(path.join(d, f), 'utf8'))); } catch { return false; } })) {
+      t.skip('this computer registers Mesa itself, so no vendor file is written');
+      return;
+    }
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 's2m-egltest-'));
+    const lib = path.join(work, 'lib');
+    fs.mkdirSync(lib);
+    fs.writeFileSync(path.join(lib, 'libEGL_mesa.so.0'), '');
+    fs.writeFileSync(path.join(work, 'renderD128'), '');
+    const mine = path.join(work, 'notes.txt');
+    fs.writeFileSync(mine, 'keep');
+    // What another user could set up in the shared temp folder before seek2mp4 runs.
+    const shared = path.join(os.tmpdir(), 'seek2mp4-egl');
+    const madeShared = !fs.existsSync(shared);
+    if (madeShared) { fs.mkdirSync(shared); fs.symlinkSync(mine, path.join(shared, '50_mesa.json')); }
+    try {
+      const plan = findLinuxGpuWebgl({ SEEK2MP4_CPU_WEBGL: 'gpu', SEEK2MP4_VAAPI_DEVICE: path.join(work, 'renderD128'), LD_LIBRARY_PATH: lib }, 'linux');
+      const file = plan?.env.__EGL_VENDOR_LIBRARY_FILENAMES;
+      assert.ok(file, 'a vendor file is written');
+      assert.equal(fs.readFileSync(mine, 'utf8'), 'keep', 'no file is written through a link someone else left');
+      assert.notEqual(path.dirname(file), shared);
+      const st = fs.statSync(path.dirname(file));
+      assert.equal(st.mode & 0o077, 0, 'only this user can open the folder');
+      assert.equal(st.uid, process.getuid());
+      assert.match(fs.readFileSync(file, 'utf8'), /libEGL_mesa\.so\.0/);
+    } finally {
+      if (madeShared) fs.rmSync(shared, { recursive: true, force: true });
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Alpha BGRA kernels and hold-frame reuse', () => {

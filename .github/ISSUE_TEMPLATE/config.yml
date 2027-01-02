@@ -1,5 +1,7 @@
-blank_issues_enabled: true
+# Every issue goes through a form, so that reports hold what is needed to reproduce them. The maintainer
+# can still open a blank one.
+blank_issues_enabled: false
 contact_links:
   - name: Security problem
-    url: https://github.com/TongDucThanhNam/seek2mp4/security/policy
-    about: Please report security problems privately, not in a public issue. SECURITY.md says how.
+    url: https://github.com/TongDucThanhNam/seek2mp4/security/advisories/new
+    about: Report it privately here, never in a public issue. SECURITY.md says what to include.

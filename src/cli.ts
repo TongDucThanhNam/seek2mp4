@@ -19,7 +19,7 @@ import {
   type SegmentStats
 } from './index.js';
 import { applyGpuPreference, checkSetup, packageVersion, printSetupReport, revertGpuPreference, runSetup, SetupRequiredError } from './setup.js';
-import { packageRoot } from './env.js';
+import { packageRoot, printable } from './env.js';
 import { getDaemonStatus, renderViaDaemon, runDaemonServer, startDaemon, stopDaemon } from './daemon.js';
 
 // How the user invoked this CLI, for hints: "seek2mp4" when installed as a package,
@@ -76,6 +76,7 @@ Render options:
                               auto = one segment per worker
   --seek <mode>               auto | custom | media | remotion | hyperframes | fx-bridge | virtual-time (default: auto)
   --allow-static              Render a static page even if no animation driver is detected
+  --strict-files              A local page loads only the files of its own project (use for pages you did not write)
   --element <selector>        Render only this element (a player's canvas): it fills the frame and the
                               rest of the page is hidden. Without --width/--height, the frame takes
                               the element's own size (a canvas's width/height attributes)
@@ -178,6 +179,7 @@ function parseArgs(argv: string[]) {
   let segmentSeconds: number | 'auto' | undefined;
   let seek: SeekMode | undefined;
   let allowStatic: boolean | undefined;
+  let strictFiles: boolean | undefined;
   let element: string | undefined;
   const clickParts: string[] = [];
   let composition: string | undefined;
@@ -223,6 +225,7 @@ function parseArgs(argv: string[]) {
     else if (a === '--segment-seconds') { const v = take(i++, a); segmentSeconds = v.toLowerCase() === 'auto' ? 'auto' : Number(v); }
     else if (a === '--seek') { seek = take(i++, a) as SeekMode; }
     else if (a === '--allow-static') { allowStatic = true; }
+    else if (a === '--strict-files') { strictFiles = true; }
     else if (a === '--element') { element = take(i++, a); }
     else if (a === '--click') { clickParts.push(take(i++, a)); }
     else if (a === '--composition') { composition = take(i++, a); }
@@ -265,7 +268,7 @@ function parseArgs(argv: string[]) {
   const query = queryParts.length > 0 ? queryParts.join('&') : undefined;
   if (clickParts.includes('none') && clickParts.length > 1) throw new Error('--click none cannot be combined with other --click selectors.');
   const click: string[] | 'none' | undefined = clickParts.length === 0 ? undefined : (clickParts[0] === 'none' ? 'none' : clickParts);
-  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, element, click, variables,
+  return { cmd: 'render' as const, entry, output, query, format, width, height, fps, duration, subframes, shutter, blurMode, workers, segmentSeconds, seek, allowStatic, strictFiles, element, click, variables,
     remotion: composition !== undefined || props !== undefined ? { composition, props } : undefined,
     encoder, transparent, holdFrames, preset, audio, loadTimeout, qp, crf, ffmpegPath, stats, atlas, graphite, compositeTransforms, daemon, chunkFrames };
 }
@@ -273,12 +276,12 @@ function parseArgs(argv: string[]) {
 // --duration / --fps left out: take them from the page's window.__fx bridge. --width / --height left
 // out with --element: take the element's own size. One extra page load, only when something is missing;
 // an invalid value still fails validation as before.
-async function fillFromPage(opts: { entry: string; query?: string; width: number; height: number; loadTimeout?: number; fps: number; duration: number; element?: string }): Promise<void> {
+async function fillFromPage(opts: { entry: string; query?: string; width: number; height: number; loadTimeout?: number; fps: number; duration: number; element?: string; strictFiles?: boolean }): Promise<void> {
   const timing = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
   const size = opts.element !== undefined && (Number.isNaN(opts.width) || Number.isNaN(opts.height));
   if ((timing.length === 0 && !size) || !opts.entry) return;
   const info = await probePage({
-    entry: opts.entry, query: opts.query, loadTimeout: opts.loadTimeout, element: size ? opts.element : undefined, fx: timing.length > 0,
+    entry: opts.entry, query: opts.query, loadTimeout: opts.loadTimeout, element: size ? opts.element : undefined, fx: timing.length > 0, strictFiles: opts.strictFiles,
     width: Number.isNaN(opts.width) ? undefined : opts.width, height: Number.isNaN(opts.height) ? undefined : opts.height
   });
   const notes: string[] = [];
@@ -444,7 +447,7 @@ async function main(): Promise<void> {
       console.error(`Error [${err.code}]: ${err.message}`);
       process.exit(3);
     }
-    console.error('Error:', err instanceof Error ? err.message : String(err));
+    console.error('Error:', printable(err instanceof Error ? err.message : String(err)));
     process.exit(1);
   }
 }

@@ -178,6 +178,21 @@ export interface LinuxGpuWebglPlan extends NvidiaWebglPlan {
   vendor: 'nvidia' | 'mesa';
 }
 
+let eglDir: string | null = null;
+// glvnd reads this file, and Chromium's GPU process loads the library it names. Under a fixed name in
+// the shared temp folder another user of the computer could make the folder first and choose that
+// library. So: a new folder for each process, that only this user can open, removed at exit.
+function writeEglVendorFile(name: string, library: string): string {
+  if (!eglDir || !fs.existsSync(eglDir)) {
+    const made = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-egl-'));
+    eglDir = made;
+    process.once('exit', () => { try { fs.rmSync(made, { recursive: true, force: true }); } catch { /* the system's temp cleanup gets it */ } });
+  }
+  const file = path.join(eglDir, name);
+  fs.writeFileSync(file, JSON.stringify({ file_format_version: '1.0.0', ICD: { library_path: library } }), { mode: 0o600 });
+  return file;
+}
+
 /**
  * Finds NVIDIA's EGL driver for the CPU backend on Linux, or null (no NVIDIA device, no driver
  * library, or SEEK2MP4_CPU_WEBGL=swiftshader). Many images ship the driver without registering it
@@ -209,11 +224,7 @@ export function findNvidiaWebgl(env: NodeJS.ProcessEnv = process.env, platform: 
   });
   if (!registered && !env.__EGL_VENDOR_LIBRARY_FILENAMES) {
     try {
-      const dir = path.join(os.tmpdir(), 'seek2mp4-egl');
-      fs.mkdirSync(dir, { recursive: true });
-      const file = path.join(dir, '10_nvidia.json');
-      fs.writeFileSync(file, JSON.stringify({ file_format_version: '1.0.0', ICD: { library_path: NVIDIA_EGL } }));
-      out.__EGL_VENDOR_LIBRARY_FILENAMES = file;
+      out.__EGL_VENDOR_LIBRARY_FILENAMES = writeEglVendorFile('10_nvidia.json', NVIDIA_EGL);
     } catch {
       return null;
     }
@@ -259,11 +270,7 @@ export function findMesaWebgl(env: NodeJS.ProcessEnv = process.env, platform: No
       out.__EGL_VENDOR_LIBRARY_FILENAMES = registeredMesaFile;
     } else if (!registeredMesaFile) {
       try {
-        const dir = path.join(os.tmpdir(), 'seek2mp4-egl');
-        fs.mkdirSync(dir, { recursive: true });
-        const file = path.join(dir, '50_mesa.json');
-        fs.writeFileSync(file, JSON.stringify({ file_format_version: '1.0.0', ICD: { library_path: MESA_EGL } }));
-        out.__EGL_VENDOR_LIBRARY_FILENAMES = file;
+        out.__EGL_VENDOR_LIBRARY_FILENAMES = writeEglVendorFile('50_mesa.json', MESA_EGL);
       } catch {
         return null;
       }
@@ -351,6 +358,14 @@ export function electronLaunchArgs(
   // Chromium refuses to run as root with its sandbox (Colab and most containers run as root), and
   // the SUID helper is rarely configured on pip/npm installs. Pages are the user's own content.
   return ['--no-sandbox', '--ozone-platform=headless'];
+}
+
+/**
+ * SwiftShader needs no display, but it has no WebGL while DISPLAY names an X server that is gone. Chromium
+ * reads DISPLAY before worker.cjs runs, so it is cleared here.
+ */
+export function swiftShaderEnv(chromiumArgs: string[] = [], platform: NodeJS.Platform = process.platform): Record<string, string> {
+  return platform === 'linux' && chromiumArgs.includes('--use-angle=swiftshader-webgl') ? { DISPLAY: '' } : {};
 }
 
 export function electronSpawnEnv(
@@ -576,11 +591,28 @@ export function resolveFfmpeg(explicitPath?: string): string {
  */
 export function assertSupportedPlatform(): void {}
 
+/**
+ * Text that quotes a page (an address, a file name, an error), for a terminal: without the control
+ * characters that would let the page move the cursor, retitle the window or fake a line of output.
+ */
+export function printable(text: string): string {
+  return text.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '?');
+}
+
+/**
+ * A program that belongs to Windows, by its full path. By its bare name, Windows would first look in the
+ * current folder, where a download may have left a program of the same name.
+ */
+export function windowsTool(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  const root = env.SystemRoot || env.windir || 'C:\\Windows';
+  return path.win32.join(root, 'System32', `${name}.exe`);
+}
+
 export function killProcessTree(pid: number): void {
   if (!pid || pid <= 0) return;
   try {
     if (process.platform === 'win32') {
-      execFileSync('taskkill', ['/T', '/F', '/PID', String(pid)], {
+      execFileSync(windowsTool('taskkill'), ['/T', '/F', '/PID', String(pid)], {
         stdio: 'ignore',
         windowsHide: true
       });

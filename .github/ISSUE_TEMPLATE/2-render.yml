@@ -63,3 +63,12 @@ body:
         - Other (say which above)
     validations:
       required: true
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before you send it
+      options:
+        - label: This is not a security problem. Those are reported privately (SECURITY.md).
+          required: true
+        - label: I removed passwords, tokens and private data from the page and the output.
+          required: true

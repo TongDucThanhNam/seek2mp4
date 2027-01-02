@@ -57,3 +57,12 @@ body:
     attributes:
       label: What you tried
       description: For example, which suggested fixes you ran, or whether you are behind a proxy.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before you send it
+      options:
+        - label: This is not a security problem. Those are reported privately (SECURITY.md).
+          required: true
+        - label: I removed passwords, tokens and private paths from what I pasted.
+          required: true

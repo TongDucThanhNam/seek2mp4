@@ -1,0 +1,39 @@
+name: PR rules
+
+# Checks every pull request against docs/security-standard.md (scripts/check-pr.mjs): no binaries, no
+# install scripts, packages from npm only, no hidden characters. It also lists the changed files that need
+# a careful reader.
+#
+# The script comes from main and reads the pull request's commits as data: never check them out, install or
+# run anything of them here. A pull request could still change this file, and with it its own check. That
+# shows in its diff, this run has nothing to steal (pull_request: no secrets, a read-only token), and
+# release.yml checks everything since the last release again. Do not use pull_request_target instead: it
+# would run with the rights of main, and GitHub blocks it in public repositories.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-rules-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  rules:
+    name: PR rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags --quiet origin "$BASE" "$HEAD"
+          node scripts/check-pr.mjs "$BASE" "$HEAD"

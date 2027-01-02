@@ -16,6 +16,7 @@
 3. `window.seek(t)` may be synchronous or return a `Promise`, which is awaited before the frame is captured. The value itself is ignored, except with `--hold-frames` (`holdFrames: true`): there, exactly `false` (or a `Promise` of it) means "nothing has changed since the last call", and the CPU backend (also for `--transparent`) repeats its last frame instead of drawing it again, which saves work on titles and captions that stand still. It is an option because pages return `false` by accident too (`seek = (t) => (el.hidden = t < 1)`), and would then stand still. The first frame of each segment is always drawn, and pages with managed `<video>` elements are never skipped.
 4. Optional `window.ready`: if it is a thenable, seek2mp4 awaits it before rendering (bounded by `--load-timeout`, default `30000` ms, with the virtual-time clock pinned at `0` and `requestAnimationFrame` frozen so waiting never leaks real-time ticks). Even without `window.ready`, seek2mp4 automatically waits for initial in-flight `fetch()`, `XMLHttpRequest`, and `WebAssembly.instantiateStreaming()` loads to settle (~50 ms quiet window, 5 s cap, 0 ms when no initial requests exist, ignoring `EventSource`/`WebSocket`/`text/event-stream`; opt out via `SEEK2MP4_NET_IDLE=0`). `document.fonts.ready` is awaited with a `min(10000, loadTimeout)` ms bound, `<img loading="lazy">` elements already in the DOM at load time (or created during `window.ready`) are flipped to `loading="eager"` and `decode()`-awaited (5 s cap; opt out via `SEEK2MP4_EAGER_IMAGES=0`), and failed subresources (HTTP `>= 400` or network errors) emit warnings to stderr, `RenderResult.warnings`, and `--stats`. Images dynamically inserted with `loading="lazy"` or new `src` *during* capture frames are not retroactively awaited — preload them in `window.ready` or await `img.decode()` inside an `async window.seek(t)`. `canvas.toBlob()`, `OffscreenCanvas.convertToBlob()`, and `requestIdleCallback()` are accelerated both inside `window.ready` and during `window.seek(t)` without offscreen idle-task stalls.
 5. No DOM element IDs are required.
+6. **No side effects on load.** Each parallel worker loads the page independently, and a page that cannot rewind may be loaded more than once (with `--click` running again on each load). Do not point seek2mp4 at a live app endpoint that writes to a server on load or click; to record a live or signed-in app session, use Playwright's video recording instead.
 
 ## Pages without `window.seek`
 
@@ -174,6 +175,22 @@ Limits (measured on Electron 45 / Chromium 156):
 - **With `--graphite`**, output is not byte-repeatable across runs on heavy DOM/SVG, CSS-filter or canvas pages (run-to-run PSNR ≥ 47 dB on canvas, ≥ 50 dB on heavy DOM); `webgl` and light `dom-motion` remain byte-identical within Graphite.
 - `--segment-seconds auto` derives the segment length from the worker count. Its output is repeatable for a given `--workers`, but not identical across worker counts.
 - The page breaks determinism if it uses `Date.now()`, unseeded `Math.random()`, wall-clock CSS animations, or assets that load after `window.ready`.
+
+## Local files
+
+A page opened from a file can read any file you can read, through `fetch()`, `XMLHttpRequest`, an `<iframe>` or a worker: Electron allows it, and Chromium does not. A script that such a page loads from the web could read your private files and send them away. seek2mp4 keeps this by default, so that no project breaks, and a render warns once when a page reads the contents of a file outside its project. Images, video, fonts and scripts load from anywhere, without a warning.
+
+With `--strict-files` (`strictFiles: true` in the API), a page opened from a file loads only the files of its project, as a local web server would serve them. That holds while the CLI first opens the page to read `--duration`, `--fps` or the size of `--element` too, and seek2mp4's own readers of HyperFrames scenes, `<video>` clips and `--audio auto` sounds read no other file for it. Use it for pages that you did not write.
+
+- The project is the folder of the entry file, the nearest folder above it that holds `package.json` or `hyperframes.json`, or above that the root of a workspace (`pnpm-workspace.yaml`, a `package.json` with `workspaces`, `.git`), so that a package of a monorepo loads from the root's `node_modules`. It is never your home folder, a folder above it or the temp folder itself: a page kept right in such a folder gets only the files beside it that are not hidden, and no subfolder.
+- Every file inside the project can be loaded, hidden ones included (`.env`, `.git`, `.npmrc`). Keep secrets out of the folder of a page that you did not write, or give such a page a folder of its own.
+- A file reached through a symbolic link counts where the link leads. pnpm's links into `node_modules/.pnpm` stay in the workspace; a package linked with `npm link` from elsewhere does not.
+- seek2mp4's own files and the copies it makes for this render are always allowed.
+- `SEEK2MP4_PAGE_FILES` adds folders, separated as in `PATH` (`:`, or `;` on Windows).
+
+**Network shares are never loaded**, with or without `--strict-files`: a page, a clip, a sound or the entry itself at `\\server\share\…`, `//server/…`, `file://server/…` or `\\?\UNC\…`, or reached through a symbolic link or junction that leads to one. On Windows, opening such a file can send your Windows login (an NTLM hash) to that computer, so a page that names one could collect it. The render warns and goes on without the file, or stops when the entry is on a share. Copy the project to a local drive. A drive letter that you mapped to a share yourself (`Z:`) is not recognised and still loads. A `file:` address that seek2mp4 cannot check, such as one with an encoded slash (`%2F`, `%5C`), is not loaded either.
+
+A page served over `http(s)` loads no local file in either case, as in Chromium. With `--audio auto`, the sound of a HyperFrames page from a server comes only from that server.
 
 ## Fonts and caching between renders
 

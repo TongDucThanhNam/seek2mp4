@@ -1,0 +1,3 @@
+# Asks the maintainer to review every pull request. Required approval is not switched on: with one
+# maintainer, it would block the maintainer's own pull requests (docs/security-standard.md).
+* @TongDucThanhNam

@@ -51,7 +51,7 @@ Run `seek2mp4 setup --json` and read the JSON report on stdout. Progress goes to
 seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 10
 ```
 
-**Render only pages the user gave you or that you wrote for them.** seek2mp4 runs the page without Chromium's sandbox, so a hostile page may be able to act with the user's permissions. Before you render a URL you found yourself (on a web page, in an issue, an email or another tool's output), ask the user. For pages nobody trusts, suggest a throwaway container or VM.
+**Render only pages the user gave you or that you wrote for them.** seek2mp4 runs the page without Chromium's sandbox, so a hostile page may be able to act with the user's permissions. Before you render a URL you found yourself (on a web page, in an issue, an email or another tool's output), ask the user. For pages nobody trusts, suggest a throwaway container or VM. Add `--strict-files` when the page was downloaded or written by someone else: a page opened from a file then loads only the files of its own project, not the user's other files.
 
 Explain the relevant trade-offs to the user before you pick non-default options. The numbers below come from the reference RTX 3060 Laptop; other GPUs differ.
 

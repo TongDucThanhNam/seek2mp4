@@ -30,6 +30,7 @@ before installing it. In PowerShell, use npx.cmd if running scripts is disabled.
 ### 1. Install Node.js (and, if needed, git and ffmpeg)
 
 - **git** is only needed to install from GitHub or clone the repository; npm installs do not need it.
+- **Visual Studio Build Tools** ("Desktop development with C++") are only needed on Windows to install from GitHub or a clone: the native GPU engine (`native/seek2mp4_gpu.node`) is not in the repository and `npm install` builds it from source. The npm package already contains it, built by the release workflow.
 - **ffmpeg** is only needed without an NVIDIA GPU, or for `--encoder qsv|amf|x264`. The CPU backend (Linux, containers, Colab) always needs it. macOS needs it for the default libx264 path; `--encoder vt` writes the MP4 itself when a hardware VideoToolbox encoder is present.
 
 With winget:
@@ -58,7 +59,7 @@ From npm:
 npx -y seek2mp4 setup
 ```
 
-To use it in a Node.js project, run `npm install seek2mp4` there, then `.\node_modules\.bin\seek2mp4 setup` (or `npm install -g seek2mp4` then `seek2mp4 setup`). Calling the installed `seek2mp4` binary directly avoids ~0.6 s (+524–619 ms) of `npx` launcher overhead on every render; add `--daemon` when rendering multiple clips in a row. For the latest unreleased `main` (needs git), use `npx -y github:TongDucThanhNam/seek2mp4 setup`.
+To use it in a Node.js project, run `npm install seek2mp4` there, then `.\node_modules\.bin\seek2mp4 setup` (or `npm install -g seek2mp4` then `seek2mp4 setup`). Calling the installed `seek2mp4` binary directly avoids ~0.6 s (+524–619 ms) of `npx` launcher overhead on every render; add `--daemon` when rendering multiple clips in a row. For the latest unreleased `main` (needs git, and on Windows the Visual Studio Build Tools for the GPU engine), use `npx -y github:TongDucThanhNam/seek2mp4 setup`.
 
 From a clone (needed to change the code or run the tests):
 
@@ -69,7 +70,7 @@ npm install
 node dist/cli.js setup
 ```
 
-Without git, download <https://github.com/TongDucThanhNam/seek2mp4/archive/refs/heads/main.zip>, extract it, `cd` into `seek2mp4-main` and run the last two commands. `npm install` also builds `dist/` (the `prepare` script). In a clone, `seek2mp4 <command>` in these docs means `node dist/cli.js <command>`.
+Without git, download <https://github.com/TongDucThanhNam/seek2mp4/archive/refs/heads/main.zip>, extract it, `cd` into `seek2mp4-main` and run the last two commands. `npm install` also builds `dist/` (the `prepare` script), and on Windows the native GPU engine `native/seek2mp4_gpu.node` when it is missing. That needs the Visual Studio Build Tools; without them it prints a warning and seek2mp4 runs without the native engine. After pulling a change to `native/seek2mp4_gpu.cpp`, run `npm run build:native`. In a clone, `seek2mp4 <command>` in these docs means `node dist/cli.js <command>`.
 
 Behind a proxy, set `HTTPS_PROXY` and `ELECTRON_GET_USE_PROXY=1` before setup. If github.com is blocked, set `ELECTRON_MIRROR` to a reachable Electron mirror.
 

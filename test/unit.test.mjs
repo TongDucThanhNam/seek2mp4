@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from './parts.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
+import { acquireCacheSet, cacheRootProblem, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
@@ -387,6 +387,82 @@ describe('persistent Chromium cache sets', () => {
       assert.deepEqual(fs.readdirSync(root).filter((n) => n.endsWith('.lock')), []);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('judges POSIX cache root ownership and mode safely', () => {
+    assert.equal(cacheRootProblem(0o700, 1000, 1000), null, 'own private dir');
+    assert.equal(cacheRootProblem(0o755, 1000, 1000), null, 'own dir');
+    assert.equal(cacheRootProblem(0o775, 1000, 1000), null, 'group-writable dir (umask 002)');
+    assert.equal(cacheRootProblem(0o755, 0, 1000), null, 'root-owned dir');
+    assert.equal(cacheRootProblem(0o1777, 0, 1000), null, 'root-owned sticky world-writable dir');
+    assert.equal(cacheRootProblem(0o1777, 1000, 1000), null, 'own sticky world-writable dir');
+    assert.match(cacheRootProblem(0o755, 1001, 1000), /1001/, 'other user rejected');
+    assert.match(cacheRootProblem(0o777, 1000, 1000), /sticky/, 'world-writable without sticky rejected');
+    assert.match(cacheRootProblem(0o777, 0, 1000), /sticky/, 'root-owned world-writable without sticky rejected');
+  });
+
+  it('keeps chosen root permissions, tightens default root and set-N to 0700, follows symlinked root, and skips symlinked set-N on POSIX', { skip: process.platform === 'win32' }, () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-cache-perm-'));
+    try {
+      const chosen = path.join(base, 'chosen');
+      fs.mkdirSync(chosen, { mode: 0o755 });
+      fs.chmodSync(chosen, 0o755);
+      const chosenLease = acquireCacheSet(chosen);
+      assert.ok(chosenLease);
+      assert.equal(path.basename(chosenLease.dir), 'set-0');
+      assert.equal(fs.statSync(chosen).mode & 0o777, 0o755, 'chosen root keeps 0755');
+      assert.equal(fs.statSync(chosenLease.dir).mode & 0o777, 0o700, 'set-0 is tightened to 0700');
+      chosenLease.release();
+
+      const def = path.join(base, 'default');
+      fs.mkdirSync(def, { mode: 0o755 });
+      fs.chmodSync(def, 0o755);
+      const defLease = acquireCacheSet(def, { isDefault: true });
+      assert.ok(defLease);
+      assert.equal(fs.statSync(def).mode & 0o777, 0o700, 'default root becomes 0700');
+      defLease.release();
+
+      const target = path.join(base, 'target');
+      fs.mkdirSync(target, { mode: 0o755 });
+      fs.chmodSync(target, 0o755);
+      const sym = path.join(base, 'symlink-root');
+      fs.symlinkSync(target, sym);
+      const symLease = acquireCacheSet(sym);
+      assert.ok(symLease, 'symlinked root works');
+      assert.equal(fs.statSync(target).mode & 0o777, 0o755, 'symlink target keeps its mode');
+      assert.equal(fs.statSync(symLease.dir).mode & 0o777, 0o700, 'set-0 under symlinked root is 0700');
+      symLease.release();
+
+      const setTarget = path.join(base, 'set-target');
+      fs.mkdirSync(setTarget, { mode: 0o755 });
+      fs.chmodSync(setTarget, 0o755);
+      const skipRoot = path.join(base, 'skip-set');
+      fs.mkdirSync(skipRoot, { mode: 0o755 });
+      fs.symlinkSync(setTarget, path.join(skipRoot, 'set-0'));
+      const skipLease = acquireCacheSet(skipRoot);
+      assert.ok(skipLease);
+      assert.equal(path.basename(skipLease.dir), 'set-1', 'symlinked set-0 is skipped');
+      assert.equal(fs.statSync(setTarget).mode & 0o777, 0o755, 'symlinked set-0 target untouched');
+      assert.equal(fs.statSync(skipLease.dir).mode & 0o777, 0o700, 'set-1 is 0700');
+      skipLease.release();
+
+      const bad = path.join(base, 'world-writable');
+      fs.mkdirSync(bad, { mode: 0o777 });
+      fs.chmodSync(bad, 0o777);
+      const warns = [];
+      const origWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = (chunk) => { warns.push(String(chunk)); return true; };
+      try {
+        assert.equal(acquireCacheSet(bad), null, 'world-writable root without sticky is refused');
+        assert.equal(acquireCacheSet(bad), null);
+      } finally {
+        process.stderr.write = origWrite;
+      }
+      assert.equal(warns.length, 1, 'warns once per refused root');
+      assert.ok(warns[0].includes(bad) && warns[0].includes('sticky') && warns[0].includes('SEEK2MP4_CACHE_DIR'));
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
     }
   });
 
@@ -836,8 +912,12 @@ describe('GPU probe on machines with two GPUs (issue #4)', () => {
       fs.writeFileSync(electron, `#!/bin/sh\necho '__SEEK2MP4_EVENT__ {"adapterVendorId":${0x10de},"nvencAvailable":true,"nvencEngines":1}'\n`, { mode: 0o755 });
       const script = path.join(tmp, 'plan.mjs');
       fs.writeFileSync(script, `
-        import { createRequire } from 'node:module';
-        createRequire(import.meta.url).cache[${JSON.stringify(path.join(root, 'native', 'seek2mp4_gpu.node'))}] = { loaded: true, exports: {
+        import Module, { createRequire } from 'node:module';
+        const addonFile = ${JSON.stringify(path.join(root, 'native', 'seek2mp4_gpu.node'))};
+        // The addon is not committed and is not built on Linux or macOS: resolve its path anyway, so the stand-in below is used.
+        const resolve = Module._resolveFilename;
+        Module._resolveFilename = function (request, ...rest) { return request === addonFile ? addonFile : resolve.call(this, request, ...rest); };
+        createRequire(import.meta.url).cache[addonFile] = { loaded: true, exports: {
           getGpuFingerprint: () => ${JSON.stringify([nvidia, intel, rest].join('\n'))},
           getGpuCapabilities: () => ({ adapterVendorId: 0x8086, nvencAvailable: false, mfEncoder: 'Intel(R) Quick Sync Video H.264 Encoder MFT' })
         } };
@@ -2840,3 +2920,172 @@ describe('local files for page code (electron/local-files.cjs)', () => {
     assert.equal(readableLocalPath(frame, inside), null);
   });
 });
+describe('files a local page may read (electron/page-files.cjs)', () => {
+  const { inProject, mayRead, pageFiles, projectOf, shown } = createRequire(import.meta.url)('../electron/page-files.cjs');
+  const url = (file) => pathToFileURL(file).href;
+  const t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 's2m-pagefiles-')));
+  const put = (rel, text = 'x') => { const f = path.join(t, rel); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); return f; };
+  put('proj/package.json', '{}');
+  const entry = put('proj/pages/index.html');
+  const asset = put('proj/assets/a.png');
+  const secret = put('secret.txt');
+  let link = path.join(t, 'proj', 'pages', 'link.txt');
+  try {
+    fs.symlinkSync(secret, link);
+  } catch (err) {
+    if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+    // Non-admin Windows disallows file symlinks; test directory junction traversal instead.
+    const linkDir = path.join(t, 'proj', 'pages', 'linkdir');
+    fs.symlinkSync(path.dirname(secret), linkDir, 'junction');
+    link = path.join(linkDir, path.basename(secret));
+  }
+  const strict = (file) => pageFiles(url(file), { strict: true });
+
+  it('reads any local file by default, as 0.2.12 did, and never a network share', () => {
+    const open = pageFiles(url(entry));
+    assert.equal(mayRead(open, secret), true);
+    assert.equal(inProject(open, secret), false, 'but it is not a file of the project, which the render reports');
+    assert.equal(mayRead(open, '\\\\host\\share\\a.mp4'), false);
+    assert.equal(pageFiles('https://example.com/'), null, 'Chromium gives a page from the web no file');
+  });
+  it('with strict reads the files of its project, up to package.json, and none outside, not through a link either', () => {
+    assert.equal(mayRead(strict(entry), asset), true);
+    assert.equal(mayRead(strict(entry), secret), false);
+    assert.equal(mayRead(strict(entry), link), false);
+    assert.equal(mayRead(strict(put('loose/index.html')), secret), false, 'a folder without package.json is its own project');
+  });
+  it('takes the root of a workspace for a package in it: pnpm, npm workspaces, git', () => {
+    put('pn/pnpm-workspace.yaml', '');
+    put('pn/packages/app/package.json', '{}');
+    assert.equal(projectOf(put('pn/packages/app/index.html')).dir, path.join(t, 'pn'));
+    put('nw/package.json', '{"workspaces":["packages/*"]}');
+    put('nw/packages/app/package.json', '{}');
+    assert.equal(projectOf(put('nw/packages/app/src/index.html')).dir, path.join(t, 'nw'));
+    fs.mkdirSync(path.join(t, 'gr', '.git'), { recursive: true });
+    assert.equal(projectOf(put('gr/site/shared-less/index.html')).dir, path.join(t, 'gr'));
+  });
+  it('gets the folders named in SEEK2MP4_PAGE_FILES, with strict only', () => {
+    const before = process.env.SEEK2MP4_PAGE_FILES;
+    process.env.SEEK2MP4_PAGE_FILES = t;
+    try {
+      assert.equal(mayRead(strict(entry), secret), true);
+      assert.equal(inProject(pageFiles(url(entry)), secret), false);
+    } finally {
+      if (before === undefined) delete process.env.SEEK2MP4_PAGE_FILES; else process.env.SEEK2MP4_PAGE_FILES = before;
+    }
+  });
+  it('never makes the home folder a project: a page kept there gets only the files beside it that are not hidden', () => {
+    const home = fs.realpathSync(os.homedir());
+    const policy = pageFiles(url(path.join(home, 'clip.html')), { strict: true });
+    assert.equal(mayRead(policy, path.join(home, 'notes.txt')), true);
+    assert.equal(mayRead(policy, path.join(home, '.netrc')), false);
+    assert.equal(mayRead(policy, path.join(home, '.ssh', 'id_ed25519')), false);
+    assert.equal(mayRead(policy, path.join(home, 'Documents', 'a.pdf')), false);
+  });
+  it('shows a path in a warning without control characters', () => {
+    assert.equal(shown('/tmp/a\u001b[31m\nb\u202e'), '/tmp/a?[31m?b?');
+  });
+  it('never makes the temp folder itself a project: a page kept right in it gets only the files beside it', () => {
+    const tmp = fs.realpathSync(os.tmpdir());
+    const policy = pageFiles(url(path.join(tmp, 'clip.html')), { strict: true });
+    assert.equal(mayRead(policy, path.join(tmp, 'beside.txt')), true);
+    assert.equal(mayRead(policy, path.join(t, 'secret.txt')), false);
+  });
+  it('on Windows keeps a mapped drive letter when native realpath returns a UNC path', { skip: process.platform !== 'win32' }, () => {
+    const script = `
+      const assert = require('node:assert/strict');
+      const fs = require('node:fs');
+      const os = require('node:os');
+      const path = require('node:path');
+      const { pathToFileURL } = require('node:url');
+      const t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 's2m-mapdrv-')));
+      const proj = path.join(t, 'proj');
+      fs.mkdirSync(proj);
+      const entry = path.join(proj, 'index.html');
+      const asset = path.join(proj, 'a.png');
+      const outside = path.join(t, 'outside.txt');
+      const shareLink = path.join(proj, 'share-link');
+      fs.writeFileSync(path.join(proj, 'package.json'), '{}');
+      fs.writeFileSync(entry, '');
+      fs.writeFileSync(asset, '');
+      fs.writeFileSync(outside, '');
+      const origNative = fs.realpathSync.native;
+      const origLstat = fs.lstatSync;
+      const origReadlink = fs.readlinkSync;
+      const isUnder = (p, base) => p.toLowerCase() === base.toLowerCase() || p.toLowerCase().startsWith((base + path.sep).toLowerCase());
+      fs.realpathSync.native = (p) => {
+        const r = origNative(p);
+        return isUnder(r, t) ? '\\\\\\\\server\\\\share' + r.slice(t.length) : r;
+      };
+      fs.lstatSync = (p, opts) => {
+        if (path.resolve(String(p)).toLowerCase() === shareLink.toLowerCase()) {
+          return { isSymbolicLink: () => true, isDirectory: () => true };
+        }
+        return origLstat(p, opts);
+      };
+      fs.readlinkSync = (p, opts) => {
+        if (path.resolve(String(p)).toLowerCase() === shareLink.toLowerCase()) return '\\\\\\\\server\\\\share\\\\other';
+        return origReadlink(p, opts);
+      };
+      try {
+        const pf = require(process.argv[1]);
+        const policy = pf.pageFiles(pathToFileURL(entry).href, { strict: true });
+        assert.equal(pf.mayRead(policy, asset), true, 'asset on mapped drive is readable');
+        assert.equal(pf.mayRead(policy, outside), false, 'file outside project on mapped drive is refused');
+        assert.equal(pf.mayRead(policy, path.join(proj, 'missing.png')), true, 'non-existent file inside project is readable');
+        assert.equal(pf.mayRead(policy, path.join(t, 'missing-outside.txt')), false, 'non-existent file outside project is refused');
+        assert.equal(pf.mayRead(policy, shareLink), false, 'link to a share is refused');
+        assert.equal(pf.mayRead(policy, path.join(shareLink, 'missing.txt')), false, 'non-existent file behind link to a share is refused');
+      } finally {
+        fs.rmSync(t, { recursive: true, force: true });
+      }
+    `;
+    const run = spawnSync(process.execPath, ['-e', script, path.join(root, 'electron', 'page-files.cjs')], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+  });
+  // Kept last: a strict page makes the rules of this process stricter for requests that name no page.
+  it('refuses a network share and a file: URL it cannot check, with strict or without, and holds a probed page to its project', () => {
+    const { webContentsMayRead, filePathOf, setProbePageFiles, forgetPageFiles, isNetworkFile, linksToNetwork } = createRequire(import.meta.url)('../electron/page-files.cjs');
+    const share = filePathOf('file://nas/share/a.mp4');
+    const odd = filePathOf('file:///tmp/a%2Fb.txt');
+    setProbePageFiles(9001, url(entry), false);
+    setProbePageFiles(9002, url(entry), true);
+    try {
+      for (const id of [9001, 9002]) {
+        assert.equal(webContentsMayRead(id, share, 'load'), false, `a network share (${id})`);
+        assert.equal(webContentsMayRead(id, odd, 'read'), false, `an encoded slash (${id})`);
+        for (const p of ['\\\\nas\\share\\a.mp4', '//nas/share/a.mp4', '\\\\?\\UNC\\nas\\share\\a.mp4', '\\\\.\\UNC\\nas\\a.mp4']) {
+          assert.equal(isNetworkFile(p), true, p);
+          assert.equal(webContentsMayRead(id, p, 'read'), false, p);
+        }
+      }
+      assert.equal(webContentsMayRead(9001, secret, 'read'), true, 'without strict a local file outside the project still loads, as in 0.2.12');
+      assert.equal(webContentsMayRead(9002, secret, 'read'), false, 'a probed page is held to its project too');
+      assert.equal(webContentsMayRead(9002, asset, 'read'), true);
+      assert.equal(linksToNetwork(secret, 'linux'), false, 'only Windows follows a link to a share by itself');
+      // Fail-closed: while a strict page (9002) is active alongside a non-strict page (9001),
+      // an untracked/worker request (id undefined) must NOT read files outside the strict project.
+      assert.equal(webContentsMayRead(undefined, secret, 'read'), false, 'mixed strict + non-strict fails closed for untracked requests');
+      assert.equal(webContentsMayRead(undefined, asset, 'read'), true, 'untracked request still reads strict project asset');
+      // Symlinked/junctioned parent for a non-existent leaf must still resolve outside the project.
+      assert.equal(mayRead(strict(entry), path.join(path.dirname(link), 'does-not-exist.txt')), process.platform === 'win32' && path.basename(path.dirname(link)) === 'linkdir' ? false : true);
+      // Valid files whose names start with ".." inside the project must NOT be rejected by inside().
+      const dotdot = put('proj/..cache/item.txt', 'ok');
+      assert.equal(mayRead(strict(entry), dotdot), true, 'file inside ..cache inside project is allowed');
+      // Narrowed OWN: electron/ is allowed, package.json at repo root is NOT allowed for an outside strict project.
+      assert.equal(mayRead(strict(entry), path.resolve(root, 'package.json')), false, 'package.json outside electron/ is not implicitly readable');
+      assert.equal(mayRead(strict(entry), path.resolve(root, 'electron', 'atlas.html')), true, 'electron/ helper stays readable');
+      // Windows case-insensitive policy.files matching.
+      if (process.platform === 'win32') {
+        const extraPol = pageFiles(url(entry), { strict: true, files: [secret.toUpperCase()] });
+        assert.equal(mayRead(extraPol, secret.toLowerCase()), true, 'case-insensitive file allowlist on Windows');
+      }
+    } finally {
+      forgetPageFiles(9001);
+      forgetPageFiles(9002);
+    }
+    assert.equal(webContentsMayRead(-1, secret, 'read', true), false, 'after a strict page, a request of no known page is refused');
+  });
+});
+
+

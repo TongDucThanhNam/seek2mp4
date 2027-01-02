@@ -14,6 +14,7 @@ import { after, before, describe, it } from './parts.mjs';
 import { assertSamePicture } from './same-picture.mjs';
 import { render, resolveAudioTrackForEntry, resolveFfmpeg } from '../dist/index.js';
 import { mixArgs, parseHtml, planHyperframesAudio } from '../dist/hyperframes-audio.js';
+import { projectFileFilter } from '../dist/hyperframes-clips.js';
 import { clipCodec, clipsIn, needsConversion } from '../dist/hyperframes-clips.js';
 
 const require = createRequire(import.meta.url);
@@ -142,6 +143,25 @@ describe('HyperFrames clips', () => {
     assert.deepEqual(found('<video data-duration="1"><source src="b%20c.mov" type="video/quicktime"><source src="https://x.test/e.mov"></video><video src="d.mov"></video>', 'scenes/s.html'), [['scenes/b c.mov', 2], ['d.mov', null]]);
   });
 
+  it('takes no file outside a served project, as Chromium gives a web page none', () => {
+    const secret = write('served-private/secret.mov', '');
+    const root = path.join(dir, 'served');
+    write('served/own.mov', '');
+    let linkSrc = 'link.mov';
+    try {
+      fs.symlinkSync(secret, path.join(root, 'link.mov'));
+    } catch (err) {
+      if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+      // Non-admin Windows disallows file symlinks; a directory junction exercises the same escape check.
+      fs.symlinkSync(path.dirname(secret), path.join(root, 'linkdir'), 'junction');
+      linkSrc = 'linkdir/secret.mov';
+    }
+    const found = (served) => clipsIn(`<video src="${pathToFileURL(secret).href}"></video><video src="own.mov"></video><video src="${linkSrc}"></video><video src="a/../../served-private/secret.mov"></video>`, '', root, served)
+      .map((c) => path.relative(root, c.file).replace(/\\/g, '/'));
+    assert.deepEqual(found(true), ['own.mov'], 'a page from a web server');
+    assert.deepEqual(found(false), ['../served-private/secret.mov', 'own.mov', linkSrc, '../served-private/secret.mov'], 'a local page reads what it names');
+  });
+
   it('converts only what Chromium cannot play', () => {
     const clip = (name, ...codec) => {
       const file = path.join(dir, name);
@@ -207,6 +227,43 @@ describe('HyperFrames audio', () => {
     assert.deepEqual(brief, [['a.wav', 1, 2, 0], ['b.wav', 4.5, 1, 0], ['c.wav', 4, 1.5, 0]]);
     assert.deepEqual([plan.clips[0].volume, plan.clips[0].fadeIn, plan.clips[0].fadeOut], [0.5, 1.5, 0.5], 'fades longer than the clip shrink');
     assert.match(plan.warnings.join(), /"gone\.wav" was not found/);
+  });
+
+  it('takes no sound from this computer for a page served over http', () => {
+    const secret = write('heard-private/secret.wav', '');
+    write('heard/own.wav', '');
+    let linkSrc = 'link.wav';
+    try {
+      fs.symlinkSync(secret, path.join(dir, 'heard', 'link.wav'));
+    } catch (err) {
+      if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+      fs.symlinkSync(path.dirname(secret), path.join(dir, 'heard', 'linkdir'), 'junction');
+      linkSrc = 'linkdir/secret.wav';
+    }
+    const entry = write('heard/index.html', `<div data-composition-id="main" data-start="0" data-duration="2">
+      <audio src="${pathToFileURL(secret).href}" data-start="0"></audio><audio src="${secret.replace(/\\/g, '/')}" data-start="0"></audio>
+      <audio src="${linkSrc}" data-start="0"></audio><audio src="own.wav" data-start="0"></audio></div>`);
+    const web = 'http://127.0.0.1:9/index.html';
+    const plan = planHyperframesAudio(entry, 2, known, { baseUrl: web });
+    const files = plan.clips.map((c) => c.file);
+    assert.ok(files.every((f) => /^https?:/.test(f) || f === path.join(dir, 'heard', 'own.wav')), `only the project's copies and the server: ${files}`);
+    assert.ok(files.includes(path.join(dir, 'heard', 'own.wav')) && files.includes(`http://127.0.0.1:9/${linkSrc}`), String(files));
+    assert.match(plan.warnings.join(), /served over http\(s\) names a file on this computer/);
+    assert.ok(!plan.warnings.join().includes('secret'), 'the warning does not repeat what the page wrote');
+    // The same page as a local file reads what it names.
+    assert.equal(planHyperframesAudio(entry, 2, known).clips.length, 4);
+  });
+
+  it('with strictFiles mixes only the sounds of the page\'s project', () => {
+    const secret = write('strict-heard-private/secret.wav', '');
+    write('strict-heard/package.json', '{}');
+    write('strict-heard/own.wav', '');
+    const entry = write('strict-heard/index.html', `<div data-composition-id="main" data-start="0" data-duration="2">
+      <audio src="${pathToFileURL(secret).href}" data-start="0"></audio><audio src="../strict-heard-private/secret.wav" data-start="0"></audio>
+      <audio src="own.wav" data-start="0"></audio></div>`);
+    const plan = planHyperframesAudio(entry, 2, known, { allowFile: projectFileFilter(entry) });
+    assert.deepEqual(plan.clips.map((c) => path.basename(c.file)), ['own.wav']);
+    assert.match(plan.warnings.join('\n'), /--strict-files: the audio file "file:.*secret\.wav" is outside the page's project folder/);
   });
 
   it('mixes the clips at their times and levels', () => {
@@ -642,12 +699,128 @@ describe('HyperFrames renders', () => {
     }
   });
 
-  it('reads a local scene only for a local page, as Chromium would', async () => {
-    const outside = write('private/scene.html', scene('s', '#00ff00', ''));
-    const entry = write('web2/index.html', indexPage(`<div data-composition-id="s" data-composition-src="${pathToFileURL(outside).href}" data-start="0" data-duration="2"></div>`));
+  // Not in `dir`: a page may read seek2mp4's own copies in the temp folder, and `dir` looks like one.
+  const own = (name, text) => {
+    const file = path.join(os.tmpdir(), `s2m-pagetest-${process.pid}`, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    return file;
+  };
+  const link = (target, name, type) => {
+    const file = path.join(os.tmpdir(), `s2m-pagetest-${process.pid}`, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.rmSync(file, { recursive: true, force: true });
+    if (type === 'junction' && process.platform === 'win32') {
+      fs.symlinkSync(path.resolve(path.dirname(file), target), file, 'junction');
+      return file;
+    }
+    try {
+      fs.symlinkSync(target, file, type);
+      return file;
+    } catch (err) {
+      if (process.platform === 'win32' && err?.code === 'EPERM') return null;
+      throw err;
+    }
+  };
+  const READS = ['the project file', 'fetch() of the outside file', 'fetch() through the link', 'an <iframe>', 'a worker'];
+  // Chromium on Windows does not read a file: URL through a symbolic link, in 0.2.12 as well, so there that read is not checked.
+  const unchecked = process.platform === 'win32' ? ['fetch() through the link'] : [];
+  const assertReads = (px, what) => {
+    if (Math.abs(px[1] - 255) <= 12 && px[0] <= 12 && px[2] <= 12) return;
+    const mask = Math.round(px[0] / 8) * 8; // the video is within a few levels of the colour
+    const bad = READS.filter((_, i) => mask & (128 >> i));
+    if (px[1] <= 12 && px[2] >= 240 && bad.length > 0 && bad.every((b) => unchecked.includes(b))) return;
+    assert.fail(`${what}: wrong for ${bad.join(', ') || 'an unknown read'} (pixel ${px})`);
+  };
+  const fileOutside = () => own('proj4-private/secret.txt', 'secret');
+  // Green when the project's file loads and the other ways to read come back as `others`.
+  const readingPage = (others) => {
+    const secret = fileOutside();
+    own('proj4/package.json', '{}');
+    own('proj4/data/inside.txt', 'inside');
+    link(secret, 'proj4/data/link.txt');
+    return own('proj4/page/index.html', `<!doctype html><body style="margin:0;background:#f00"><script>
+      const get = (u) => fetch(u).then((r) => r.text(), () => null);
+      const frame = (u) => new Promise((done) => { const f = document.createElement('iframe'); f.src = u;
+        f.onload = () => { let t = null; try { t = f.contentDocument.body.textContent; } catch {} f.remove(); done(t || null); }; document.body.appendChild(f); });
+      const worker = () => new Promise((done) => { const w = new Worker(URL.createObjectURL(new Blob([\`fetch(${JSON.stringify(pathToFileURL(secret).href)}).then((r) => r.text(), () => null).then(postMessage)\`]))); w.onmessage = (e) => done(e.data); w.onerror = () => done(null); });
+      window.ready = (async () => {
+        const got = [await get(${JSON.stringify(pathToFileURL(secret).href)}), await get('../data/link.txt'), await frame(${JSON.stringify(pathToFileURL(secret).href)}), await worker()];
+        const want = ${JSON.stringify(others)};
+        // Red tells which reads went wrong: 128 the project's file, then 64, 32, 16, 8 for the four others in order.
+        const bad = ((await get('../data/inside.txt')) === 'inside' ? 0 : 128) | got.reduce((m, t, i) => m | (t === want ? 0 : 64 >> i), 0);
+        document.body.style.background = bad ? 'rgb(' + bad + ',0,255)' : '#0f0';
+      })();
+    </script></body>`);
+  };
+
+  it('by default lets a local page read any file, as 0.2.12 did, and warns once about one outside its project', async () => {
+    const out = path.join(dir, 'files-open.mp4');
+    const res = await render({ ...base, entry: readingPage('secret'), output: out, workers: 1, allowStatic: true });
+    assertReads(frames(out)(15, 160, 90), 'every file loaded');
+    const warned = (res.warnings ?? []).filter((w) => /outside its project folder/.test(w));
+    assert.equal(warned.length, 1, String(res.warnings));
+    assert.match(warned[0], /secret\.txt.*--strict-files/);
+  });
+
+  it('with strictFiles lets a local page load the files of its project and no other, as a web server would', async () => {
+    const out = path.join(dir, 'files-strict.mp4');
+    const res = await render({ ...base, entry: readingPage(null), output: out, workers: 1, allowStatic: true, strictFiles: true });
+    assertReads(frames(out)(15, 160, 90), 'only the project file loaded');
+    assert.ok(!(res.warnings ?? []).some((w) => /outside its project/.test(w)), 'nothing to warn about: it was not read');
+  });
+
+  it('with --strict-files the CLI\'s first look at the page (for --duration and --fps) is held to the project too', () => {
+    const secret = fileOutside();
+    own('proj5/package.json', '{}');
+    // The page asks for 2 s when it could read the file outside its project, 1 s when it could not.
+    const page = own('proj5/index.html', `<!doctype html><body style="margin:0;background:#00f"><script>
+      window.__fx = { bridge: 1, ready: false, duration: 1, fps: 10, seek() {} };
+      fetch(${JSON.stringify(pathToFileURL(secret).href)}).then((r) => r.text(), () => null).then((t) => { if (t === 'secret') window.__fx.duration = 2; window.__fx.ready = true; });
+    </script></body>`);
+    const cli = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([a-z]:)/i, '$1')), '..', 'dist', 'cli.js');
+    const run = (...flags) => spawnSync(process.execPath, [cli, 'render', page, '-o', path.join(dir, 'probe-files.mp4'), '--width', '160', '--height', '90', '--allow-static', ...flags], { encoding: 'utf8', timeout: 120000, env: { ...process.env, SEEK2MP4_SKIP_SETUP_CHECK: '1' } });
+    const strict = run('--strict-files');
+    assert.equal(strict.status, 0, strict.stderr);
+    assert.match(strict.stdout + strict.stderr, /Rendered 10 frames/, 'the probe could not read the file outside the project');
+    const open = run();
+    assert.equal(open.status, 0, open.stderr);
+    assert.match(open.stdout + open.stderr, /Rendered 20 frames/, 'without --strict-files it can, as in 0.2.12');
+  });
+
+  it('with strictFiles a package of an npm or pnpm workspace still loads from the node_modules of the root', async () => {
+    own('npm-ws/package.json', '{"workspaces":["packages/*"]}');
+    own('npm-ws/node_modules/lib-a/index.js', 'window.libA = 1;');
+    own('npm-ws/packages/app/package.json', '{}');
+    own('pnpm-ws/pnpm-workspace.yaml', 'packages:\n  - packages/*\n');
+    own('pnpm-ws/package.json', '{}');
+    own('pnpm-ws/node_modules/.pnpm/lib-b@1.0.0/node_modules/lib-b/index.js', 'window.libB = 1;');
+    own('pnpm-ws/packages/app/package.json', '{}');
+    link('../../../node_modules/.pnpm/lib-b@1.0.0/node_modules/lib-b', 'pnpm-ws/packages/app/node_modules/lib-b', 'junction');
+    const page = (script, global) => `<!doctype html><body style="margin:0;background:#f00"><script src="${script}"></script><script>
+      window.ready = Promise.resolve().then(() => { document.body.style.background = window.${global} === 1 ? '#0f0' : '#00f'; });</script></body>`;
+    for (const [name, entry] of [
+      ['npm', own('npm-ws/packages/app/index.html', page('../../node_modules/lib-a/index.js', 'libA'))],
+      ['pnpm', own('pnpm-ws/packages/app/index.html', page('node_modules/lib-b/index.js', 'libB'))]
+    ]) {
+      const out = path.join(dir, `files-${name}.mp4`);
+      await render({ ...base, entry, output: out, workers: 1, allowStatic: true, strictFiles: true });
+      near(frames(out)(15, 160, 90), [0, 255, 0], `${name}: the library loaded`);
+    }
+  });
+
+  it('reads a local scene only for a local page, as Chromium would, and with strictFiles only of its project', async () => {
+    own('proj2/package.json', '{}');
+    const outside = own('proj2/private/scene.html', scene('s', '#00ff00', ''));
+    const entry = own('proj2/web2/index.html', indexPage(`<div data-composition-id="s" data-composition-src="${pathToFileURL(outside).href}" data-start="0" data-duration="2"></div>`));
     const local = path.join(dir, 'web2-file.mp4');
-    await render({ ...base, entry, output: local, workers: 1 });
-    near(frames(local)(15, 160, 90), [0, 255, 0], 'a local page reads the scene');
+    await render({ ...base, entry, output: local, workers: 1, strictFiles: true });
+    near(frames(local)(15, 160, 90), [0, 255, 0], 'a local page reads the scene of its project');
+    const other = own('proj3/index.html', indexPage(`<div data-composition-id="s" data-composition-src="${pathToFileURL(outside).href}" data-start="0" data-duration="2"></div>`));
+    const open = path.join(dir, 'web3-file.mp4');
+    await render({ ...base, entry: other, output: open, workers: 1 });
+    near(frames(open)(15, 160, 90), [0, 255, 0], 'by default a local page of another project reads it too, as in 0.2.12');
+    await assert.rejects(render({ ...base, entry: other, output: path.join(dir, 'web3-strict.mp4'), workers: 1, strictFiles: true }), /cannot read/, 'with strictFiles it does not');
     const server = http.createServer((req, res) => {
       res.writeHead(200, { Connection: 'close', 'Content-Type': 'text/html' });
       res.end(fs.readFileSync(entry));

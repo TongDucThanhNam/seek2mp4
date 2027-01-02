@@ -1,0 +1,64 @@
+name: Release tag
+
+# Tags a version and creates its GitHub release once it is on npm. That is after a person has approved it
+# there, so the Release workflow cannot wait for it. Looks every two hours; Run workflow does it at once.
+# The commit is the one npm's provenance names: a version that release.yml did not build from main gets no
+# tag, and this workflow fails.
+on:
+  schedule:
+    - cron: '37 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+jobs:
+  look:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
+      tag: ${{ steps.plan.outputs.tag }}
+      target: ${{ steps.plan.outputs.target }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+      - id: plan
+        run: node scripts/release-check.mjs plan
+
+  tag:
+    needs: look
+    if: needs.look.outputs.publish == 'false' && needs.look.outputs.tag == 'true' && needs.look.outputs.target != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+      - run: node scripts/release-check.mjs notes "$RUNNER_TEMP/notes.md"
+      - name: Tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.look.outputs.version }}
+          TARGET: ${{ needs.look.outputs.target }}
+          PRERELEASE: ${{ needs.look.outputs.prerelease }}
+        run: |
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); else flags+=(--latest); fi
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$TARGET" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"

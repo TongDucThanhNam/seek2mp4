@@ -16,7 +16,7 @@ const { primeHyperframes } = require('./hyperframes.cjs');
 function parseSeekMode(raw) {
   const s = String(raw || 'auto');
   const i = s.indexOf(':');
-  if (i < 0) return { mode: s.toLowerCase(), remotion: null, allowStatic: false, element: null, click: null, variables: null, fonts: null, media: null, audioProbe: false, effects: false, fps: null, served: null };
+  if (i < 0) return { mode: s.toLowerCase(), remotion: null, allowStatic: false, element: null, click: null, variables: null, fonts: null, media: null, audioProbe: false, effects: false, fps: null, served: null, strictFiles: false };
   let extra = null;
   try { extra = JSON.parse(s.slice(i + 1)); } catch {}
   const allowStatic = Boolean(extra && extra.allowStatic);
@@ -31,7 +31,7 @@ function parseSeekMode(raw) {
   const fonts = extra && typeof extra.fonts === 'string' ? extra.fonts : null;
   const media = extra && extra.media && typeof extra.media === 'object' ? extra.media : null;
   const audioProbe = Boolean(extra && extra.audioProbe); // electron/hf-audio.cjs reads volumes, not pictures
-  return { mode: s.slice(0, i).toLowerCase(), remotion, allowStatic, element, click, variables, fonts, media, audioProbe, effects: Boolean(extra && extra.effects), fps: (extra && Number(extra.fps)) || null, served: (extra && extra.served) || null };
+  return { mode: s.slice(0, i).toLowerCase(), remotion, allowStatic, element, click, variables, fonts, media, audioProbe, effects: Boolean(extra && extra.effects), fps: (extra && Number(extra.fps)) || null, served: (extra && extra.served) || null, strictFiles: Boolean(extra && extra.strictFiles) };
 }
 
 function entryFilePath(href) {
