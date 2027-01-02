@@ -53,6 +53,8 @@ Trong code của dự án chỉ còn khoảng 2–3% gỡ được (`memcpy` qua
 | `dom-motion` 12 s, 2 worker, x264 | CPU: x264 và Chromium tranh nhân | 317 fps: 42% trần x264 (746), 62% trần capture không nén (514) | Encoder phần cứng: tối đa 1,47× ở máy này |
 | `motion-dom`, `effects` | Nửa Chromium; nghi GPU ảo, không đọc được mức bận | 1 worker nhanh nhất | Đo trên Mac thật |
 
+Sau [r68](rounds/r68.md), trên máy ảo Apple M5 Pro (6 nhân): `dom-motion` 6 s ấm đạt 396 fps, 68% trần x264 dùng mọi nhân (585 fps). `motion-dom` và `effects` vẫn nhanh nhất với 1 worker.
+
 Đây là máy ảo: không dùng làm trần của Mac thật. Xem [macos.md](macos.md).
 
 ## 7.7. Windows + AMD GPU (i5-14400F 10c/16t, Radeon RX 9060 XT 16 GB; vòng 64)

@@ -408,11 +408,12 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
     maxWaitingBytes: 1 << 20, spillDir: dir, ...extra
   });
 
-  it('is on for Linux only, off with SEEK2MP4_MUX=ffmpeg and for segments too long for one buffer', () => {
+  it('is on for Linux and macOS, off with SEEK2MP4_MUX=ffmpeg and for segments too long for one buffer', () => {
     assert.equal(shouldStreamFfmpegSegments(2, 3840, 2160, 60, {}, 'linux'), true);
     assert.equal(shouldStreamFfmpegSegments(2, 3840, 2160, 60, { SEEK2MP4_MUX: 'ffmpeg' }, 'linux'), false);
     assert.equal(shouldStreamFfmpegSegments(60, 3840, 2160, 60, {}, 'linux'), false);
-    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'darwin'), false);
+    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'darwin'), true);
+    assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, { SEEK2MP4_MUX: 'ffmpeg' }, 'darwin'), false);
     assert.equal(shouldStreamFfmpegSegments(2, 1920, 1080, 60, {}, 'win32'), false);
   });
 
@@ -487,7 +488,7 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
     assert.deepEqual(fs.readdirSync(dir).sort(), ['link.mp4', 'real.mp4']);
   }));
 
-  it('renders the same picture and sound as SEEK2MP4_MUX=ffmpeg, without segment files', { skip: process.platform !== 'linux' ? 'Linux only' : false }, async () => {
+  it('renders the same picture and sound as SEEK2MP4_MUX=ffmpeg, without segment files', { skip: process.platform !== 'linux' && process.platform !== 'darwin' ? 'Linux and macOS only' : false }, async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-stream-mux-'));
     const prev = process.env.SEEK2MP4_MUX;
     try {
@@ -506,8 +507,15 @@ describe('single-write MP4 output (ffmpeg segments through memory)', () => {
       assert.equal(joined.muxer, 'ffmpeg');
       assertSamePicture(out('w1.mp4'), out('w3.mp4'), 'the picture must not depend on the worker count');
       assert.deepEqual(decoded(out('w1.mp4')), decoded(out('ff.mp4')));
-      const sound = (f) => run(['-i', f, '-map', '0:a', '-f', 'md5', '-']).toString();
-      assert.equal(sound(out('w1.mp4')), sound(out('ff.mp4')));
+      const packets = (f) => run(['-i', f, '-map', '0:a', '-c', 'copy', '-f', 'framemd5', '-']).toString().split('\n')
+        // Stream, DTS, PTS and hash: the muxers may state a different duration for the last packet.
+        .filter((l) => l && !l.startsWith('#')).map((l) => l.split(',').slice(0, 6).filter((_, i) => i !== 3).join(','));
+      assert.deepEqual(packets(out('w1.mp4')), packets(out('ff.mp4')));
+      // ffmpeg 9 keeps a few ms past the end of the clip when it joins segment files.
+      const sound = (f) => run(['-i', f, '-map', '0:a', '-f', 's16le', '-']);
+      const a = sound(out('w1.mp4')), b = sound(out('ff.mp4'));
+      assert.ok(a.length > 0 && b.length >= a.length && b.length - a.length < 1024 * 4);
+      assert.ok(a.equals(b.subarray(0, a.length)));
     } finally {
       if (prev === undefined) delete process.env.SEEK2MP4_MUX; else process.env.SEEK2MP4_MUX = prev;
       fs.rmSync(dir, { recursive: true, force: true });

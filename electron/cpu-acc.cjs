@@ -268,6 +268,9 @@ function createWasmKernels(W, H, sub, ditherSeed, interleavedDither) {
   return {
     kind: 'wasm-simd',
     lastOut: out,
+    // The planes themselves, for the NEON kernels of macOS GPU capture (mac-surface.cjs).
+    ditherPlanes: { buf: Buffer.from(memory.buffer, pDR, pDB - pDR + n), stride: pDG - pDR },
+    sumPlanes: sub > 1 ? { buf: Buffer.from(memory.buffer, pSR, pSB - pSR + 2 * n), stride: pSG - pSR } : null,
     packShared: (frame) => { eachStrip(frame, packStrip); return out; },
     accumulateShared: (frame, first) => eachStrip(frame, (y, y1) => {
       const o = y * W;
@@ -504,6 +507,7 @@ function createCpuAddon() {
     return {
       ok: true, id, yuvBytes,
       gpuRenderer: currentCpuRendererLabel() + ' [' + kernels.kind + ']',
+      surfaceFrames: Boolean(kernels.ditherPlanes),
       nvencActive: false, nvofActive: false
     };
   };
@@ -530,6 +534,7 @@ function createCpuAddon() {
       const item = e.pending.shift();
       if (item.yuv) e.yuvPool.push(item.yuv);
       if (item.bmp) releaseBmp(item.bmp);
+      if (item.surface) item.surface.settle = null;
     }
     releaseBmp(e.pinnedBmp);
     e.pinnedBmp = null;
@@ -569,20 +574,38 @@ function createCpuAddon() {
     queueYuv(e, item.packed);
   };
 
+  const packSurface = (e, frame, out) => {
+    const t0 = performance.now();
+    frame.settle = null;
+    if (!frame.pack(out, e.kernels.ditherPlanes)) throw new Error('seek2mp4: could not read the IOSurface');
+    e.stats.readMs += performance.now() - t0;
+  };
+
+  // Packs a surface frame that is still queued, before the surface goes back to Chromium.
+  const settleSurface = (e, item) => {
+    const buf = e.yuvPool.pop() || Buffer.allocUnsafe(e.yuvBytes);
+    packSurface(e, item.surface, buf);
+    item.surface = null;
+    item.yuv = buf;
+  };
+
   // bmp: BGRA Buffer of W x (H + 1) from NativeImage.toBitmap(), or a shared frame from
   // shm-frames.cjs ({ marker, readInto(dst, off, len, pos), onRead(result) }): onRead runs as soon as
-  // the pixels have been read, so the page can start its next frame.
+  // the pixels have been read, so the page can start its next frame. Or a surface frame from
+  // mac-surface.cjs, which its own kernels convert straight from the IOSurface.
   const processTexture = (id, bmp) => {
     const e = engines.get(id);
     if (!e) return { status: 'ignore' };
     if (e.framesEncoded >= e.totalFrames) return { status: 'ignore' };
     const { W, H, sub } = e;
-    const shared = Boolean(bmp && bmp.marker);
-    if (!bmp || (!shared && bmp.length < W * (H + 1) * 4)) {
+    const surface = Boolean(bmp && bmp.surface);
+    const shared = !surface && Boolean(bmp && bmp.marker);
+    const marked = shared || surface;
+    if (!bmp || (!marked && bmp.length < W * (H + 1) * 4)) {
       e.stats.rejectedStale++;
       return { status: 'stale' };
     }
-    const raw = shared ? decodeMarker(bmp.marker, 0, e.stats) : decodeMarker(bmp, H * W * 4, e.stats);
+    const raw = marked ? decodeMarker(bmp.marker, 0, e.stats) : decodeMarker(bmp, H * W * 4, e.stats);
     if (raw < 0) { e.stats.rejectedStale++; return { status: 'stale' }; }
     const ep = (raw >>> 20) & 0xf;
     const fid = raw & 0xfffff;
@@ -610,7 +633,16 @@ function createCpuAddon() {
     if (shared) settlePacked(e);
     e.hasLastFrame = true;
     e.lastPackedValid = false;
+    e.surfaceLast = surface;
     const t0 = performance.now();
+    if (surface && sub === 1) {
+      const item = { yuv: null, bmp: null, surface: bmp };
+      bmp.settle = () => settleSurface(e, item);
+      e.pending.push(item);
+      e.nextExpected++;
+      e.framesEncoded++;
+      return ok(e, fid, true);
+    }
     if (sub === 1) {
       const packed = shared ? e.kernels.packShared(bmp) : null;
       if (shared) e.stats.readMs += performance.now() - t0;
@@ -625,7 +657,16 @@ function createCpuAddon() {
     releaseBmp(e.pinnedBmp);
     e.pinnedBmp = null;
     e.copyBmpValid = false;
-    if (shared) {
+    if (surface) {
+      if (e.sawReuse) {
+        if (!e.copyBmp) e.copyBmp = Buffer.allocUnsafe(W * H * 4);
+        if (!bmp.copyInto(e.copyBmp)) return { status: 'fatal', error: 'seek2mp4: could not read the IOSurface' };
+        e.copyBmpValid = true;
+        e.kernels.accumulate(e.copyBmp, e.subInFrame === 0);
+      } else if (!bmp.accumulate(e.kernels.sumPlanes, e.subInFrame === 0)) {
+        return { status: 'fatal', error: 'seek2mp4: could not read the IOSurface' };
+      }
+    } else if (shared) {
       if (e.sawReuse) {
         const frameBytes = W * H * 4;
         if (!e.copyBmp) e.copyBmp = Buffer.allocUnsafe(frameBytes);
@@ -683,6 +724,7 @@ function createCpuAddon() {
 
     const { sub } = e;
     if (sub === 1) {
+      if (e.surfaceLast && !e.lastPackedValid) return { status: 'need_paint' };
       e.stats.reusedSubframes++;
       if (!e.lastPackedValid) {
         e.lastPacked = Buffer.allocUnsafe(e.yuvBytes);
@@ -739,6 +781,8 @@ function createCpuAddon() {
     const item = e.pending.shift();
     if (item.packed) {
       item.packed.copy(buf, 0, 0, e.yuvBytes);
+    } else if (item.surface) {
+      packSurface(e, item.surface, buf);
     } else if (item.bmp) {
       const t0 = performance.now();
       e.kernels.packBgra(item.bmp).copy(buf, 0, 0, e.yuvBytes);
@@ -783,6 +827,7 @@ function createCpuAddon() {
         while (e.pending.length > 0) {
           const item = e.pending.shift();
           if (item.bmp) releaseBmp(item.bmp);
+          if (item.surface) item.surface.settle = null;
         }
         releaseBmp(e.pinnedBmp);
         e.pinnedBmp = null;

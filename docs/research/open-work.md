@@ -27,8 +27,9 @@
 | Nsight Systems/Compute | Xác nhận tầng OFA/shader bằng công cụ chính hãng | Kiểm chứng |
 | HyperFrames: xuất HDR, alpha (WebM/ProRes) và GIF | Project nhiều file, media, âm thanh, hiệu ứng, transition và font đã chạy (`docs/pages.md`, "HyperFrames") | Tương thích |
 | Render lại đoạn hỏng khi mất context canvas | Giờ render dừng và báo lỗi (`seek2mp4-context-lost` trong `electron/preload.cjs`), chưa tự render lại segment đó. Canvas trong worker của trang chưa được theo dõi | Máy có GPU chập chờn (Mac ảo, vòng 63) không phải chạy lại tay |
-| Chạy `bench/mac-probe.mjs` trên Mac thật ([macos.md](macos.md)) | Mọi số của r62, r63 là của máy ảo | Quyết định số worker, `--encoder vt`, `prio_speed` |
-| Số worker tự động trên macOS | Tự động mở 5 trên 6 nhân ảo; 2 worker nhanh hơn ở cả bốn trang (vòng 63) | 1,1–2,0× trên máy ảo; Mac thật chưa biết |
+| Chạy `bench/mac-probe.mjs` trên Mac thật ([macos.md](macos.md)) | Mọi số của r62, r63, r68 là của máy ảo | Kiểm lại số worker, `--encoder vt`, `prio_speed` |
+| Chọn 1 worker cho trang nặng trên macOS | Mặc định 2 worker trên 6 nhân ảo; `motion-dom` 4 s nhanh hơn với 1 (4,39 → 3,15 s), nhưng blur và `intro` chậm hơn với 1 (vòng 68) | Tới 1,4× trên trang DOM nặng |
+| Dùng lại phiên VideoToolbox giữa các segment | `--encoder vt` mở một phiên mỗi segment (vòng 68) | ~8% trên máy ảo (2,26 → 2,08 s) |
 | Phát hành `mac-iosurface.node` trong gói npm | Người dùng Mac đang chạy đường ghép lớp bằng CPU. Workflow `build-mac-iosurface.yml` đã build được | 1,4–1,9× (đo trên M4, `docs/cpu-backend.md`) |
 | Vá Electron cho paint phần mềm không copy (backend CPU, vòng 50). **Linux x64 không cần nữa (vòng 61)**, chỉ còn ý nghĩa cho macOS và Linux Arm | Electron copy mỗi frame hai lần vào buffer 8 MB mới (~4.400 fault/frame, ~9–10 ms trên ~48 ms CPU). Phương án A: dùng lại bitmap `backing_` (vài dòng). Phương án B: chế độ paint phần mềm cùng hợp đồng với `useSharedTexture` (Buffer view vào pool shared memory + `release()`, ~100–200 dòng). Chưa làm vì phải tự build, phân phối và rebase Electron; nên gửi PR upstream khi có người dùng render số lượng lớn trên CPU | ~20% CPU/frame; không blur từ 1,57× lên ~1,9–2× so với Playwright |
 | Đo A100 và L4 trên Colab | Vòng 51 mới đo runtime CPU và T4; A100 không có NVENC | Xác nhận A100 encode bằng libx264 |

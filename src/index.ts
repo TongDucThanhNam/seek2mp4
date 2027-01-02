@@ -252,6 +252,8 @@ export interface DefaultWorkersInput {
   backend?: Backend;
   /** Captures per output frame: --subframes, or 1 with optical flow (CPU backend sizing and the short-clip cap). */
   subframes?: number;
+  /** CPU backend with macOS GPU capture (Metal compositing into an IOSurface). */
+  macGpu?: boolean;
 }
 
 export interface RenderOptions {
@@ -877,6 +879,11 @@ export function getGpuCapabilities(options?: { live?: boolean }): GpuCapabilitie
   return resolveGpuCapabilitiesInternal(Boolean(options?.live)).caps;
 }
 
+/** Whether the CPU backend's worker count follows macOS GPU capture. SEEK2MP4_MAC_WORKERS=0 keeps the general rule. */
+export function macWorkerSizing(backend: Backend, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
+  return backend === 'cpu' && env.SEEK2MP4_MAC_WORKERS !== '0' && macGpuCapture(platform, env);
+}
+
 export function computeDefaultWorkers(input: DefaultWorkersInput): number {
   if (input.backend === 'cpu') {
     // CPU backend: each worker is a single-threaded capture loop (Electron main thread) plus
@@ -892,6 +899,10 @@ export function computeDefaultWorkers(input: DefaultWorkersInput): number {
     const reserveForCpuEnc = (input.encoder === 'x264' || input.encoder === 'prores' || input.encoder === 'vp9')
       && (input.subframes ?? 1) <= 1;
     let w = reserveForCpuEnc ? logical - 1 : logical;
+    // macOS GPU capture: the GPU composites, and each worker brings a GPU process and up to two
+    // libx264 processes. One worker per three cores: on 6 cores 2 workers beat the 5 above on every
+    // page measured, with and without blur (round 68).
+    if (input.macGpu && input.encoder === 'x264') w = Math.round(logical / 3);
     w = Math.max(1, Math.min(8, w));
     if (typeof input.segments === 'number' && input.segments > 0) w = Math.min(w, input.segments);
     return w;
@@ -1966,7 +1977,7 @@ function shouldUseMemoryMux(encoder: ResolvedEncoder, width: number, height: num
 /**
  * Whether ffmpeg hands its segments over in memory and seek2mp4 writes the MP4 itself, once, while
  * rendering (src/stream-mux.ts). Joining segment files with ffmpeg writes the video four times: each
- * segment and the output, and `+faststart` rewrites both. Linux only for now; SEEK2MP4_MUX=ffmpeg
+ * segment and the output, and `+faststart` rewrites both. Linux and macOS; SEEK2MP4_MUX=ffmpeg
  * keeps the files. A segment travels as one buffer, so very long ones (over 2 GB at 4 bits per
  * pixel, about 8 s of 4K at 60 fps) stay on files.
  */
@@ -1974,7 +1985,7 @@ export function shouldStreamFfmpegSegments(
   segmentSeconds: number, width: number, height: number, fps: number,
   env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform
 ): boolean {
-  if (platform !== 'linux' || String(env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
+  if ((platform !== 'linux' && platform !== 'darwin') || String(env.SEEK2MP4_MUX || '').toLowerCase() === 'ffmpeg') return false;
   return segmentSeconds * fps * width * height / 2 < 2 ** 31;
 }
 
@@ -2453,7 +2464,8 @@ function resolveRuntimeConfig(opts: {
     encoder,
     durationSec: opts.durationSec,
     backend,
-    subframes
+    subframes,
+    macGpu: macWorkerSizing(backend)
   });
   // Zero-copy: one worker until there is a better rule. At 4K two were slower on a page that is mostly GPU work.
   const requestedWorkers = opts.workers ?? (arc ? 1 : defaultWorkers);
@@ -2693,7 +2705,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
       ?? (rc.backend === 'cpu' ? cpuCanonicalSegmentSeconds(options.duration, rc.subframes) : undefined);
     const segmentSeconds = resolveSegmentSeconds(segmentSecondsOpt, options.duration, rc.requestedWorkers);
     const useMemoryMux = !transparent && shouldUseMemoryMux(rc.encoder, options.width, options.height, totalFramesEst, rc.gpuCaps);
-    const streamSegments = !transparent && !rc.arc && shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
+    const streamSegments = !transparent && !rc.arc && rc.encoder !== 'vt' && shouldStreamFfmpegSegments(Math.min(segmentSeconds, options.duration), options.width, options.height, options.fps);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-'));
     let detached = false;
     try {
@@ -3103,7 +3115,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       if (format === 'fmp4' && job.audio && job.audio !== 'none' && job.audio !== 'auto') {
         throw new Error('Audio pass-through is not yet supported with format "fmp4".');
       }
-      const streamSegments = !transparent && format === 'mp4'
+      const streamSegments = !transparent && format === 'mp4' && jobEncoder !== 'vt'
         && shouldStreamFfmpegSegments(Math.min(segmentSeconds, job.duration), options.width, options.height, options.fps);
       const usedMf = nativeMfEncoder(rc.gpuCaps) === rc.encoder;
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
@@ -3182,6 +3194,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
               durationSec: job.duration,
               backend: rc.backend,
               subframes: rc.subframes,
+              macGpu: macWorkerSizing(rc.backend),
               segments: segments.length
             }), segments.length);
         const jobMaxW = (options.workers !== undefined || options.atlas || jobIsShort)

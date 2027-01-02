@@ -1,8 +1,8 @@
 # macOS: đọc file này trước
 
-[← Mục lục](../PERFORMANCE-RESEARCH.md) · Biên bản đo: [r62](rounds/r62.md), [r63](rounds/r63.md) · Cách dùng: [cpu-backend.md](../cpu-backend.md#macos-on-apple-silicon-gpu-capture)
+[← Mục lục](../PERFORMANCE-RESEARCH.md) · Biên bản đo: [r62](rounds/r62.md), [r63](rounds/r63.md), [r68](rounds/r68.md) · Cách dùng: [cpu-backend.md](../cpu-backend.md#macos-on-apple-silicon-gpu-capture)
 
-**Tóm tắt (23/12/2026).** Mac chưa tới giới hạn phần cứng như đường NVIDIA trên Windows. Frame vẫn đi về CPU để đổi màu và nén bằng x264; đường ở hẳn trong GPU (`--encoder vt`) đã có nhưng là tuỳ chọn và gần như chưa được đo. Hầu hết số ở đây lấy từ **máy ảo**, nên việc giá trị nhất là chạy một lệnh trên Mac thật:
+**Tóm tắt (29/12/2026).** Mac chưa tới giới hạn phần cứng như đường NVIDIA trên Windows. Frame vẫn đi về CPU để đổi màu và nén bằng x264; đường ở hẳn trong GPU (`--encoder vt`) đã có nhưng là tuỳ chọn và gần như chưa được đo. Hầu hết số ở đây lấy từ **máy ảo**, nên việc giá trị nhất là chạy một lệnh trên Mac thật:
 
 ```sh
 npm ci && node dist/cli.js setup
@@ -13,19 +13,19 @@ Cắm điện, đóng app khác. Cần ffmpeg và clang của Xcode. Script tự
 
 ## Một frame đi qua đâu
 
-Frame 1080x1920, đường mặc định khi có `electron/mac-iosurface.node`. Thời gian là đo riêng từng bước trên máy ảo M6 (r63).
+Frame 1080x1920, đường mặc định khi có `electron/mac-iosurface.node`. Thời gian là đo riêng từng bước trên máy ảo M5 Pro (r68).
 
 | # | Bước | Ở đâu | Dữ liệu | Chép bằng CPU | Thời gian |
 | --- | --- | --- | --- | --- | ---: |
 | 1 | `window.seek(t)`, layout, raster, ghép lớp | Chromium, Metal | IOSurface BGRA, 8,3 MB | không | xem r63 |
 | 2 | Sự kiện `paint` mang IOSurface sang tiến trình chính | Electron | chỉ handle | không | chưa tách riêng |
-| 3 | IOSurface → Buffer dùng lại | `native/mac-iosurface/iosurface.c` | BGRA, 8,3 MB | lần 1 | 0,08 ms |
-| 4 | Buffer → bộ nhớ WASM | `electron/cpu-acc.cjs` | BGRA, 8,3 MB | lần 2 | 0,08 ms |
-| 5 | Đổi màu BT.709 + dither (blur: cộng subframe trước) | WASM SIMD | YUV 4:2:0, 3,1 MB | tính toán | 0,83 ms |
-| 6 | WASM → hàng đợi ghi | `electron/cpu-acc.cjs` | YUV, 3,1 MB | lần 3 | 0,03 ms |
-| 7 | Ghi vào pipe, ffmpeg đọc ra | `electron/native-acc.cjs` | YUV, 3,1 MB | lần 4 và 5 | chưa tách riêng |
-| 8 | libx264 `superfast`, 3 luồng mỗi segment | ffmpeg | H.264, ~4 KB | tính toán | ~5 ms CPU |
-| 9 | Ghi file segment, ffmpeg ghép lại | `src/index.ts` | MP4 | đọc và ghi lại | ~60 ms mỗi video |
+| 3 | Đọc 8 pixel marker từ IOSurface | `electron/mac-surface.cjs` | 32 byte | có | ~0,01 ms |
+| 4 | Đổi màu BT.709 + dither thẳng từ IOSurface vào buffer của hàng đợi ghi (blur: cộng subframe bằng NEON, rồi WASM đổi màu) | `native/mac-iosurface/neon.h` | YUV 4:2:0, 3,1 MB | tính toán | 0,59 ms |
+| 5 | Ghi vào pipe, ffmpeg đọc ra | `electron/native-acc.cjs` | YUV, 3,1 MB | lần 1 và 2 | chưa tách riêng |
+| 6 | libx264 `superfast`, 3 luồng mỗi segment; segment kế tiếp chạy chồng lên | ffmpeg | H.264, ~4 KB | tính toán | ~8 ms CPU |
+| 7 | Ghi MP4 một lần | `src/stream-mux.ts` | MP4 | không | ~2 ms mỗi video |
+
+`SEEK2MP4_MAC_NATIVE=0` quay lại đường cũ: chép IOSurface ra Buffer, chép vào WASM, đổi màu, chép YUV ra. Đo riêng cả chuỗi đó mất 1,28 ms; lúc render thật mất ~2,5 ms, vì mỗi paint ánh xạ lại IOSurface.
 
 Ba đường, đặt cạnh nhau:
 
@@ -33,15 +33,15 @@ Ba đường, đặt cạnh nhau:
 | --- | --- | --- | --- |
 | Windows, NVIDIA | shader D3D11 | NVENC | 8 pixel marker |
 | Mac, `--encoder vt` | shader Metal ra NV12 (`native/mac-vt/engine.mm`) | VideoToolbox, tự ghi MP4 | 8 pixel marker |
-| Mac, mặc định | WASM trên CPU | x264 trên CPU | cả frame |
+| Mac, mặc định | NEON trên CPU, đọc thẳng IOSurface | x264 trên CPU | cả frame |
 | Mac, bản npm (không có addon) | WASM trên CPU | x264 trên CPU | cả frame, và Chromium cũng ghép lớp bằng CPU |
 
 ## Vì sao chưa tới giới hạn phần cứng
 
 1. **Bản npm không kèm addon nào**, nên người dùng bình thường vẫn ở dòng cuối bảng trên. Có addon thì nhanh hơn 1,4–1,9× trên M4 thật ([bảng](../cpu-backend.md#macos-on-apple-silicon-gpu-capture)).
-2. **Số worker tự động quá cao**, ít nhất là trên máy ảo: tự động ra 5, trong khi 1–2 nhanh hơn ở cả bốn trang đã đo, có trang 2,2×. Công thức (số luồng − 1) được chỉnh cho lúc Chromium vẽ bằng CPU.
+2. **Số worker mới chỉ chỉnh trên máy ảo 6 nhân.** Từ r68, capture GPU với libx264 dùng 1 worker mỗi 3 nhân (2 trên 6 nhân). Trang DOM và CSS nặng vẫn nhanh hơn với 1 worker: `motion-dom` 4 s 4,39 → 3,15 s.
 3. **x264 tranh nhân CPU với Chromium.** Thay x264 bằng một chỗ đọc rồi bỏ: 2,71 → 1,84 s (`dom-motion` 12 s, 2 worker). Vậy trên máy ảo này, encoder nhanh vô hạn cũng chỉ cho thêm **1,47×**.
-4. **Sau đó là Chromium và Electron:** capture không nén đạt 514 fps. Bản thân các lần chép ở bước 3, 4, 6 cộng lại ~0,2 ms, gỡ hết cũng gần như không đổi gì.
+4. **Sau đó là Chromium và Electron:** trên máy ảo M5 Pro, capture không nén 12 s clip mất 2,13 s với 1 worker, so với 2,6 s khi có nén (r68).
 5. **Chưa ai chỉnh `--encoder vt` trên Mac thật.** Số duy nhất là một comment ở PR #5 (M4 Max): blur 8 nhanh hơn x264 (2,65 so với 3,34 s), không blur lại chậm hơn (2,35 so với 2,02 s). Chưa rõ vì sao.
 
 ## API của Apple còn dùng được
@@ -51,20 +51,20 @@ Phiên bản lấy từ header của SDK trong Xcode 27.2. Chưa cái nào đư�
 | API | Từ macOS | Để làm gì | Cẩn thận |
 | --- | --- | --- | --- |
 | `VTCompressionSession` với IOSurface/NV12 | 10.8 | **Đang dùng** ở `--encoder vt` | `Quality` chỉ là thang 0–1. Byte MP4 khác nhau giữa các lần chạy, nên `auto` không chọn |
-| `PrioritizeEncodingSpeedOverQuality` | 11.0 | Header ghi rõ encoder phần cứng H.264 mặc định ưu tiên **chất lượng**; `engine.mm` chưa đặt khoá này | Có thể giảm chất lượng: đo PSNR và dung lượng, maintainer quyết. Thử nhanh bằng `-prio_speed 1` của ffmpeg; `mac-probe` đo sẵn |
+| `PrioritizeEncodingSpeedOverQuality` | 11.0 | Header ghi rõ encoder phần cứng H.264 mặc định ưu tiên **chất lượng**; `engine.mm` chưa đặt khoá này | Có thể giảm chất lượng: đo PSNR và dung lượng, maintainer quyết. Thử nhanh bằng `-prio_speed 1` của ffmpeg; `mac-probe` đo sẵn. Trên máy ảo M5 Pro không nhanh hơn (r68) |
 | `RecommendedParallelizationLimit` | 14.0 | Hỏi encoder nên mở mấy phiên song song, thay cho đoán số worker | Encoder phần mềm trên máy ảo không trả lời (-12900) |
 | `MoreFramesBeforeStart`, `MoreFramesAfterEnd`, `SourceFrameCount` | 10.8 | Báo cho encoder biết đây là một đoạn của clip dài; Apple yêu cầu khi nén song song | Chỉ đáng thử khi mối nối segment có vấn đề |
 | `MaxAllowedFrameQP`, `MinAllowedFrameQP` | 12.0, 13.0 | Chặn QP, gần với QP cố định của NVENC | Chưa biết có làm byte lặp lại không |
 | `VTMotionBlurConfiguration`, `VTOpticalFlowConfiguration` | 15.4 | Blur từ ít frame thật hơn, giống `--nvof` trên NVIDIA | Hình gần đúng. Kiểm `isSupported` trên máy đó |
 | `VTMotionEstimationSession` | 26.0 | Vector chuyển động để tự viết blur | Như trên |
-| Metal đổi màu nhưng vẫn nén x264 | có sẵn | Shader NV12 đã khớp từng byte với bản CPU | Lợi tối đa ~0,9 trong ~13 ms CPU mỗi frame: không đáng làm riêng |
+| Metal đổi màu nhưng vẫn nén x264 | có sẵn | Shader NV12 đã khớp từng byte với bản CPU | NEON đã đổi màu trong 0,59 ms: không đáng làm riêng |
 
 ## Đọc kết quả `mac-probe` thế nào
 
 | Thấy | Thì |
 | --- | --- |
-| Ít worker nhanh hơn "automatic workers" cả trên Mac thật | Đổi công thức worker cho macOS (`src/index.ts`, nhánh `backend === 'cpu'`) |
-| Chỉ máy ảo mới vậy | Chỉ giảm khi `kern.hv_vmm_present` là 1 |
+| Trên Mac thật, 3–4 worker nhanh hơn "automatic workers" | Nới công thức 1 worker mỗi 3 nhân (`computeDefaultWorkers` trong `src/index.ts`); `SEEK2MP4_MAC_WORKERS=0` cho số của công thức cũ |
+| Trên Mac thật, 1 worker nhanh hơn cả ở trang nhẹ | Giảm công thức đó |
 | VideoToolbox một phiên nhanh hơn x264 nhiều, nhưng render `vt` thì không | Nút thắt nằm ngoài encoder: nhìn số worker, rồi lần chờ Metal và đọc marker (bên dưới) |
 | `prio_speed 1` nhanh hơn, PSNR và dung lượng gần như cũ | Đặt khoá đó trong `engine.mm`, có biến môi trường để tắt |
 | 2 hoặc 4 phiên cộng lại nhanh hơn 1 phiên | Máy có nhiều media engine: số worker của `vt` nên theo đó |
@@ -72,10 +72,12 @@ Phiên bản lấy từ header của SDK trong Xcode 27.2. Chưa cái nào đư�
 
 ## Nghi phạm chưa ai đo, xếp theo thứ tự nên thử
 
-1. **Đọc 8 pixel marker trong `vt`** (`readMarker`): `IOSurfaceLock` chỉ đọc có thể phải chờ GPU vẽ xong. Trên Windows, đúng thao tác này từng tốn 713 µs mỗi paint ([r09](rounds/r09.md)). Bấm giờ riêng lời gọi đó.
-2. **Chờ Metal xong mới đưa cho VideoToolbox** (`waitUntilCompleted` trong `Pump`). Thử `addCompletedHandler`, hoặc nhiều frame trên GPU hơn.
-3. **Thời gian mở phiên VideoToolbox** ở mỗi worker, so với clip ngắn.
-4. **~2,7 ms CPU mỗi frame trong tiến trình chính của Electron** không thuộc các bước chép và đổi màu ở trên (r63). Tách bằng Instruments hoặc `sample`.
+1. **`effects` chạy đều 31,6 ms mỗi frame** trong khi tổng CPU chỉ ~0,9 nhân. Nghi GPU ảo; đo trên Mac thật.
+2. **Khởi động:** render 1 frame mất ~0,5 s.
+3. **Dùng lại phiên VideoToolbox giữa các segment:** bản thử giảm `dom-motion` 6 s từ 2,26 xuống 2,08 s, chưa đưa vào code.
+4. **Phần CPU còn lại trong tiến trình chính của Electron** ngoài đổi màu. Tách bằng Instruments hoặc `sample`.
+
+Đã đo ở r68 trên máy ảo M5 Pro: đọc marker trong `vt` mất 0,01 ms, chờ Metal xong mất ~8 ms cho cả clip.
 
 ## Bẫy khi đo
 

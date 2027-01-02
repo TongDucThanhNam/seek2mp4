@@ -92,6 +92,10 @@ if (only.includes('steps')) {
   row('BGRA to YUV in WASM, copy above included', W * H * 4, time(() => k.packBgra(bmp)));
   row('Add one blur subframe in WASM, copy above included', W * H * 4, time(() => k8.accumulate(bmp, false)));
   row('YUV out of WASM', yuv.length, time(() => k.lastOut.copy(yuv)));
+  if (typeof surface.pack === 'function') {
+    row('IOSurface to YUV with NEON, no copy', W * H * 4, time(() => surface.pack(surf, yuv, k.ditherPlanes.buf, 0, 0, W, H, k.ditherPlanes.stride)));
+    row('Add one blur subframe from the IOSurface with NEON', W * H * 4, time(() => surface.accumulate(surf, k8.sumPlanes.buf, 0, 0, 0, W, H, k8.sumPlanes.stride)));
+  }
   row('BGRA to NV12 in Metal, wait and test readback included', W * H * 4, time(() => vt.packNv12(surf, W, H, 1)));
   console.log();
 }

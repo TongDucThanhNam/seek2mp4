@@ -99,9 +99,11 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_DAEMON_FILE=<path>` | Daemon state file |
 | `SEEK2MP4_BACKEND=webgl` | Use the WebGL2 accumulator instead of the native D3D11 addon |
 | `SEEK2MP4_BACKEND=cpu` | Use the [portable CPU backend](cpu-backend.md) on Windows too (it is automatic on every other OS) |
-| `SEEK2MP4_FF_OVERLAP=<n>` | Encoding through ffmpeg (QuickSync with `SEEK2MP4_MF=0`, AMF, libx264): how many ffmpeg processes of earlier segments may still be finishing when a segment starts. Default `1` with `h264_qsv` (each QuickSync process spends ~375 ms starting up; on an Intel HD 630 this made `dom-motion` 12 s 8.5% faster), `0` with the other encoders; `h264_nvenc` through ffmpeg always uses `0`. `0` restores the 0.2.3 behaviour |
+| `SEEK2MP4_FF_OVERLAP=<n>` | Encoding through ffmpeg (QuickSync with `SEEK2MP4_MF=0`, AMF, libx264): how many ffmpeg processes of earlier segments may still be finishing when a segment starts. Default `1` with `h264_qsv` (each QuickSync process spends ~375 ms starting up; on an Intel HD 630 this made `dom-motion` 12 s 8.5% faster) and with libx264 on [macOS GPU capture](cpu-backend.md#macos-on-apple-silicon-gpu-capture), `0` with the other encoders; `h264_nvenc` through ffmpeg always uses `0`. `0` restores the 0.2.3 behaviour |
 | `SEEK2MP4_YUV_BACKLOG_MB=<n>` | Maximum frame data (MB, default 64 on macOS, 256 elsewhere) queued for ffmpeg-piped encoders before capture waits for the encoder (bounds memory during macOS GPU capture, segment overlap, `--transparent` and `--hold-frames`) |
 | `SEEK2MP4_ENCODER_PROBE_CACHE=0` | Trial-encode with ffmpeg hardware encoders (`h264_nvenc`, `h264_qsv`, `h264_vaapi`, `prores_videotoolbox`, `h264_amf`) on every render instead of reusing the result `setup` recorded for the same ffmpeg binary and GPU driver |
+| `SEEK2MP4_MAC_WORKERS=0` | macOS GPU capture: use the general CPU backend worker count instead of one worker per three cores |
+| `SEEK2MP4_MAC_NATIVE=0` | macOS GPU capture: copy each IOSurface into a Buffer and convert it with WASM, instead of keeping the surfaces mapped and converting them in place with NEON (same bytes, slower) |
 | `SEEK2MP4_CPU_WASM=0` | CPU backend: use the JavaScript kernels instead of WASM SIMD (same bytes, slower) |
 | `SEEK2MP4_SHM_CAPTURE=0` | CPU backend on Linux x64: take frames from Electron's `paint` events instead of Chromium's shared memory (same bytes, slower; [how it works](cpu-backend.md#shared-memory-capture-linux-x64)) |
 | `SEEK2MP4_CPU_WEBGL=nvidia\|mesa\|gpu\|swiftshader` | CPU backend on Linux with an NVIDIA or Intel/AMD Mesa driver: WebGL on the GPU for every page, or never (`swiftshader`). Default: on an NVIDIA GPU for pages that use WebGL, once `setup` verified it; Mesa only with `mesa` or `gpu` |
@@ -131,7 +133,7 @@ The same options work from the CLI (`seek2mp4 render <entry> ...`) and from the 
 | `SEEK2MP4_NVOF_DIRECT_COMP=0` | Keep the intermediate `<video>` composite texture for `--nvof` |
 | `SEEK2MP4_DEV_LOCK=1` | Hold the per-engine device lock across OFA/NVENC calls (debugging) |
 | `SEEK2MP4_NATIVE_VIDEO=0\|1` | Native NVDEC decoding of pages that show one `<video>` and nothing else |
-| `SEEK2MP4_MUX=direct\|memory\|ffmpeg` | Muxer (default `direct`). On Linux, `ffmpeg` goes back to segment files joined by ffmpeg, which writes the video four times instead of once |
+| `SEEK2MP4_MUX=direct\|memory\|ffmpeg` | Muxer (default `direct`). On Linux and macOS, `ffmpeg` goes back to segment files joined by ffmpeg, which writes the video four times instead of once |
 | `SEEK2MP4_MUX_RAM_MB=512` | Memory for finished segments that wait for an earlier one, before they spill to disk |
 | `SEEK2MP4_CMAF_SEGMENT_SHM=0` | One shared-memory block per CMAF chunk instead of per segment |
 | `SEEK2MP4_ASYNC_PAINT=0\|1` | Asynchronous paint submission |
