@@ -170,12 +170,12 @@ export interface NvidiaWebglPlan {
   key: string;
   /** Environment for the Electron processes (library path and glvnd vendor file when missing). */
   env: Record<string, string>;
-  /** EGL vendor on Linux ('nvidia' or 'mesa'). */
-  vendor?: 'nvidia' | 'mesa';
+  /** EGL driver on Linux: a GPU driver ('nvidia' or 'mesa'), or Mesa's CPU rasterizer ('llvmpipe'). */
+  vendor?: 'nvidia' | 'mesa' | 'llvmpipe';
 }
 
 export interface LinuxGpuWebglPlan extends NvidiaWebglPlan {
-  vendor: 'nvidia' | 'mesa';
+  vendor: 'nvidia' | 'mesa' | 'llvmpipe';
 }
 
 /**
@@ -228,6 +228,24 @@ export function findNvidiaWebgl(env: NodeJS.ProcessEnv = process.env, platform: 
 export function findMesaWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LinuxGpuWebglPlan | null {
   if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader' || env.SEEK2MP4_CPU_WEBGL === 'nvidia') return null;
   if (!findVaapiDevice(env, platform)) return null;
+  return mesaEglPlan(env, 'mesa', env.SEEK2MP4_CPU_WEBGL === 'mesa');
+}
+
+/**
+ * Mesa's CPU rasterizer (llvmpipe) for WebGL on machines without a usable GPU, on request only
+ * (SEEK2MP4_CPU_WEBGL=llvmpipe). 1.3x to 2.2x faster than SwiftShader on WebGL pages (round 69), and it
+ * is forced even when Mesa has a GPU driver, so the bytes do not depend on the GPU. Null without
+ * libEGL_mesa.so.0.
+ */
+export function findLlvmpipeWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LinuxGpuWebglPlan | null {
+  if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL !== 'llvmpipe') return null;
+  const plan = mesaEglPlan(env, 'llvmpipe', true);
+  if (plan) Object.assign(plan.env, { LIBGL_ALWAYS_SOFTWARE: '1', GALLIUM_DRIVER: 'llvmpipe' });
+  return plan;
+}
+
+/** Mesa's EGL library and the environment that selects it; `forceMesa` also passes over other registered vendors. */
+function mesaEglPlan(env: NodeJS.ProcessEnv, vendor: 'mesa' | 'llvmpipe', forceMesa: boolean): LinuxGpuWebglPlan | null {
   const dirs = [...String(env.LD_LIBRARY_PATH || '').split(':').filter(Boolean), ...MESA_LIB_DIRS];
   const libDir = dirs.find((d) => fs.existsSync(path.join(d, MESA_EGL)));
   if (!libDir) return null;
@@ -235,11 +253,11 @@ export function findMesaWebgl(env: NodeJS.ProcessEnv = process.env, platform: No
   try {
     const real = fs.realpathSync(path.join(libDir, MESA_EGL));
     const st = fs.statSync(real);
-    key = JSON.stringify(['mesa', real, st.size, Math.floor(st.mtimeMs)]);
+    key = JSON.stringify([vendor, real, st.size, Math.floor(st.mtimeMs)]);
   } catch {
     return null;
   }
-  const out: Record<string, string> = { SEEK2MP4_CPU_WEBGL_VENDOR: 'mesa' };
+  const out: Record<string, string> = { SEEK2MP4_CPU_WEBGL_VENDOR: vendor };
   let registeredMesaFile: string | null = null;
   for (const d of GLVND_VENDOR_DIRS) {
     try {
@@ -253,7 +271,6 @@ export function findMesaWebgl(env: NodeJS.ProcessEnv = process.env, platform: No
       if (registeredMesaFile) break;
     } catch {}
   }
-  const forceMesa = env.SEEK2MP4_CPU_WEBGL === 'mesa';
   if (!env.__EGL_VENDOR_LIBRARY_FILENAMES) {
     if (forceMesa && registeredMesaFile) {
       out.__EGL_VENDOR_LIBRARY_FILENAMES = registeredMesaFile;
@@ -269,16 +286,18 @@ export function findMesaWebgl(env: NodeJS.ProcessEnv = process.env, platform: No
       }
     }
   }
-  return { libDir, key, env: out, vendor: 'mesa' };
+  return { libDir, key, env: out, vendor };
 }
 
 /**
- * The GPU driver for WebGL on the Linux CPU backend. NVIDIA is found by itself. Mesa only on request
- * (SEEK2MP4_CPU_WEBGL=mesa or gpu): it also answers for virtual GPUs (virgl, D3D12 on WSL2), and
- * nobody has shown yet that it gives the same bytes twice.
+ * The driver for WebGL on the Linux CPU backend, or null for SwiftShader. NVIDIA is found by itself.
+ * Mesa's GPU drivers only on request (SEEK2MP4_CPU_WEBGL=mesa or gpu): they also answer for virtual
+ * GPUs (virgl, D3D12 on WSL2), and nobody has shown yet that they give the same bytes twice. Mesa's
+ * CPU rasterizer also only on request (llvmpipe): its pixels differ slightly from SwiftShader's.
  */
 export function findLinuxGpuWebgl(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): LinuxGpuWebglPlan | null {
   if (platform !== 'linux' || env.SEEK2MP4_CPU_WEBGL === 'swiftshader') return null;
+  if (env.SEEK2MP4_CPU_WEBGL === 'llvmpipe') return findLlvmpipeWebgl(env, platform);
   if (env.SEEK2MP4_CPU_WEBGL === 'mesa') return findMesaWebgl(env, platform);
   if (env.SEEK2MP4_CPU_WEBGL === 'nvidia') return findNvidiaWebgl(env, platform);
   if (env.SEEK2MP4_CPU_WEBGL === 'gpu') return findNvidiaWebgl(env, platform) ?? findMesaWebgl(env, platform);

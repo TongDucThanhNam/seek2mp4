@@ -201,6 +201,28 @@ Each run takes about 5-10 minutes and ends with a JSON result between `BEGIN-RES
 
 Checks on another Linux machine: `node -v` must print 22.12 or newer, and `ffmpeg -hide_banner -encoders | grep nvenc` shows whether ffmpeg can reach NVENC at all.
 
+## WebGL on Mesa llvmpipe (no GPU)
+
+Without a GPU, WebGL runs on SwiftShader. Mesa's CPU rasterizer, llvmpipe, draws the same pages faster. It is opt-in, because its pixels differ slightly:
+
+```bash
+sudo apt-get install -y libegl-mesa0      # Debian/Ubuntu, if libEGL_mesa.so.0 is missing
+SEEK2MP4_CPU_WEBGL=llvmpipe seek2mp4 render page.html -o out.mp4 --width 1920 --height 1080 --fps 60 --duration 5
+```
+
+1 s of 1920x1080@60, one worker, x264, on a 4-vCPU Xeon 2.3 GHz VM without a GPU (median of 3 interleaved runs, [round 69](research/rounds/r69.md)):
+
+| Page | SwiftShader | llvmpipe | Lowest frame against SwiftShader |
+| --- | --- | --- | --- |
+| `bench/pages/webgl.html` | 16.3 s | 7.5 s (2.2x) | 46.1 dB |
+| three.js page | 7.4 s | 5.0 s (1.5x) | 48.7 dB |
+| PixiJS page | 6.4 s | 4.8 s (1.35x) | 47.4 dB |
+
+- Only pages that use WebGL get it (found as in the section above). Pages without WebGL stay on SwiftShader, where they are about 2x faster with the same bytes (`dom-motion` 2 s: 2.8 s against 5.1 s). A URL, or a warm renderer without an `entry`, cannot be looked into and always gets it.
+- The output repeats byte for byte across runs and worker counts, but it is not the same bytes as SwiftShader's, and another Mesa version can change it.
+- It is forced onto the CPU even on a machine with a GPU, so the GPU does not change the output.
+- `--stats` prints `Mesa llvmpipe WebGL`. If `libEGL_mesa.so.0` is missing, the render says so and uses SwiftShader.
+
 ## Linux zero-copy on Intel Arc (opt-in)
 
 `SEEK2MP4_ARC=1` renders without reading frames back to the CPU: Chromium composites with Vulkan and paints into a dma-buf, and a small helper process encodes that buffer with VA-API.
@@ -269,7 +291,7 @@ Output with `libx264` is byte-identical across runs and across worker counts on 
 | `SEEK2MP4_SHM_CAPTURE=0` | Linux x64: capture through Electron's `paint` events instead of [shared memory](#shared-memory-capture-linux-x64) (same bytes, slower) |
 | `SEEK2MP4_MAC_GPU=0` | macOS: composite on the CPU instead of Metal ([GPU capture](#macos-on-apple-silicon-gpu-capture)) |
 | `SEEK2MP4_MAC_PIPE=0` | macOS: feed ffmpeg through Node's stdin stream instead of a pipe |
-| `SEEK2MP4_CPU_WEBGL=nvidia\|mesa\|gpu\|swiftshader` | Linux with an NVIDIA or Mesa driver: run WebGL on the GPU for every page, or never ([GPU WebGL on Linux](#gpu-webgl-on-linux-nvidia-and-intelamd-mesa)) |
+| `SEEK2MP4_CPU_WEBGL=nvidia\|mesa\|gpu\|llvmpipe\|swiftshader` | Linux: run WebGL on an NVIDIA or Mesa GPU driver for every page ([GPU WebGL on Linux](#gpu-webgl-on-linux-nvidia-and-intelamd-mesa)), on Mesa's CPU rasterizer for pages that use it ([llvmpipe](#webgl-on-mesa-llvmpipe-no-gpu)), or never on another driver |
 | `SEEK2MP4_VAAPI_DEVICE=<path>` | Linux VA-API render node override (default: `/dev/dri/renderD128`) |
 | `SEEK2MP4_ARC=1` | Linux x64: hand Chromium's frames to the VA-API encoder without reading them back to the CPU ([zero-copy on Intel Arc](#linux-zero-copy-on-intel-arc-opt-in)) |
 
@@ -324,6 +346,7 @@ On Linux x64 seek2mp4 skips all of that. During a segment it stops Electron's pa
 - **When that is not enough, `paint` takes over by itself**, before the frame in question and without losing one:
   - something may be drawn above the marker: a modal dialog, a popover, fullscreen, a view transition, an element added after it;
   - something draws without the page's main frames: `<video>`, an `OffscreenCanvas` in a worker, an iframe, or an animated image (GIF, and animated WebP, APNG or AVIF, told apart by the first bytes of the file). Animated images keep the worker on `paint` for the rest of the render.
+- **Never with WebGL on another driver** (NVIDIA, Mesa or llvmpipe, `--use-angle=gl-egl`). Electron goes on sending `paint` there after `stopPainting()`, and when such an event delivered a frame first, the page waited 3 s for a frame that had already been taken.
 
 The output is byte-identical to capture through `paint`; pages that go back to `paint` render at the speed of 0.2.9's capture. `--stats` prints `Capture: shared memory for N of N segments`; `SEEK2MP4_SHM_CAPTURE=0` turns it off. On its own it makes `dom-motion` 1.2x faster without blur (6 s: 4.84 s to 4.06 s) and 1.4x faster with 8 subframes (2 s: 7.90 s to 5.69 s); the rest of the gain over 0.2.9 comes from the x264 settings and the segment length.
 
