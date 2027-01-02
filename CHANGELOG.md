@@ -14,6 +14,7 @@ A security release: releases wait for human 2FA approval on npm, a page from the
 - **Damaged MP4 and M4A files** with impossible sample counts end with a clear error instead of using up the memory.
 - **The daemon and worker pool** drop connections that send without end or never say who they are, and use constant-time token comparison (`crypto.timingSafeEqual`). On Linux and macOS, the default Chromium cache folder and each `set-N` subfolder are tightened to `0700`; a folder set through `SEEK2MP4_CACHE_DIR` keeps its permissions (refused only if owned by neither you nor root, or world-writable without the sticky bit, with a warning).
 - **Linux: the EGL vendor file** goes into a new folder for each process that only you can open, removed at exit.
+- **Linux: WebGL pages render when `DISPLAY` names an X server that is gone** (#36, by @SagLe26), for example after a closed SSH session. They used to stop with "WebGL2 unavailable" on the CPU backend.
 - **Warnings** show what a page wrote without control characters.
 - **Windows:** `taskkill`, `tasklist`, `reg` and the GPU driver's DLLs are taken from the system folder only.
 - `setup` on Linux suggests the Node.js snap, no longer a script that is downloaded and run as root.
