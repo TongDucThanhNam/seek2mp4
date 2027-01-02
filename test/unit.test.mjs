@@ -2937,6 +2937,58 @@ describe('files a local page may read (electron/page-files.cjs)', () => {
     assert.equal(mayRead(policy, path.join(tmp, 'beside.txt')), true);
     assert.equal(mayRead(policy, path.join(t, 'secret.txt')), false);
   });
+  it('on Windows keeps a mapped drive letter when native realpath returns a UNC path', { skip: process.platform !== 'win32' }, () => {
+    const script = `
+      const assert = require('node:assert/strict');
+      const fs = require('node:fs');
+      const os = require('node:os');
+      const path = require('node:path');
+      const { pathToFileURL } = require('node:url');
+      const t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 's2m-mapdrv-')));
+      const proj = path.join(t, 'proj');
+      fs.mkdirSync(proj);
+      const entry = path.join(proj, 'index.html');
+      const asset = path.join(proj, 'a.png');
+      const outside = path.join(t, 'outside.txt');
+      const shareLink = path.join(proj, 'share-link');
+      fs.writeFileSync(path.join(proj, 'package.json'), '{}');
+      fs.writeFileSync(entry, '');
+      fs.writeFileSync(asset, '');
+      fs.writeFileSync(outside, '');
+      const origNative = fs.realpathSync.native;
+      const origLstat = fs.lstatSync;
+      const origReadlink = fs.readlinkSync;
+      const isUnder = (p, base) => p.toLowerCase() === base.toLowerCase() || p.toLowerCase().startsWith((base + path.sep).toLowerCase());
+      fs.realpathSync.native = (p) => {
+        const r = origNative(p);
+        return isUnder(r, t) ? '\\\\\\\\server\\\\share' + r.slice(t.length) : r;
+      };
+      fs.lstatSync = (p, opts) => {
+        if (path.resolve(String(p)).toLowerCase() === shareLink.toLowerCase()) {
+          return { isSymbolicLink: () => true, isDirectory: () => true };
+        }
+        return origLstat(p, opts);
+      };
+      fs.readlinkSync = (p, opts) => {
+        if (path.resolve(String(p)).toLowerCase() === shareLink.toLowerCase()) return '\\\\\\\\server\\\\share\\\\other';
+        return origReadlink(p, opts);
+      };
+      try {
+        const pf = require(process.argv[1]);
+        const policy = pf.pageFiles(pathToFileURL(entry).href, { strict: true });
+        assert.equal(pf.mayRead(policy, asset), true, 'asset on mapped drive is readable');
+        assert.equal(pf.mayRead(policy, outside), false, 'file outside project on mapped drive is refused');
+        assert.equal(pf.mayRead(policy, path.join(proj, 'missing.png')), true, 'non-existent file inside project is readable');
+        assert.equal(pf.mayRead(policy, path.join(t, 'missing-outside.txt')), false, 'non-existent file outside project is refused');
+        assert.equal(pf.mayRead(policy, shareLink), false, 'link to a share is refused');
+        assert.equal(pf.mayRead(policy, path.join(shareLink, 'missing.txt')), false, 'non-existent file behind link to a share is refused');
+      } finally {
+        fs.rmSync(t, { recursive: true, force: true });
+      }
+    `;
+    const run = spawnSync(process.execPath, ['-e', script, path.join(root, 'electron', 'page-files.cjs')], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr || run.stdout);
+  });
   // Kept last: a strict page makes the rules of this process stricter for requests that name no page.
   it('refuses a network share and a file: URL it cannot check, with strict or without, and holds a probed page to its project', () => {
     const { webContentsMayRead, filePathOf, setProbePageFiles, forgetPageFiles, isNetworkFile, linksToNetwork } = createRequire(import.meta.url)('../electron/page-files.cjs');

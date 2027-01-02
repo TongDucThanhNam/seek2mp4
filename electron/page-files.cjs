@@ -24,11 +24,23 @@ const { fileURLToPath } = require('url');
 const PROJECT_MARKERS = ['package.json', 'hyperframes.json'];
 const MAX_LEVELS = 12;
 
+// A network share: \\\\server\\share, //server/share, \\\\?\\UNC\\... and the sentinels above. On Windows, opening one can
+// send the user's Windows login (an NTLM hash) to that computer, so seek2mp4 loads none, with or without --strict-files.
+const isNetworkPath = (p) => /^[\\/]{2}/.test(String(p || '')) || /^(?:\\\\|\/\/)[?.][\\/]UNC[\\/]/i.test(String(p || ''));
+const DRIVE_PATH = /^[A-Za-z]:[\\/]/;
 const realpathNative = fs.realpathSync.native || fs.realpathSync;
+// On Windows, native realpath turns a mapped drive (Z:\x) into \\server\share\x; the JS walk keeps the drive letter.
+const realpathOne = (p) => {
+  const r = realpathNative(p);
+  if (process.platform === 'win32' && DRIVE_PATH.test(p) && isNetworkPath(r)) {
+    try { return fs.realpathSync(p); } catch {}
+  }
+  return r;
+};
 // Resolves symbolic links even when the leaf does not exist yet (by resolving the nearest existing parent).
 const real = (p) => {
   const abs = path.resolve(p);
-  try { return realpathNative(abs); } catch {}
+  try { return realpathOne(abs); } catch {}
   const tail = [];
   let cur = abs;
   for (let i = 0; i < 64; i++) {
@@ -36,7 +48,7 @@ const real = (p) => {
     if (parent === cur) return abs;
     tail.unshift(path.basename(cur));
     cur = parent;
-    try { return path.join(realpathNative(cur), ...tail); } catch {}
+    try { return path.join(realpathOne(cur), ...tail); } catch {}
   }
   return abs;
 };
@@ -132,9 +144,6 @@ function filePathOf(url) {
   try { return fileURLToPath(u.href.split(/[?#]/)[0]); } catch { return UNREADABLE; }
 }
 
-// A network share: \\\\server\\share, //server/share, \\\\?\\UNC\\... and the sentinels above. On Windows, opening one can
-// send the user's Windows login (an NTLM hash) to that computer, so seek2mp4 loads none, with or without --strict-files.
-const isNetworkPath = (p) => /^[\\/]{2}/.test(String(p || '')) || /^(?:\\\\|\/\/)[?.][\\/]UNC[\\/]/i.test(String(p || ''));
 const NETWORK_TARGET = /^(?:[\\/]{2}|\\\?\?\\UNC\\|UNC\\)/i;
 /**
  * Windows: whether a local path reaches a network share through a symbolic link or junction on the way
