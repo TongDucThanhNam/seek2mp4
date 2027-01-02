@@ -190,6 +190,13 @@ Run `npx -y seek2mp4 bench` to measure your own machine. Raw numbers, machines a
 ## FAQ
 
 <details>
+<summary><strong>Can it replace Playwright for recording a live app?</strong></summary>
+
+No. seek2mp4 renders pages whose picture depends only on time. It runs timers on a virtual clock, starts each render with a fresh profile (no cookies or signed-in session), supports only a single initial `--click` at time 0, and loads the page once per parallel worker (and again when a page cannot rewind). To record a live, signed-in or interactive app session, use Playwright's `recordVideo` or `page.screencast`. To turn an animation or composition into a video, use seek2mp4.
+
+</details>
+
+<details>
 <summary><strong>Why not just take screenshots with Playwright or Puppeteer?</strong></summary>
 
 That works, and it is the baseline in the chart above. It is slower because every frame is encoded as an image, copied out of the browser and decoded again by ffmpeg: on an RTX 5060, `page.screenshot()` costs 43 ms as JPEG and 202 ms as PNG, against 7.5–11 ms for the seek itself. It is also easy to get wrong: a page that animates with `requestAnimationFrame` keeps running on the wall clock between screenshots, so frames are skipped or repeated. seek2mp4 controls the page's clock.
