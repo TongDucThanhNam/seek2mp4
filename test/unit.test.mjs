@@ -836,8 +836,12 @@ describe('GPU probe on machines with two GPUs (issue #4)', () => {
       fs.writeFileSync(electron, `#!/bin/sh\necho '__SEEK2MP4_EVENT__ {"adapterVendorId":${0x10de},"nvencAvailable":true,"nvencEngines":1}'\n`, { mode: 0o755 });
       const script = path.join(tmp, 'plan.mjs');
       fs.writeFileSync(script, `
-        import { createRequire } from 'node:module';
-        createRequire(import.meta.url).cache[${JSON.stringify(path.join(root, 'native', 'seek2mp4_gpu.node'))}] = { loaded: true, exports: {
+        import Module, { createRequire } from 'node:module';
+        const addonFile = ${JSON.stringify(path.join(root, 'native', 'seek2mp4_gpu.node'))};
+        // The addon is not committed and is not built on Linux or macOS: resolve its path anyway, so the stand-in below is used.
+        const resolve = Module._resolveFilename;
+        Module._resolveFilename = function (request, ...rest) { return request === addonFile ? addonFile : resolve.call(this, request, ...rest); };
+        createRequire(import.meta.url).cache[addonFile] = { loaded: true, exports: {
           getGpuFingerprint: () => ${JSON.stringify([nvidia, intel, rest].join('\n'))},
           getGpuCapabilities: () => ({ adapterVendorId: 0x8086, nvencAvailable: false, mfEncoder: 'Intel(R) Quick Sync Video H.264 Encoder MFT' })
         } };

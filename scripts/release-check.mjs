@@ -13,6 +13,7 @@
 //
 // verify fails (exit 1) on the first problem; every check prints one line.
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -148,6 +149,22 @@ function packTarball(dest) {
   return { file: path.join(dest, info.filename), info };
 }
 
+// native/seek2mp4_gpu.node is not committed: the release workflow builds it on a Windows runner
+// (build-windows-native.yml) and puts it here before this check. A release without it would lose the
+// Windows GPU path, so it has to be there and has to be an x64 Windows DLL.
+function checkNativeAddon() {
+  const file = path.join(ROOT, 'native', 'seek2mp4_gpu.node');
+  if (!fs.existsSync(file)) {
+    fail('native/seek2mp4_gpu.node is missing. In the release workflow the windows-native job builds it; locally, build it on Windows with npm run build:native');
+  }
+  const buf = fs.readFileSync(file);
+  const pe = buf.length > 0x40 ? buf.readUInt32LE(0x3c) : 0;
+  if (buf.toString('latin1', 0, 2) !== 'MZ' || pe + 6 > buf.length || buf.toString('latin1', pe, pe + 4) !== 'PE\0\0' || buf.readUInt16LE(pe + 4) !== 0x8664) {
+    fail('native/seek2mp4_gpu.node is not an x64 Windows DLL');
+  }
+  log(true, `native/seek2mp4_gpu.node: x64 DLL, ${(buf.length / 1024).toFixed(0)} KB, sha256 ${crypto.createHash('sha256').update(buf).digest('hex')}`);
+}
+
 function checkContents(info) {
   const files = info.files.map((f) => f.path.replace(/\\/g, '/'));
   const missing = REQUIRED_FILES.filter((f) => !files.includes(f));
@@ -208,6 +225,7 @@ function smoke(tarball) {
 
 function verify(args) {
   checkMetadata();
+  checkNativeAddon();
   const b = run(NPM, ['run', 'build'], { cwd: ROOT });
   if (b.status !== 0) fail(`build failed: ${b.stdout}${b.stderr}`);
   log(true, 'build');

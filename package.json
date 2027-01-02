@@ -53,7 +53,7 @@
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "tsc",
-    "prepare": "npm run build",
+    "prepare": "npm run build && node scripts/build-native.mjs --if-missing",
     "test": "npm run build && node scripts/test.mjs",
     "bench": "npm run build && node scripts/bench.mjs",
     "prepublishOnly": "npm run clean && npm run build",

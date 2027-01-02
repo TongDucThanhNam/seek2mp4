@@ -19,6 +19,8 @@ Releases are automatic. A push to `main` whose `package.json` version is not on 
    node scripts/release-check.mjs verify
    ```
 
+   `verify` needs `native/seek2mp4_gpu.node`, which is not committed: build it first with `npm run build:native` on Windows, or skip this check on other systems. The release workflow builds it itself.
+
 4. Merge to `main`. The [Release workflow](../.github/workflows/release.yml) does the rest.
 
 A version with a pre-release suffix (`0.3.0-beta.1`) is published under the npm dist-tag `next` and marked as a pre-release on GitHub, so `npx seek2mp4` keeps installing the latest stable version.
@@ -30,7 +32,8 @@ A version with a pre-release suffix (`0.3.0-beta.1`) is published under the npm 
 | `plan` | `release-check.mjs plan`: reads the registry and the tags on origin | The version is already on npm (nothing to publish); or tag `v<version>` exists on another commit |
 | `test` | The CI workflow: Ubuntu 24.04, Node 22.12.0 (the `engines` minimum) and current 22, ffmpeg from apt, `setup`, the whole test suite in three parts. The push itself does not start CI a second time | Any test fails. Windows GPU tests skip on Linux with a reason |
 | `test-macos` | The macOS workflow: the whole suite on Apple Silicon. Passes at once when this code has passed there already, that is when only documentation, workflows and the version number have changed since | Any test fails, or GitHub has no Mac free. In that case the **macOS retry** workflow starts the job again up to three times; after that, use **Re-run failed jobs** |
-| `publish` | `release-check.mjs verify`, then `npm publish --provenance` | Version, lockfile or CHANGELOG disagree; `package.json` has an `os`/`cpu` restriction; the tarball misses a runtime file or ships `src/`, `test/`, `docs/` or secret-shaped files; the tarball, installed into an empty project, fails `--version`, `setup --json` or a 1 s render (checked with ffprobe: h264, 540x960, 30 frames) |
+| `windows-native` | `build-windows-native.yml`: builds `native/seek2mp4_gpu.node` from `native/seek2mp4_gpu.cpp` with MSVC on a GitHub Windows runner, checks that it loads in Node and exports every function the source declares, and keeps it as an artifact | MSVC or fxc is missing, or the build or the check fails. The runner has no GPU, so the GPU path itself is only tested by `npm test` on a Windows machine |
+| `publish` | Takes the addon from `windows-native` and checks its SHA-256, then `release-check.mjs verify`, then `npm publish --provenance` | The addon is missing, is not an x64 Windows DLL or is not the file `windows-native` built; version, lockfile or CHANGELOG disagree; `package.json` has an `os`/`cpu` restriction; the tarball misses a runtime file or ships `src/`, `test/`, `docs/` or secret-shaped files; the tarball, installed into an empty project, fails `--version`, `setup --json` or a 1 s render (checked with ffprobe: h264, 540x960, 30 frames) |
 | `github-release` | Creates tag `v<version>` on the published commit and the GitHub release from the CHANGELOG section | — |
 
 Each run decides publishing and tagging separately. If a run publishes but fails before tagging, the next run (push or **Run workflow**) sees the version on npm without a tag and tags the commit npm recorded as `gitHead`.
