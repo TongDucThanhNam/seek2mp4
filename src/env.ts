@@ -353,6 +353,14 @@ export function electronLaunchArgs(
   return ['--no-sandbox', '--ozone-platform=headless'];
 }
 
+/**
+ * SwiftShader needs no display, but it has no WebGL while DISPLAY names an X server that is gone. Chromium
+ * reads DISPLAY before worker.cjs runs, so it is cleared here.
+ */
+export function swiftShaderEnv(chromiumArgs: string[] = [], platform: NodeJS.Platform = process.platform): Record<string, string> {
+  return platform === 'linux' && chromiumArgs.includes('--use-angle=swiftshader-webgl') ? { DISPLAY: '' } : {};
+}
+
 export function electronSpawnEnv(
   extra?: Record<string, string>,
   baseEnv: NodeJS.ProcessEnv = process.env

@@ -21,6 +21,7 @@ import {
   resolveElectronBinary,
   resolveFfmpeg,
   spawnGroupOptions,
+  swiftShaderEnv,
   waitProcessGroupsExit
 } from './env.js';
 import { directAmfStartFailed, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, mediaFoundationStartFailed, nativeAmfEncoder, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
@@ -132,20 +133,21 @@ function probeGpu(electronBin: string, backend = resolveBackend(), override?: { 
   const cfgPath = path.join(tmpDir, 'probe.json');
   const userDataDir = path.join(tmpDir, 'ud');
   fs.mkdirSync(userDataDir, { recursive: true });
+  const chromiumArgs = override?.args ?? (backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS);
   fs.writeFileSync(cfgPath, JSON.stringify({
     probeEnvOnly: true,
     backend,
     W: 16,
     H: 16,
     sub: 1,
-    chromiumArgs: override?.args ?? (backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS),
+    chromiumArgs,
     userDataDir,
     parentPid: process.pid
   }));
 
   return new Promise<string>((resolve, reject) => {
     const proc = spawn(electronBin, [...electronLaunchArgs(backend), path.join(electronDir(), 'worker.cjs')], {
-      env: electronSpawnEnv({ ...(override?.env || {}), SEEK2MP4_CFG: cfgPath }),
+      env: electronSpawnEnv({ ...swiftShaderEnv(chromiumArgs), ...(override?.env || {}), SEEK2MP4_CFG: cfgPath }),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       ...spawnGroupOptions()

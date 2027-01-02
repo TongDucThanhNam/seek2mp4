@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { acquireCacheSet, type CacheLease, HTTP_CACHE_MAX_BYTES, linkProfileCaches, resolveCacheRoot } from './cache.js';
-import { electronDir, electronLaunchArgs, electronSpawnEnv, killProcessTree, resolveBackend, spawnGroupOptions, virtualTimeSteps, waitProcessGroupsExit, type Backend } from './env.js';
+import { electronDir, electronLaunchArgs, electronSpawnEnv, killProcessTree, resolveBackend, spawnGroupOptions, swiftShaderEnv, virtualTimeSteps, waitProcessGroupsExit, type Backend } from './env.js';
 import { defaultQpFor } from './qp.js';
 import type { AvccSegment } from './mp4-muxer.js';
 
@@ -2134,7 +2134,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     const cfgPath = path.join(tmpDir, 'cfg-host.json');
     fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, 0, workerIds)));
     const proc = spawn(opts.electronBin, launchArgs, {
-      env: electronSpawnEnv({ ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath }),
+      env: electronSpawnEnv({ ...swiftShaderEnv(opts.chromiumArgs), ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath }),
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
       ...spawnGroupOptions()
@@ -2166,7 +2166,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       fs.writeFileSync(cfgPath, JSON.stringify(buildCfg(userDataDir, profile, id, [id])));
       const spawnMs = performance.now();
       const proc = spawn(opts.electronBin, launchArgs, {
-        env: electronSpawnEnv({ ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath }),
+        env: electronSpawnEnv({ ...swiftShaderEnv(opts.chromiumArgs), ...(opts.childEnv || {}), SEEK2MP4_CFG: cfgPath }),
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         ...spawnGroupOptions()
