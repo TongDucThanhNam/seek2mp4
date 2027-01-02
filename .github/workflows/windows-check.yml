@@ -1,0 +1,99 @@
+name: Windows check (temporary, branch claude/win-check-0.2.13 only)
+
+# A one-off run of the tests of PR #33 on GitHub's Windows machines, which have no real GPU.
+# It runs only on pushes to this branch, reads the repository and nothing else, and publishes nothing.
+on:
+  push:
+    branches: [claude/win-check-0.2.13]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-check
+  cancel-in-progress: true
+
+jobs:
+  load-timeout:
+    name: The --load-timeout test, three versions in turn on one machine, with and without the HTTP cache
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      SEEK2MP4_BACKEND: cpu
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: d6fc16f9b66760882a9ba94c9644a9f17b4adb3e
+          path: v0212
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: e3411abd23b3141c086468e4625c68fe3e741579
+          path: pr33
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: fixed
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+      - name: ffmpeg
+        run: choco install ffmpeg -y --no-progress
+      - name: Build the three
+        shell: pwsh
+        run: |
+          foreach ($d in 'v0212', 'pr33', 'fixed') {
+            Push-Location $d
+            npm ci; if ($LASTEXITCODE -ne 0) { exit 1 }
+            npm run build; if ($LASTEXITCODE -ne 0) { exit 1 }
+            node dist/cli.js setup
+            node bench/ai-pages/setup.mjs
+            Pop-Location
+          }
+      - name: In turn
+        shell: pwsh
+        run: |
+          $variants = @(@('v0212', ''), @('pr33', ''), @('fixed', ''))
+          $tally = @{}
+          foreach ($round in 1..8) {
+            foreach ($v in $variants) {
+              $name = if ($v[1]) { "$($v[0]) cache=off" } else { $v[0] }
+              if ($v[1]) { $env:SEEK2MP4_CACHE_DIR = 'off' } else { Remove-Item Env:SEEK2MP4_CACHE_DIR -ErrorAction SilentlyContinue }
+              Push-Location $v[0]
+              node --test --test-name-pattern="Proposal 3: --load-timeout" test/render.test.mjs *> "$env:RUNNER_TEMP\rep.log"
+              $code = $LASTEXITCODE
+              Pop-Location
+              $cache = (Select-String -Path "$env:RUNNER_TEMP\rep.log" -Pattern 'Unable to create cache' | Measure-Object).Count
+              $err = (Select-String -Path "$env:RUNNER_TEMP\rep.log" -Pattern "ERR_FAILED" | Select-Object -First 1)
+              if (-not $tally.ContainsKey($name)) { $tally[$name] = 0 }
+              if ($code -ne 0) { $tally[$name]++ }
+              Write-Host "ROUND $round $name exit $code cache-errors $cache $(if ($err) { $err.Line.Trim().Substring(0, [Math]::Min(120, $err.Line.Trim().Length)) })"
+            }
+          }
+          foreach ($k in $tally.Keys) { Write-Host "FAILS $k $($tally[$k]) of 8" }
+
+  test:
+    name: Windows tests with the fixes, part ${{ matrix.part }} of 3
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
+      - name: ffmpeg
+        run: choco install ffmpeg -y --no-progress
+      - run: npm ci
+      - run: npm run build
+      - name: seek2mp4 setup (CPU backend)
+        shell: pwsh
+        run: |
+          "SEEK2MP4_BACKEND=cpu" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $env:SEEK2MP4_BACKEND = 'cpu'
+          node dist/cli.js setup
+      - name: Pinned libraries of the bench/ai-pages corpus
+        run: node bench/ai-pages/setup.mjs
+      - name: Tests
+        run: node scripts/test.mjs --shard=${{ matrix.part }}/3
