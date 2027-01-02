@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from './parts.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
+import { acquireCacheSet, cacheRootProblem, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
@@ -390,23 +390,77 @@ describe('persistent Chromium cache sets', () => {
     }
   });
 
-  it('tightens pre-existing cache directories to 0700 and refuses a symlink root on POSIX', { skip: process.platform === 'win32' }, () => {
+  it('judges POSIX cache root ownership and mode safely', () => {
+    assert.equal(cacheRootProblem(0o700, 1000, 1000), null, 'own private dir');
+    assert.equal(cacheRootProblem(0o755, 1000, 1000), null, 'own dir');
+    assert.equal(cacheRootProblem(0o775, 1000, 1000), null, 'group-writable dir (umask 002)');
+    assert.equal(cacheRootProblem(0o755, 0, 1000), null, 'root-owned dir');
+    assert.equal(cacheRootProblem(0o1777, 0, 1000), null, 'root-owned sticky world-writable dir');
+    assert.equal(cacheRootProblem(0o1777, 1000, 1000), null, 'own sticky world-writable dir');
+    assert.match(cacheRootProblem(0o755, 1001, 1000), /1001/, 'other user rejected');
+    assert.match(cacheRootProblem(0o777, 1000, 1000), /sticky/, 'world-writable without sticky rejected');
+    assert.match(cacheRootProblem(0o777, 0, 1000), /sticky/, 'root-owned world-writable without sticky rejected');
+  });
+
+  it('keeps chosen root permissions, tightens default root and set-N to 0700, follows symlinked root, and skips symlinked set-N on POSIX', { skip: process.platform === 'win32' }, () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-cache-perm-'));
     try {
-      const existing = path.join(base, 'existing');
-      fs.mkdirSync(existing, { mode: 0o755 });
-      fs.chmodSync(existing, 0o755);
-      const lease = acquireCacheSet(existing);
-      assert.ok(lease);
-      assert.equal(fs.statSync(existing).mode & 0o777, 0o700, 'tightened pre-existing directory to 0700');
-      lease.release();
+      const chosen = path.join(base, 'chosen');
+      fs.mkdirSync(chosen, { mode: 0o755 });
+      fs.chmodSync(chosen, 0o755);
+      const chosenLease = acquireCacheSet(chosen);
+      assert.ok(chosenLease);
+      assert.equal(path.basename(chosenLease.dir), 'set-0');
+      assert.equal(fs.statSync(chosen).mode & 0o777, 0o755, 'chosen root keeps 0755');
+      assert.equal(fs.statSync(chosenLease.dir).mode & 0o777, 0o700, 'set-0 is tightened to 0700');
+      chosenLease.release();
+
+      const def = path.join(base, 'default');
+      fs.mkdirSync(def, { mode: 0o755 });
+      fs.chmodSync(def, 0o755);
+      const defLease = acquireCacheSet(def, { isDefault: true });
+      assert.ok(defLease);
+      assert.equal(fs.statSync(def).mode & 0o777, 0o700, 'default root becomes 0700');
+      defLease.release();
 
       const target = path.join(base, 'target');
       fs.mkdirSync(target, { mode: 0o755 });
+      fs.chmodSync(target, 0o755);
       const sym = path.join(base, 'symlink-root');
       fs.symlinkSync(target, sym);
-      assert.equal(acquireCacheSet(sym), null, 'refuses symlink cache root');
-      assert.equal(fs.statSync(target).mode & 0o777, 0o755, 'did not chmod symlink target');
+      const symLease = acquireCacheSet(sym);
+      assert.ok(symLease, 'symlinked root works');
+      assert.equal(fs.statSync(target).mode & 0o777, 0o755, 'symlink target keeps its mode');
+      assert.equal(fs.statSync(symLease.dir).mode & 0o777, 0o700, 'set-0 under symlinked root is 0700');
+      symLease.release();
+
+      const setTarget = path.join(base, 'set-target');
+      fs.mkdirSync(setTarget, { mode: 0o755 });
+      fs.chmodSync(setTarget, 0o755);
+      const skipRoot = path.join(base, 'skip-set');
+      fs.mkdirSync(skipRoot, { mode: 0o755 });
+      fs.symlinkSync(setTarget, path.join(skipRoot, 'set-0'));
+      const skipLease = acquireCacheSet(skipRoot);
+      assert.ok(skipLease);
+      assert.equal(path.basename(skipLease.dir), 'set-1', 'symlinked set-0 is skipped');
+      assert.equal(fs.statSync(setTarget).mode & 0o777, 0o755, 'symlinked set-0 target untouched');
+      assert.equal(fs.statSync(skipLease.dir).mode & 0o777, 0o700, 'set-1 is 0700');
+      skipLease.release();
+
+      const bad = path.join(base, 'world-writable');
+      fs.mkdirSync(bad, { mode: 0o777 });
+      fs.chmodSync(bad, 0o777);
+      const warns = [];
+      const origWrite = process.stderr.write.bind(process.stderr);
+      process.stderr.write = (chunk) => { warns.push(String(chunk)); return true; };
+      try {
+        assert.equal(acquireCacheSet(bad), null, 'world-writable root without sticky is refused');
+        assert.equal(acquireCacheSet(bad), null);
+      } finally {
+        process.stderr.write = origWrite;
+      }
+      assert.equal(warns.length, 1, 'warns once per refused root');
+      assert.ok(warns[0].includes(bad) && warns[0].includes('sticky') && warns[0].includes('SEEK2MP4_CACHE_DIR'));
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }

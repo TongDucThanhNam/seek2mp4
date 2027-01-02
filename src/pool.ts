@@ -952,9 +952,10 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   });
 
   const cacheRoot = resolveCacheRoot();
+  const cacheIsDefault = !String(process.env.SEEK2MP4_CACHE_DIR ?? '').trim();
   const prepareProfile = (userDataDir: string, slotIds: number[]) => {
     fs.mkdirSync(userDataDir, { recursive: true });
-    let lease: CacheLease | null = cacheRoot ? acquireCacheSet(cacheRoot) : null;
+    let lease: CacheLease | null = cacheRoot ? acquireCacheSet(cacheRoot, { isDefault: cacheIsDefault }) : null;
     if (lease && !linkProfileCaches(userDataDir, lease.dir, slotIds)) {
       lease.release();
       lease = null;
