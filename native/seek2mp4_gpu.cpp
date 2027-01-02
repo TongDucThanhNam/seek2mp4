@@ -36,6 +36,7 @@
 #include <codecapi.h>
 #include <strmif.h>
 #include <propvarutil.h>
+#include <shlobj.h>
 #include "nvenc_min.h"
 #include "nvof_min.h"
 #include "amf_min.h"
@@ -50,6 +51,7 @@
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
 #ifndef USE_PRECOMPILED_DXBC
 #pragma comment(lib, "d3dcompiler.lib")
 #endif
@@ -1816,6 +1818,26 @@ struct GpuCaps {
   bool amfAvailable = false; // direct amfrt64.dll encoder available on an AMD render adapter
 };
 
+// The driver's DLLs live in System32. By name alone, Windows would go on to the current folder and PATH when
+// one is missing (nvml.dll on a computer without NVIDIA), and run a DLL that a download left there.
+static HMODULE load_system_dll(const wchar_t* name) {
+  return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+}
+
+// Older non-DCH NVIDIA drivers placed nvml.dll under %ProgramFiles%\NVIDIA Corporation\NVSMI\.
+// Never search the current folder or PATH: try System32 first, then that fixed Program Files path.
+static HMODULE load_nvml_dll() {
+  HMODULE h = load_system_dll(L"nvml.dll");
+  if (h) return h;
+  PWSTR pf = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &pf)) && pf) {
+    std::wstring full = std::wstring(pf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+    CoTaskMemFree(pf);
+    h = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
+  return h;
+}
+
 struct SharedGpu {
   std::mutex initMtx; // Protects shared adapter info and lazy NVENC/NVOF DLL loading across threads
   bool ready = false;
@@ -1839,7 +1861,7 @@ struct SharedGpu {
     std::lock_guard<std::mutex> lk(initMtx);
     if (amfChecked) return amfFactory != nullptr;
     amfChecked = true;
-    amfDll = LoadLibraryW(L"amfrt64.dll");
+    amfDll = load_system_dll(L"amfrt64.dll");
     if (!amfDll) return false;
     auto pInit = (AMFInit_Fn)GetProcAddress(amfDll, AMF_INIT_FUNCTION_NAME);
     if (!pInit) return false;
@@ -1872,7 +1894,7 @@ struct SharedGpu {
   bool ensureNvencApi() {
     std::lock_guard<std::mutex> lk(initMtx);
     if (nvApiLoaded) return true;
-    nvDll = LoadLibraryW(L"nvEncodeAPI64.dll");
+    nvDll = load_system_dll(L"nvEncodeAPI64.dll");
     if (!nvDll) return false;
     auto pCreate = (PFN_NvEncodeAPICreateInstance)GetProcAddress(nvDll, "NvEncodeAPICreateInstance");
     if (!pCreate) return false;
@@ -1887,7 +1909,7 @@ struct SharedGpu {
     std::lock_guard<std::mutex> lk(initMtx);
     if (nvofChecked) return nvofApiLoaded && nvofHwSupported;
     nvofChecked = true;
-    nvofDll = LoadLibraryW(L"nvofapi64.dll");
+    nvofDll = load_system_dll(L"nvofapi64.dll");
     if (!nvofDll) return false;
     auto pMaxVer = (PFN_NvOFGetMaxSupportedApiVersion)GetProcAddress(nvofDll, "NvOFGetMaxSupportedApiVersion");
     auto pCreate = (PFN_NvOFAPICreateInstanceD3D11)GetProcAddress(nvofDll, "NvOFAPICreateInstanceD3D11");
@@ -2113,7 +2135,7 @@ struct SharedGpu {
         caps.nvofApiVersion = vbuf;
       }
     }
-    HMODULE nvml = LoadLibraryW(L"nvml.dll");
+    HMODULE nvml = load_nvml_dll();
     if (nvml) {
       auto pInit = (PFN_nvmlInit_v2)GetProcAddress(nvml, "nvmlInit_v2");
       auto pShut = (PFN_nvmlShutdown)GetProcAddress(nvml, "nvmlShutdown");
@@ -3157,11 +3179,25 @@ struct Engine {
       UINT subIdx = 0;
       if (SUCCEEDED(dxgiBuf->GetResource(__uuidof(ID3D11Texture2D), (void**)&decTex)) && decTex) {
         dxgiBuf->GetSubresourceIndex(&subIdx);
-        D3D11_BOX box = { 0, 0, 0, (UINT)vidW, (UINT)vidH, 1 };
-        ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
+        // A clip can change its size on the way: never copy from outside either texture, and keep NV12 boxes even.
+        D3D11_TEXTURE2D_DESC decDesc = {}, dstDesc = {};
+        decTex->GetDesc(&decDesc);
+        vidTex->GetDesc(&dstDesc);
+        if (vidW > 0 && vidH > 0 && decDesc.Width > 0 && decDesc.Height > 0 && dstDesc.Width > 0 && dstDesc.Height > 0) {
+          UINT bw = std::min({ (UINT)vidW, decDesc.Width, dstDesc.Width });
+          UINT bh = std::min({ (UINT)vidH, decDesc.Height, dstDesc.Height });
+          if (decDesc.Format == DXGI_FORMAT_NV12 || dstDesc.Format == DXGI_FORMAT_NV12) {
+            bw &= ~1u;
+            bh &= ~1u;
+          }
+          if (bw > 0 && bh > 0) {
+            D3D11_BOX box = { 0, 0, 0, bw, bh, 1 };
+            ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
+            copied = true;
+            vidHardware = true;
+          }
+        }
         decTex->Release();
-        copied = true;
-        vidHardware = true;
       }
       dxgiBuf->Release();
     }

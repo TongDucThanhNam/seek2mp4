@@ -25,6 +25,7 @@ import {
   waitProcessGroupsExit
 } from './env.js';
 import { directAmfStartFailed, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, mediaFoundationStartFailed, nativeAmfEncoder, nativeMfEncoder, nativeVtStatus, probeAmf, probeNvenc, probeProresVideotoolbox, probeQsv, probeVaapi, type GpuCapabilities } from './index.js';
+import { windowsTool } from './env.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 const MIN_NODE = [22, 12] as const;
@@ -37,7 +38,7 @@ const MIN_NODE = [22, 12] as const;
 function windowsSessionId(): number | null {
   if (process.platform !== 'win32') return null;
   try {
-    const r = spawnSync('tasklist', ['/FI', `PID eq ${process.pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+    const r = spawnSync(windowsTool('tasklist'), ['/FI', `PID eq ${process.pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
     const fields = String(r.stdout || '').trim().split('","');
     const n = Number(String(fields[3] || '').replace(/"/g, ''));
     return Number.isInteger(n) ? n : null;
@@ -70,7 +71,7 @@ function installHint(tool: 'node' | 'ffmpeg'): { command: string; scope: string;
       : { command: 'brew install ffmpeg', scope: 'Installs ffmpeg with Homebrew', undo: 'brew uninstall ffmpeg' };
   }
   return tool === 'node'
-    ? { command: 'curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash - && sudo apt-get install -y nodejs', scope: 'Installs Node.js 22 system-wide from NodeSource (Debian/Ubuntu; use your distro\'s package manager elsewhere)' }
+    ? { command: 'sudo snap install node --classic --channel=22', scope: 'Installs Node.js 22 system-wide from the Node.js snap (Ubuntu; elsewhere take it from your distro\'s package manager or https://nodejs.org/en/download)', undo: 'sudo snap remove node' }
     : { command: 'sudo apt-get install -y ffmpeg', scope: 'Installs ffmpeg system-wide (Debian/Ubuntu; use your distro\'s package manager elsewhere)', undo: 'sudo apt-get remove -y ffmpeg' };
 }
 
@@ -401,7 +402,7 @@ function isNvidiaRenderer(renderer: string): boolean {
 
 // Windows per-app GPU preference ("Settings > System > Display > Graphics"), scoped to one exe.
 function readGpuPreference(exe: string): string | null {
-  const r = spawnSync('reg', ['query', GPU_PREF_KEY, '/v', exe], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  const r = spawnSync(windowsTool('reg'), ['query', GPU_PREF_KEY, '/v', exe], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
   if (r.status !== 0) return null;
   const line = (r.stdout || '').split(/\r?\n/).find((l) => /REG_SZ/.test(l));
   return line ? line.replace(/^.*REG_SZ\s+/, '').trim() : null;
@@ -416,7 +417,7 @@ export function applyGpuPreference(): string {
   const prev = readGpuPreference(exe);
   const parts = (prev || '').split(';').map((p) => p.trim()).filter((p) => p && !/^GpuPreference=/i.test(p));
   const value = [...parts, 'GpuPreference=2', ''].join(';');
-  const r = spawnSync('reg', ['add', GPU_PREF_KEY, '/v', exe, '/t', 'REG_SZ', '/d', value, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+  const r = spawnSync(windowsTool('reg'), ['add', GPU_PREF_KEY, '/v', exe, '/t', 'REG_SZ', '/d', value, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
   if (r.status !== 0) throw new Error(`Could not set the Windows GPU preference: ${(r.stderr || r.stdout || '').trim()}`);
   return exe;
 }
@@ -428,8 +429,8 @@ export function revertGpuPreference(): string {
   if (prev === null) return exe;
   const parts = prev.split(';').map((p) => p.trim()).filter((p) => p && !/^GpuPreference=/i.test(p));
   const r = parts.length === 0
-    ? spawnSync('reg', ['delete', GPU_PREF_KEY, '/v', exe, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
-    : spawnSync('reg', ['add', GPU_PREF_KEY, '/v', exe, '/t', 'REG_SZ', '/d', [...parts, ''].join(';'), '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
+    ? spawnSync(windowsTool('reg'), ['delete', GPU_PREF_KEY, '/v', exe, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 })
+    : spawnSync(windowsTool('reg'), ['add', GPU_PREF_KEY, '/v', exe, '/t', 'REG_SZ', '/d', [...parts, ''].join(';'), '/f'], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
   if (r.status !== 0) throw new Error(`Could not remove the Windows GPU preference: ${(r.stderr || r.stdout || '').trim()}`);
   return exe;
 }

@@ -13,3 +13,15 @@ updates:
       # Otherwise the next major would be proposed instead of the fixes for this one.
       - dependency-name: electron
         update-types: [version-update:semver-major]
+
+  # The workflows name each action by commit, because a tag can be moved to other code. This proposes the
+  # commit of a newer version, a week after it came out: a hijacked release is usually found within days.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']

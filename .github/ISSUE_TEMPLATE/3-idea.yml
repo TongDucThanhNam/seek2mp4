@@ -1,0 +1,25 @@
+name: Idea, proposal or question
+description: Something seek2mp4 could do, support for other hardware, a change to the docs, or a question.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like, and what for
+      description: For a question, ask it here. For a proposal, say which problem it solves.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Numbers, code or links
+      description: For speed or new hardware, the command, the machine and the time before and after. Link code to a branch or paste it here. Please do not attach programs or archives.
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before you send it
+      options:
+        - label: This is not a security problem. Those are reported privately (SECURITY.md).
+          required: true
+        - label: It holds no password, token or private file, and asks nobody to download and run a program.
+          required: true

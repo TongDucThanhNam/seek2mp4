@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { insideFolder, isNetworkFile } from './hyperframes-clips.js';
 
 const requireNode = createRequire(import.meta.url);
 
@@ -182,7 +183,7 @@ function mountScenes(root: Node, dir: string, entryName: string): Map<Node, Scen
     if (src) {
       const beside = path.posix.resolve('/', path.posix.dirname(parent?.path ?? entryName), src).slice(1);
       const found = (src.startsWith('../') ? [beside] : [src, beside])
-        .map((f) => path.posix.normalize(f.replace(/\\/g, '/')))
+        .map((f) => path.posix.resolve('/', f.replace(/\\/g, '/')).slice(1)) // never outside the project
         .find((f) => fs.existsSync(path.join(dir, f)));
       // The page reports a missing or circular scene; here it only has no sound.
       if (!found || chain.includes(found) || chain.length >= 20) return;
@@ -215,7 +216,7 @@ function mountScenes(root: Node, dir: string, entryName: string): Map<Node, Scen
 /** Every audible clip of the composition at htmlPath, in film time and cut to totalSec. */
 export function planHyperframesAudio(
   htmlPath: string, totalSec: number, probe: (file: string) => MediaInfo,
-  opts: { variables?: Record<string, unknown>; baseUrl?: string | null; media?: Record<string, string> } = {}
+  opts: { variables?: Record<string, unknown>; baseUrl?: string | null; media?: Record<string, string>; allowFile?: (file: string) => boolean } = {}
 ): AudioPlan {
   const dir = path.dirname(htmlPath);
   const entryName = path.basename(htmlPath);
@@ -243,16 +244,24 @@ export function planHyperframesAudio(
       try { url = new URL(src, opts.baseUrl ?? 'https://x/').href; } catch { /* not an address */ }
       file = url && opts.media ? opts.media[url] ?? null : url;
     }
-    else if (opts.baseUrl && src && !/^[a-z][a-z\d+.-]+:/i.test(src)) {
+    else if (opts.baseUrl && src && !/^[a-z][a-z\d+.-]+:/i.test(src) && !/^(?:[a-z]:|[\\/])/i.test(src)) {
       const copy = path.resolve(dir, src.split(/[?#]/)[0]); // hyperframes-project.ts copies what is heard
-      file = fs.existsSync(copy) ? copy : new URL(src, opts.baseUrl).href;
+      file = fs.existsSync(copy) && insideFolder(dir, copy) ? copy : new URL(src, opts.baseUrl).href;
+    }
+    else if (opts.baseUrl && /^\//.test(src)) {
+      // From the root of the page's server, as Chromium reads it.
+      try { file = new URL(src, opts.baseUrl).href; } catch { /* not an address */ }
     }
     else if (/^(?:data:|blob:)/i.test(src)) warnings.push(`"${src.slice(0, 80)}" is not a file and is left out of the audio mix.`);
+    // A page on a web server reaches no file on this computer, as in Chromium.
+    else if (opts.baseUrl && src) warnings.push('a page served over http(s) names a file on this computer as audio; it is left out of the audio mix.');
     else if (src) {
       let clean = src.replace(/^file:\/\/\/?(?=[a-z]:|\/)/i, '').split(/[?#]/)[0];
       try { clean = decodeURIComponent(clean); } catch { /* a literal % in a file name */ }
       file = path.resolve(dir, clean);
-      if (!fs.existsSync(file)) { warnings.push(`the audio file "${src}" was not found.`); file = null; }
+      if (isNetworkFile(file)) { warnings.push(`the audio file "${src}" is on a network share, which seek2mp4 does not open; copy it into the project on a local drive.`); file = null; }
+      else if (!fs.existsSync(file)) { warnings.push(`the audio file "${src}" was not found.`); file = null; }
+      else if (opts.allowFile && !opts.allowFile(file)) { warnings.push(`--strict-files: the audio file "${src}" is outside the page's project folder and is left out of the audio mix.`); file = null; }
     }
     files.set(el, file);
     return file;

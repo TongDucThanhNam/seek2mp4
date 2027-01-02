@@ -176,6 +176,22 @@ Limits (measured on Electron 45 / Chromium 156):
 - `--segment-seconds auto` derives the segment length from the worker count. Its output is repeatable for a given `--workers`, but not identical across worker counts.
 - The page breaks determinism if it uses `Date.now()`, unseeded `Math.random()`, wall-clock CSS animations, or assets that load after `window.ready`.
 
+## Local files
+
+A page opened from a file can read any file you can read, through `fetch()`, `XMLHttpRequest`, an `<iframe>` or a worker: Electron allows it, and Chromium does not. A script that such a page loads from the web could read your private files and send them away. seek2mp4 keeps this by default, so that no project breaks, and a render warns once when a page reads the contents of a file outside its project. Images, video, fonts and scripts load from anywhere, without a warning.
+
+With `--strict-files` (`strictFiles: true` in the API), a page opened from a file loads only the files of its project, as a local web server would serve them. That holds while the CLI first opens the page to read `--duration`, `--fps` or the size of `--element` too, and seek2mp4's own readers of HyperFrames scenes, `<video>` clips and `--audio auto` sounds read no other file for it. Use it for pages that you did not write.
+
+- The project is the folder of the entry file, the nearest folder above it that holds `package.json` or `hyperframes.json`, or above that the root of a workspace (`pnpm-workspace.yaml`, a `package.json` with `workspaces`, `.git`), so that a package of a monorepo loads from the root's `node_modules`. It is never your home folder, a folder above it or the temp folder itself: a page kept right in such a folder gets only the files beside it that are not hidden, and no subfolder.
+- Every file inside the project can be loaded, hidden ones included (`.env`, `.git`, `.npmrc`). Keep secrets out of the folder of a page that you did not write, or give such a page a folder of its own.
+- A file reached through a symbolic link counts where the link leads. pnpm's links into `node_modules/.pnpm` stay in the workspace; a package linked with `npm link` from elsewhere does not.
+- seek2mp4's own files and the copies it makes for this render are always allowed.
+- `SEEK2MP4_PAGE_FILES` adds folders, separated as in `PATH` (`:`, or `;` on Windows).
+
+**Network shares are never loaded**, with or without `--strict-files`: a page, a clip, a sound or the entry itself at `\\server\share\…`, `//server/…`, `file://server/…` or `\\?\UNC\…`, or reached through a symbolic link or junction that leads to one. On Windows, opening such a file can send your Windows login (an NTLM hash) to that computer, so a page that names one could collect it. The render warns and goes on without the file, or stops when the entry is on a share. Copy the project to a local drive. A drive letter that you mapped to a share yourself (`Z:`) is not recognised and still loads. A `file:` address that seek2mp4 cannot check, such as one with an encoded slash (`%2F`, `%5C`), is not loaded either.
+
+A page served over `http(s)` loads no local file in either case, as in Chromium. With `--audio auto`, the sound of a HyperFrames page from a server comes only from that server.
+
 ## Fonts and caching between renders
 
 Chromium's HTTP, script code and GPU shader caches persist between renders in `%LOCALAPPDATA%\seek2mp4\chromium-cache`, so remote assets are not downloaded again and shaders are not recompiled. Each render still starts with a fresh profile: cookies, storage and service workers do not carry over.

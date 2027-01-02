@@ -1105,6 +1105,11 @@ export function extractMp4AudioTrack(filePath: string, maxDurationSec?: number):
       const fixedSize = moov.readUInt32BE(stszOff + 4);
       const totalSamples = moov.readUInt32BE(stszOff + 8);
       if (totalSamples === 0) continue;
+      // Both numbers come from the file: a sample needs at least the bytes it claims, so a few hundred bytes
+      // cannot ask for gigabytes of memory.
+      if (totalSamples * Math.max(1, fixedSize) > stat.size) {
+        throw new Error(`"${filePath}" is damaged: its header names ${totalSamples} audio samples, more than the file can hold`);
+      }
       const allSizes = new Uint32Array(totalSamples);
       if (fixedSize > 0) {
         allSizes.fill(fixedSize);

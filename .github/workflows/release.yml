@@ -1,12 +1,16 @@
 name: Release
 
-# Publishes to npm and creates the GitHub release when main has a package.json version that is
-# not on npm yet. To release: bump "version" in package.json and package-lock.json, add a
-# "## <version>" section to CHANGELOG.md, merge to main. Nothing else is manual.
+# Builds, tests and stages a release on npm when main has a package.json version that is not on npm yet.
+# To release: bump "version" in package.json and package-lock.json, add a "## <version>" section to
+# CHANGELOG.md, merge to main, then approve the staged version on npmjs.com with two-factor sign-in.
+# Nothing reaches users before that approval: docs/releasing.md, "Approve it". The tag and the GitHub
+# release follow by themselves (release-tag.yml).
 #
-# npm authentication uses trusted publishing (OIDC), so no npm token is stored in GitHub. It has
-# to be enabled once on npmjs.com (Settings > Trusted publishing > GitHub Actions: TongDucThanhNam,
-# seek2mp4, release.yml, no environment, allow npm publish). See docs/releasing.md.
+# No job here can publish alone, because a run only proves that someone could push to this repository:
+# - npm trusts this file only in the "npm" environment, which GitHub gives to main and to no other branch,
+#   and only for `npm stage publish`. Both are settings, not code: docs/releasing.md, "One-time setup".
+# - Only `publish` gets an OIDC token. It has no checkout and runs no code of this repository or of a
+#   dependency: it stages the exact file that `pack` made and `smoke` tried.
 on:
   push:
     branches: [main]
@@ -27,16 +31,17 @@ concurrency:
 
 jobs:
   plan:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.plan.outputs.version }}
       publish: ${{ steps.plan.outputs.publish }}
-      tag: ${{ steps.plan.outputs.tag }}
-      target: ${{ steps.plan.outputs.target }}
       prerelease: ${{ steps.plan.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
       - id: plan
@@ -61,66 +66,125 @@ jobs:
     with:
       release: true
 
-  publish:
-    needs: [plan, test, test-macos]
-    if: >-
-      !cancelled() && needs.plan.outputs.publish == 'true' && needs.test.result == 'success' &&
-      (needs.test-macos.result == 'success' || (inputs.without_macos && needs.test-macos.result == 'skipped'))
+  # The Windows addon is not committed: build it from this commit's source on a Windows runner.
+  windows-native:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/build-windows-native.yml
+
+  # The file that goes to npm. Its dependencies are the locked ones, without their install scripts.
+  pack:
+    needs: [plan, windows-native]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write # npm trusted publishing and provenance
+    timeout-minutes: 15
+    outputs:
+      file: ${{ steps.pack.outputs.file }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+      - name: The Windows addon built by the windows-native job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: seek2mp4-gpu-node
+          path: native
+      - name: Check that it is the file that job built
+        env:
+          EXPECTED: ${{ needs.windows-native.outputs.sha256 }}
+        run: |
+          actual=$(sha256sum native/seek2mp4_gpu.node | cut -d' ' -f1)
+          echo "native/seek2mp4_gpu.node sha256 $actual"
+          [ -n "$EXPECTED" ] && [ "$actual" = "$EXPECTED" ] || { echo "::error::native/seek2mp4_gpu.node is $actual, the windows-native job built ${EXPECTED:-nothing}"; exit 1; }
+      - run: npm ci --ignore-scripts
+      - name: Build, pack and check (metadata, tarball contents)
+        id: pack
+        run: node scripts/release-check.mjs pack "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+
+  # Installs that file as a user would. This runs dependencies that no lock file pins for users either,
+  # so it has no token, and nothing it writes goes to npm: `publish` checks the hash from `pack`.
+  smoke:
+    needs: pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '22'
       - name: System packages (ffmpeg, Chromium libraries)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxkbcommon0 libdrm2
-      - name: npm with trusted publishing (npm 11.5.1+; setup-node gives Node 22.14+)
-        run: npm install -g npm@^11.5.1
-      - run: npm ci
-      - name: Release checks (metadata, tarball contents, install + setup + render from the tarball)
-        run: node scripts/release-check.mjs verify
-      - name: Publish
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/package
+      - name: Install + setup + render from the tarball
         env:
-          DIST_TAG: ${{ needs.plan.outputs.prerelease == 'true' && 'next' || 'latest' }}
+          FILE: ${{ needs.pack.outputs.file }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
         run: |
-          set -o pipefail
-          if ! npm publish --provenance --access public --tag "$DIST_TAG" 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
-            # Surface npm's own error lines as an annotation (E404 on PUT or ENEEDAUTH: trusted publishing is not set up).
-            msg=$(grep -E 'npm (error|ERR!)' "$RUNNER_TEMP/publish.log" | head -15 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-            echo "::error title=npm publish failed::${msg:-see the log}See docs/releasing.md, One-time setup."
-            exit 1
-          fi
+          echo "$SHA256  $RUNNER_TEMP/package/$FILE" | sha256sum -c -
+          node scripts/release-check.mjs smoke "$RUNNER_TEMP/package/$FILE"
 
-  github-release:
-    needs: [plan, test, test-macos, publish]
-    # Also runs when publish was skipped because the version is already on npm but has no tag yet
-    # (a run that failed after publishing): it then tags the commit npm recorded (gitHead).
+  publish:
+    needs: [plan, test, test-macos, pack, smoke]
     if: >-
-      always() && needs.plan.outputs.tag == 'true' && needs.plan.outputs.target != '' &&
-      (needs.publish.result == 'success' || (needs.plan.outputs.publish == 'false' && needs.publish.result == 'skipped'))
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.publish == 'true' && needs.test.result == 'success' &&
+      needs.pack.result == 'success' && needs.smoke.result == 'success' &&
+      (needs.test-macos.result == 'success' || (inputs.without_macos && needs.test-macos.result == 'skipped'))
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/seek2mp4
     permissions:
-      contents: write
+      id-token: write # npm trusted publishing and provenance
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      # No checkout, no npm ci: anything that runs here can ask for a token that npm accepts.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
-      - run: node scripts/release-check.mjs notes "$RUNNER_TEMP/notes.md"
-      - name: Tag and GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.plan.outputs.version }}
-          TARGET: ${{ needs.plan.outputs.target }}
-          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          registry-url: 'https://registry.npmjs.org'
+      - name: npm 11.21.3, checked against a fixed hash (Node.js 22 comes with one that cannot stage)
         run: |
-          flags=()
-          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease); else flags+=(--latest); fi
-          gh release create "v$VERSION" --target "$TARGET" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+          curl -fsSL https://registry.npmjs.org/npm/-/npm-11.21.3.tgz -o "$RUNNER_TEMP/npm.tgz"
+          echo "e427fe8c4f9772d6e11ffce338ea970be8adcbb79e73f4e4938425dfcb5feb0fb586da76c183c7984e1cd51d44b370d8db6ec0735e3e48bae5609c2406271b4e  $RUNNER_TEMP/npm.tgz" | sha512sum -c -
+          npm install -g --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/npm.tgz"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/package
+      - name: Stage on npm
+        env:
+          DIST_TAG: ${{ needs.plan.outputs.prerelease == 'true' && 'next' || 'latest' }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          FILE: ${{ needs.pack.outputs.file }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
+        run: |
+          set -o pipefail
+          echo "$SHA256  $RUNNER_TEMP/package/$FILE" | sha256sum -c -
+          if ! npm stage publish "$RUNNER_TEMP/package/$FILE" --provenance --access public --tag "$DIST_TAG" --ignore-scripts 2>&1 | tee "$RUNNER_TEMP/publish.log"; then
+            # Surface npm's own error lines as an annotation (E404 on PUT or ENEEDAUTH: trusted publishing is not set up).
+            msg=$(grep -E 'npm (error|ERR!)' "$RUNNER_TEMP/publish.log" | head -15 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=npm stage publish failed::${msg:-see the log}If $VERSION already waits for approval, approve or reject that one first. Otherwise see docs/releasing.md, One-time setup."
+            exit 1
+          fi
+          {
+            echo "### seek2mp4 $VERSION waits for your approval on npm"
+            echo
+            echo "Nobody can install it yet. Check it as docs/releasing.md, \"Approve it\", says. The file is \`$FILE\`, sha256 \`$SHA256\`."
+          } >> "$GITHUB_STEP_SUMMARY"

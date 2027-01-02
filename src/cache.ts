@@ -95,10 +95,44 @@ export interface CacheLease {
   release(): void;
 }
 
+const warnedCacheRoots = new Set<string>();
+function warnCacheRootOnce(root: string, reason: string): void {
+  if (warnedCacheRoots.has(root)) return;
+  warnedCacheRoots.add(root);
+  const shown = root.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, '?');
+  process.stderr.write(`seek2mp4: warning — skipping cache folder ${shown} (${reason}). Set SEEK2MP4_CACHE_DIR to a private folder you own, or "off" to disable the cache.\n`);
+}
+
+/** Checks whether a POSIX cache root is safe to use; returns a refusal reason, or null if safe. */
+export function cacheRootProblem(mode: number, uid: number, ownUid: number): string | null {
+  if (uid !== ownUid && uid !== 0) return `owned by uid ${uid}, not you (${ownUid}) or root`;
+  if ((mode & 0o002) !== 0 && (mode & 0o1000) === 0) return 'world-writable without the sticky bit';
+  return null;
+}
+
 /** Locks the first free cache set under root, or returns null if none is free. */
-export function acquireCacheSet(root: string): CacheLease | null {
+export function acquireCacheSet(root: string, opts: { isDefault?: boolean } = {}): CacheLease | null {
   try {
-    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 }); // what pages loaded is nobody else's business
+    if (process.platform !== 'win32') {
+      const st = fs.statSync(root); // follow symlinked roots without chmodding their target
+      if (!st.isDirectory()) {
+        warnCacheRootOnce(root, 'not a directory');
+        return null;
+      }
+      const ownUid = typeof process.getuid === 'function' ? process.getuid() : st.uid;
+      const problem = cacheRootProblem(st.mode, st.uid, ownUid);
+      if (problem) {
+        warnCacheRootOnce(root, problem);
+        return null;
+      }
+      if (opts.isDefault) {
+        const lst = fs.lstatSync(root);
+        if (!lst.isSymbolicLink() && st.uid === ownUid && (st.mode & 0o777) !== 0o700) {
+          fs.chmodSync(root, 0o700);
+        }
+      }
+    }
   } catch {
     return null;
   }
@@ -108,9 +142,37 @@ export function acquireCacheSet(root: string): CacheLease | null {
     if (!initialToken) continue;
     let token: string = initialToken;
     const rand = token.slice(token.indexOf(':') + 1);
+    const setDir = path.join(root, `set-${i}`);
+    const releaseLock = () => {
+      heldLockTokens.delete(token);
+      try {
+        if (fs.readFileSync(lockPath, 'utf8') === token) fs.unlinkSync(lockPath);
+      } catch {}
+    };
+    if (process.platform !== 'win32') {
+      try {
+        const ownUid = typeof process.getuid === 'function' ? process.getuid() : -1;
+        let st: fs.Stats | null = null;
+        try { st = fs.lstatSync(setDir); } catch (err: any) {
+          if (err?.code !== 'ENOENT') throw err;
+        }
+        if (!st) {
+          fs.mkdirSync(setDir, { mode: 0o700 });
+          st = fs.lstatSync(setDir);
+        }
+        if (st.isSymbolicLink() || !st.isDirectory() || (ownUid >= 0 && st.uid !== ownUid)) {
+          releaseLock();
+          continue;
+        }
+        if ((st.mode & 0o777) !== 0o700) fs.chmodSync(setDir, 0o700);
+      } catch {
+        releaseLock();
+        continue;
+      }
+    }
     let released = false;
     return {
-      dir: path.join(root, `set-${i}`),
+      dir: setDir,
       lockPath,
       rand,
       transferToPid: (pid: number): string => {
@@ -128,10 +190,7 @@ export function acquireCacheSet(root: string): CacheLease | null {
       release: () => {
         if (released) return;
         released = true;
-        heldLockTokens.delete(token);
-        try {
-          if (fs.readFileSync(lockPath, 'utf8') === token) fs.unlinkSync(lockPath);
-        } catch {}
+        releaseLock();
       }
     };
   }

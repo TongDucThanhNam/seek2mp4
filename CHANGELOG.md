@@ -2,6 +2,33 @@
 
 Each release on npm has a section here, newest first. The release workflow publishes a version only when this file has a `## <version>` section for it, and uses that section as the GitHub release notes.
 
+## 0.2.13 - 2027-01-02
+
+A security release: releases wait for human 2FA approval on npm, a page from the web gets no file of this computer into the sound, the EGL vendor file on Linux is private, network shares are blocked, and a new `--strict-files` keeps a local page to the files of its project.
+
+- **Releases wait for a person.** A version is built and tested on GitHub, and reaches npm users only after the maintainer has approved it with a second factor (`docs/security-standard.md`).
+- **`--strict-files`** (`strictFiles` in the API and the daemon): a page opened from a file loads only the files of its project, through Chromium and through seek2mp4's readers of scenes, clips and `--audio auto` sounds, also while the CLI first opens the page to read `--duration`, `--fps` or an `--element` size. In `createRenderer()`, it is set for the whole renderer (create another renderer to change it), and the daemon keeps a separate pool for each setting. Files inside the project, hidden ones included, stay readable. The project is the folder of the entry file, the nearest folder above it with `package.json` or `hyperframes.json`, or above that the root of a workspace (`pnpm-workspace.yaml`, `package.json` with `workspaces`, `.git`), never your home folder or the temp folder itself. `SEEK2MP4_PAGE_FILES` adds folders (`docs/pages.md`, "Local files").
+- **A page from the web gets no local sound or clip** in HyperFrames, and the warning about it no longer repeats what the page wrote.
+- **A page opens no window and saves no file.** `window.open()` gives `null` during a render, and a download is dropped.
+- **`--format fmp4`**: a failed render leaves the video that was at the output path before, and never removes a device or a pipe.
+- **Damaged MP4 and M4A files** with impossible sample counts end with a clear error instead of using up the memory.
+- **The daemon and worker pool** drop connections that send without end or never say who they are, and use constant-time token comparison (`crypto.timingSafeEqual`). On Linux and macOS, the default Chromium cache folder and each `set-N` subfolder are tightened to `0700`; a folder set through `SEEK2MP4_CACHE_DIR` keeps its permissions (refused only if owned by neither you nor root, or world-writable without the sticky bit, with a warning).
+- **Linux: the EGL vendor file** goes into a new folder for each process that only you can open, removed at exit.
+- **Linux: WebGL pages render when `DISPLAY` names an X server that is gone** (#36, by @SagLe26), for example after a closed SSH session. They used to stop with "WebGL2 unavailable" on the CPU backend.
+- **Warnings** show what a page wrote without control characters.
+- **Windows:** `taskkill`, `tasklist`, `reg` and the GPU driver's DLLs are taken from the system folder only.
+- `setup` on Linux suggests the Node.js snap, no longer a script that is downloaded and run as root.
+
+**Please update:** in 0.2.12 and earlier, a HyperFrames page served over `http(s)` and rendered with `--audio auto` could name a local sound or video file and get it into the output. On Linux, the EGL vendor file that turns on GPU WebGL was written under a fixed name in the shared temp folder, where another user of the computer could choose the library it loads.
+
+**Still true by default:** a page opened from a file can read any file you can read, through `fetch()`, `XMLHttpRequest`, an `<iframe>` or a worker, because Electron allows it and Chromium does not. A script that such a page loads from the web could read your private files and send them away. 0.2.13 keeps this behaviour, so that no project breaks, and warns once per render when a page reads a file outside its project. Render pages that you did not write with `--strict-files`.
+
+**Check before you update:**
+
+- A HyperFrames page served over `http(s)` gets no local sound file or clip. A sound named with a path from the root of the server (`/audio/a.wav`) is now read from that server.
+- A render may print a new warning that the page read a file outside its project folder.
+- **Network shares are no longer loaded**, with or without `--strict-files`: a page, clip or sound at `\\server\share`, `//server`, `file://server` or `\\?\UNC`, or behind a link or junction that leads there, and a `file:` address with an encoded slash. In 0.2.12 Chromium loaded them, and on Windows that could send your Windows login to any computer a page named. An entry on a share now stops with an error. Copy the project to a local drive; a drive letter that you mapped yourself still works.
+
 ## 0.2.12 - 2026-12-28
 
 A security fix: a page reads a local file only when the page itself is a local file, and rendered pages get no permissions.
@@ -12,7 +39,7 @@ A security fix: a page reads a local file only when the page itself is a local f
 
 - A page served over `http(s)` can no longer load a local HyperFrames scene file or a local `<video>` clip through seek2mp4. Open the page as a local file, or serve those files over HTTP.
 
-- **Local files only for a local page** (#31). Page code reads a local file through Node only when the page itself is a local file, as Chromium does, and never from a network share. The Windows native video driver opens only clips of a local page on a local drive.
+- **Local files only for a local page** (#31). Page code reads a local file through Node only when the page itself is a local file, and never from a network share. The Windows native video driver opens only clips of a local page on a local drive. A local page can still load any other local file through Chromium (see 0.2.13, `--strict-files`), and a page from the web could still name local sound files (fixed in 0.2.13).
 - **No page permissions.** Rendered pages get no permissions, fullscreen aside.
 
 ## 0.2.11 - 2026-12-25

@@ -6,6 +6,8 @@ const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
 require('./page-permissions.cjs').denyPermissionsInApp(require('electron'));
+const pageFileAccess = require('./page-files.cjs');
+pageFileAccess.guardPageFilesInApp(require('electron'));
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
 const { createVtAddon } = require('./vt-acc.cjs');
@@ -116,7 +118,8 @@ ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
   if (req && req.op === 'open') {
     let pageIsLocal = false;
     try { pageIsLocal = new URL(ev.sender.getURL()).protocol === 'file:'; } catch {}
-    if (!pageIsLocal || typeof req.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(req.path)) return { ok: false, error: 'not a local file' };
+    if (!pageIsLocal || typeof req.path !== 'string' || !/^[A-Za-z]:[\\/].*\.(?:mp4|m4v|mov)$/is.test(req.path) || pageFileAccess.isNetworkFile(req.path)) return { ok: false, error: 'not a local clip' };
+    if (!pageFileAccess.webContentsMayRead(ev.sender.id, req.path)) return { ok: false, error: 'not a file of this page\'s project' };
   }
   return await fn(req);
 });
@@ -327,6 +330,7 @@ async function runProbePage() {
     show: false, width: Number(cfg.W) || 640, height: Number(cfg.H) || 360,
     webPreferences: { offscreen: true, sandbox: false, backgroundThrottling: false }
   });
+  pageFileAccess.setProbePageFiles(w.webContents.id, String(p.url), Boolean(p.strictFiles));
   const deadline = Date.now() + timeoutMs;
   let timer = null;
   await Promise.race([
@@ -636,7 +640,12 @@ async function runWorkerSlot(slotId) {
       if (!details.error || details.error === 'net::ERR_ABORTED' || details.error === 'net::ERR_CACHE_MISS' || isIgnoredSubresourceUrl(details.url)) return;
       // Chromium gives up its own request for a clip that it has read enough of; seek2mp4 decodes the file itself.
       if (details.resourceType === 'media' && details.error === 'net::ERR_FAILED' && isLocalFile(details.url)) return;
-      addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (${details.error})`);
+      const blockedFile = details.error === 'net::ERR_BLOCKED_BY_CLIENT' && /^file:/i.test(details.url);
+      const folder = blockedFile ? pageFileAccess.projectFolderOf(wc.id) : null;
+      if (blockedFile && (/^file:\/\/(?!\/|localhost\/)/i.test(details.url) || pageFileAccess.isNetworkUrl(details.url))) addPageLoadWarning(`seek2mp4: warning — ${pageFileAccess.shown(details.url)} is on a network share, which seek2mp4 does not load: on Windows, opening it could send your Windows login to that computer. Copy the file into the project on a local drive (docs/pages.md, "Local files").`);
+      else if (blockedFile && !folder) addPageLoadWarning(`seek2mp4: warning — ${pageFileAccess.shown(details.url)} is not a file address that seek2mp4 can check, so it was not loaded (docs/pages.md, "Local files").`);
+      else if (folder) addPageLoadWarning(`seek2mp4: warning — --strict-files: ${pageFileAccess.shown(details.url)} is outside the page's project folder ${pageFileAccess.shown(folder)}, so it was not loaded (docs/pages.md, "Local files").`);
+      else addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (${details.error})`);
     });
   }
   const loadUrlWithTimeout = async (target, timeoutMs) => {
@@ -1152,6 +1161,7 @@ async function runWorkerSlot(slotId) {
   };
   let nativeVideoHandler = null;
   const attachSourceWebContents = (targetWc) => {
+    pageFileAccess.onPageFileWarning(targetWc.id, addPageLoadWarning);
     targetWc.setFrameRate(curPaintRate);
     idlePumpHandlers.set(targetWc.id, idlePumpHandler);
     if (nativeVideoHandler) nativeVideoHandlers.set(targetWc.id, nativeVideoHandler);
@@ -1220,6 +1230,7 @@ async function runWorkerSlot(slotId) {
       cols: String(atlas.cols), rows: String(atlas.rows), w: String(W), h: String(H + 1), src: targetUrl
     }).toString();
     pageSeekModes.set(wc.id, targetSeekMode || 'auto');
+    pageFileAccess.setPageFiles(wc.id, targetUrl, targetSeekMode);
     await loadUrlWithTimeout(hostUrl, currentLoadTimeoutMs);
     const atlasReadyMs = currentLoadTimeoutMs;
     const atlasNetCapMs = Math.min(5000, currentLoadTimeoutMs);
@@ -1349,6 +1360,7 @@ async function runWorkerSlot(slotId) {
       const prevWcId = wc.id;
       nativeVideoHandlers.delete(prevWcId);
       pageSeekModes.delete(prevWcId);
+      pageFileAccess.forgetPageFiles(prevWcId);
       idlePumpHandlers.delete(prevWcId);
       src = createSourceWindow();
       wc = src.webContents;
@@ -1356,6 +1368,7 @@ async function runWorkerSlot(slotId) {
       try { if (prevSrc && !prevSrc.isDestroyed()) prevSrc.destroy(); } catch {}
     }
     pageSeekModes.set(wc.id, currentSeekMode);
+    pageFileAccess.setPageFiles(wc.id, targetUrl, currentSeekMode);
     const eagerImgs = process.env.SEEK2MP4_EAGER_IMAGES !== '0';
     const eagerImagesJs = eagerImgs
       ? `if (document.images && document.images.length > 0) {

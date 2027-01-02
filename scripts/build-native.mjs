@@ -4,10 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// Builds native/seek2mp4_gpu.node (the Windows D3D11 / NVENC engine) from native/seek2mp4_gpu.cpp.
+// The binary is not committed: the release workflow builds it on a GitHub Windows runner
+// (.github/workflows/build-windows-native.yml) and puts it into the npm package.
+//   --if-missing  do nothing when the file is already there, or when this is not Windows (`prepare` uses this)
+//   --strict      fail instead of skipping when MSVC or fxc is missing (CI uses this)
+const args = new Set(process.argv.slice(2));
+const strict = args.has('--strict');
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const src = path.join(root, 'native', 'seek2mp4_gpu.cpp');
 const out = path.join(root, 'native', 'seek2mp4_gpu.node');
 const obj = path.join(root, 'native', 'seek2mp4_gpu.obj');
+
+if (args.has('--if-missing') && (process.platform !== 'win32' || fs.existsSync(out))) process.exit(0);
+if (process.platform !== 'win32') {
+  console.error('native/seek2mp4_gpu.node is a Windows addon: build it on Windows with the MSVC Build Tools.');
+  process.exit(strict ? 1 : 0);
+}
 
 function findVcvars() {
   const bases = [
@@ -31,7 +44,7 @@ function findVcvars() {
 const vcvars = findVcvars();
 if (!vcvars) {
   console.error('MSVC Build Tools not found; skipping native D3D11 addon build (WebGL2 fallback will be used).');
-  process.exit(0);
+  process.exit(strict ? 1 : 0);
 }
 
 const cppText = fs.readFileSync(src, 'utf8');
@@ -81,6 +94,7 @@ try {
     fs.writeFileSync(path.join(tmpDir, 'shaders_dxbc.h'), parts.join('\n'), 'ascii');
     usePrecompiled = true;
   } catch (err) {
+    if (strict) throw err;
     console.warn('fxc.exe precompilation skipped (falling back to runtime D3DCompile):', err?.message || err);
   }
 

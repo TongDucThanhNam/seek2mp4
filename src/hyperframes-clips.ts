@@ -3,6 +3,7 @@
 // converted once, before the page opens.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBackend } from './env.js';
@@ -96,8 +97,39 @@ const attr = (tag: string, name: string): string | undefined => {
   return m ? (m[1] ?? m[2] ?? m[3]).trim() : undefined;
 };
 
-/** The local files that the <video> elements of one of the project's files name. */
-export function clipsIn(text: string, from: string, root: string): Clip[] {
+/** Whether `file` is `folder` or inside it, symbolic links followed. False when either is missing. */
+const pageFileRules = createRequire(import.meta.url)('../electron/page-files.cjs') as {
+  pageFiles(entryUrl: string, opts: { strict: boolean }): unknown;
+  inProject(policy: unknown, file: string): boolean;
+  isNetworkFile(file: string): boolean;
+};
+
+/** Whether a path is, or leads through a link to, a network share, which seek2mp4 never opens (electron/page-files.cjs). */
+export function isNetworkFile(file: string): boolean {
+  return pageFileRules.isNetworkFile(file);
+}
+
+/** With --strict-files: whether a local file belongs to the project of the page at entryFile (electron/page-files.cjs). */
+export function projectFileFilter(entryFile: string): (file: string) => boolean {
+  const policy = pageFileRules.pageFiles(pathToFileURL(path.resolve(entryFile)).href, { strict: true });
+  return (file) => policy !== null && pageFileRules.inProject(policy, file);
+}
+
+export function insideFolder(folder: string, file: string): boolean {
+  try {
+    const rel = path.relative(fs.realpathSync(folder), fs.realpathSync(file));
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The local files that the <video> elements of one of the project's files name. served: the project
+ * was read from a web server into `root`, so only files in `root` count, as a web page reaches no
+ * other file on this computer.
+ */
+export function clipsIn(text: string, from: string, root: string, served = false): Clip[] {
   const clips: Clip[] = [];
   for (const [block] of text.matchAll(/<video\b(?:"[^"]*"|'[^']*'|[^"'>])*>(?:\s*<source\b(?:"[^"]*"|'[^']*'|[^"'>])*>)*/gi)) {
     const tag = /^<video\b(?:"[^"]*"|'[^']*'|[^"'>])*>/i.exec(block)![0];
@@ -110,13 +142,13 @@ export function clipsIn(text: string, from: string, root: string): Clip[] {
       if (!src || /^(?!file:)[a-z][a-z\d+.-]+:/i.test(src) || src.startsWith('//')) continue;
       const files: string[] = [];
       try {
-        if (/^file:/i.test(src)) files.push(fileURLToPath(src.split(/[?#]/)[0]));
+        if (/^file:/i.test(src)) { if (!served) files.push(fileURLToPath(src.split(/[?#]/)[0])); }
         else {
           const clean = decodeURIComponent(src.split(/[?#]/)[0]);
           files.push(path.resolve(root, path.dirname(from), clean), path.resolve(root, clean));
         }
       } catch { continue; } // not an address
-      for (const file of new Set(files)) if (fs.existsSync(file)) clips.push({ file, until });
+      for (const file of new Set(files)) if (!isNetworkFile(file) && fs.existsSync(file) && (!served || insideFolder(root, file))) clips.push({ file, until });
     }
   }
   return clips;

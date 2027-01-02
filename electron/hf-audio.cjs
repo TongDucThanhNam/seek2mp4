@@ -166,6 +166,8 @@ function addTo(bus, samples, atSeconds) {
 async function openBrowser(job) {
   const { app, BrowserWindow, ipcMain } = require('electron');
   require('./page-permissions.cjs').denyPermissionsInApp(require('electron'));
+  const pageFileAccess = require('./page-files.cjs');
+  pageFileAccess.guardPageFilesInApp(require('electron'));
   app.setPath('userData', path.join(job.dir, 'electron'));
   app.commandLine.appendSwitch('force-device-scale-factor', '1');
   if (!job.page) app.disableHardwareAcceleration();
@@ -209,6 +211,7 @@ async function openBrowser(job) {
     ipcMain.on('seek2mp4-page-config', (ev) => { ev.returnValue = { seekMode }; });
     const win = open({ preload: path.join(__dirname, 'preload.cjs') });
     win.setContentSize(width, height);
+    pageFileAccess.setPageFiles(win.webContents.id, url, job.page.seekMode, [job.dir]);
     await win.loadURL(url);
     const result = await win.webContents.executeJavaScript(`(async () => {
       const wait = window.__seek2mp4VT && window.__seek2mp4VT.natives ? window.__seek2mp4VT.natives.setTimeout : window.setTimeout.bind(window);
