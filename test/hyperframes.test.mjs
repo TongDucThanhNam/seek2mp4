@@ -147,11 +147,19 @@ describe('HyperFrames clips', () => {
     const secret = write('served-private/secret.mov', '');
     const root = path.join(dir, 'served');
     write('served/own.mov', '');
-    fs.symlinkSync(secret, path.join(root, 'link.mov'));
-    const found = (served) => clipsIn(`<video src="${pathToFileURL(secret).href}"></video><video src="own.mov"></video><video src="link.mov"></video><video src="a/../../served-private/secret.mov"></video>`, '', root, served)
+    let linkSrc = 'link.mov';
+    try {
+      fs.symlinkSync(secret, path.join(root, 'link.mov'));
+    } catch (err) {
+      if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+      // Non-admin Windows disallows file symlinks; a directory junction exercises the same escape check.
+      fs.symlinkSync(path.dirname(secret), path.join(root, 'linkdir'), 'junction');
+      linkSrc = 'linkdir/secret.mov';
+    }
+    const found = (served) => clipsIn(`<video src="${pathToFileURL(secret).href}"></video><video src="own.mov"></video><video src="${linkSrc}"></video><video src="a/../../served-private/secret.mov"></video>`, '', root, served)
       .map((c) => path.relative(root, c.file).replace(/\\/g, '/'));
     assert.deepEqual(found(true), ['own.mov'], 'a page from a web server');
-    assert.deepEqual(found(false), ['../served-private/secret.mov', 'own.mov', 'link.mov', '../served-private/secret.mov'], 'a local page reads what it names');
+    assert.deepEqual(found(false), ['../served-private/secret.mov', 'own.mov', linkSrc, '../served-private/secret.mov'], 'a local page reads what it names');
   });
 
   it('converts only what Chromium cannot play', () => {
@@ -224,15 +232,22 @@ describe('HyperFrames audio', () => {
   it('takes no sound from this computer for a page served over http', () => {
     const secret = write('heard-private/secret.wav', '');
     write('heard/own.wav', '');
-    fs.symlinkSync(secret, path.join(dir, 'heard', 'link.wav'));
+    let linkSrc = 'link.wav';
+    try {
+      fs.symlinkSync(secret, path.join(dir, 'heard', 'link.wav'));
+    } catch (err) {
+      if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+      fs.symlinkSync(path.dirname(secret), path.join(dir, 'heard', 'linkdir'), 'junction');
+      linkSrc = 'linkdir/secret.wav';
+    }
     const entry = write('heard/index.html', `<div data-composition-id="main" data-start="0" data-duration="2">
       <audio src="${pathToFileURL(secret).href}" data-start="0"></audio><audio src="${secret.replace(/\\/g, '/')}" data-start="0"></audio>
-      <audio src="link.wav" data-start="0"></audio><audio src="own.wav" data-start="0"></audio></div>`);
+      <audio src="${linkSrc}" data-start="0"></audio><audio src="own.wav" data-start="0"></audio></div>`);
     const web = 'http://127.0.0.1:9/index.html';
     const plan = planHyperframesAudio(entry, 2, known, { baseUrl: web });
     const files = plan.clips.map((c) => c.file);
     assert.ok(files.every((f) => /^https?:/.test(f) || f === path.join(dir, 'heard', 'own.wav')), `only the project's copies and the server: ${files}`);
-    assert.ok(files.includes(path.join(dir, 'heard', 'own.wav')) && files.includes('http://127.0.0.1:9/link.wav'), String(files));
+    assert.ok(files.includes(path.join(dir, 'heard', 'own.wav')) && files.includes(`http://127.0.0.1:9/${linkSrc}`), String(files));
     assert.match(plan.warnings.join(), /served over http\(s\) names a file on this computer/);
     assert.ok(!plan.warnings.join().includes('secret'), 'the warning does not repeat what the page wrote');
     // The same page as a local file reads what it names.
@@ -691,12 +706,21 @@ describe('HyperFrames renders', () => {
     fs.writeFileSync(file, text);
     return file;
   };
-  const link = (target, name) => {
+  const link = (target, name, type) => {
     const file = path.join(os.tmpdir(), `s2m-pagetest-${process.pid}`, name);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.rmSync(file, { force: true });
-    fs.symlinkSync(target, file);
-    return file;
+    fs.rmSync(file, { recursive: true, force: true });
+    if (type === 'junction' && process.platform === 'win32') {
+      fs.symlinkSync(path.resolve(path.dirname(file), target), file, 'junction');
+      return file;
+    }
+    try {
+      fs.symlinkSync(target, file, type);
+      return file;
+    } catch (err) {
+      if (process.platform === 'win32' && err?.code === 'EPERM') return null;
+      throw err;
+    }
   };
   const READS = ['the project file', 'fetch() of the outside file', 'fetch() through the link', 'an <iframe>', 'a worker'];
   // Chromium on Windows does not read a file: URL through a symbolic link, in 0.2.12 as well, so there that read is not checked.
@@ -772,7 +796,7 @@ describe('HyperFrames renders', () => {
     own('pnpm-ws/package.json', '{}');
     own('pnpm-ws/node_modules/.pnpm/lib-b@1.0.0/node_modules/lib-b/index.js', 'window.libB = 1;');
     own('pnpm-ws/packages/app/package.json', '{}');
-    link('../../../node_modules/.pnpm/lib-b@1.0.0/node_modules/lib-b', 'pnpm-ws/packages/app/node_modules/lib-b');
+    link('../../../node_modules/.pnpm/lib-b@1.0.0/node_modules/lib-b', 'pnpm-ws/packages/app/node_modules/lib-b', 'junction');
     const page = (script, global) => `<!doctype html><body style="margin:0;background:#f00"><script src="${script}"></script><script>
       window.ready = Promise.resolve().then(() => { document.body.style.background = window.${global} === 1 ? '#0f0' : '#00f'; });</script></body>`;
     for (const [name, entry] of [

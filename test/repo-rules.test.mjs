@@ -150,6 +150,11 @@ describe('pull request rules', () => {
   it('takes no install script and no package from elsewhere', () => {
     assert.equal(errors(file('package.json', '{"scripts":{"postinstall":"node x.js"}}', { status: 'M', base: '{"scripts":{}}' })).length, 1);
     assert.deepEqual(errors(file('package.json', '{"scripts":{"build":"tsc"}}', { status: 'M', base: '{}' })), []);
+    const prep = checkFiles([file('package.json', '{"scripts":{"prepare":"node evil.js"},"bundledDependencies":["x"]}', { status: 'M', base: '{"scripts":{}}' })]);
+    assert.ok(prep.notices.some((n) => /script "prepare"/.test(n)), 'flags prepare script change');
+    assert.ok(prep.notices.some((n) => /bundledDependencies/.test(n)), 'flags bundledDependencies');
+    const spv = checkFiles([file('native/arc/shader.spv.h', 'static const uint32_t s[] = { 0x07230203, 0x00010000 };')]);
+    assert.ok(spv.notices.some((n) => /SPIR-V bytecode/.test(n)), 'flags embedded SPIR-V bytecode');
     const lock = (p) => file('package-lock.json', JSON.stringify({ packages: { '': {}, 'node_modules/a': p } }));
     assert.deepEqual(errors(lock({ resolved: 'https://registry.npmjs.org/a/-/a-1.0.0.tgz', integrity: 'sha512-x' })), []);
     assert.equal(errors(lock({ resolved: 'https://x.test/a.tgz', integrity: 'sha512-x' })).length, 1);

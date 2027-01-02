@@ -11,6 +11,12 @@ import type { AvccSegment } from './mp4-muxer.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 
+function sameIpcToken(given: unknown, expected: string): boolean {
+  if (typeof given !== 'string') return false;
+  const digest = (s: string) => crypto.createHash('sha256').update(s).digest();
+  return crypto.timingSafeEqual(digest(given), digest(expected));
+}
+
 export interface SegmentJob {
   index: number;
   startFrame: number;
@@ -1006,6 +1012,8 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   // 2. Zero-disk binary AVCC segment receiver over localhost loopback
   const binServer = net.createServer((sock) => {
     sock.setNoDelay(true);
+    const hdrTimer = setTimeout(() => sock.destroy(), 30_000);
+    sock.on('close', () => clearTimeout(hdrTimer));
     const chunks: Buffer[] = [];
     let received = 0;
     let parsedHdr: {
@@ -1025,10 +1033,11 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       if (!parsedHdr && received >= 60) {
         const hdrAll = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received);
         const tokenStr = hdrAll.subarray(0, 32).toString('ascii');
-        if (tokenStr !== ipcToken) {
+        if (!sameIpcToken(tokenStr, ipcToken)) {
           sock.destroy();
           return;
         }
+        clearTimeout(hdrTimer);
         const segIndex = hdrAll.readUInt32LE(32);
         const spsLen = hdrAll.readUInt32LE(36);
         const ppsLen = hdrAll.readUInt32LE(40);
@@ -1626,12 +1635,15 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     sock.setNoDelay(true);
     sock.setEncoding('utf8');
     let buf = '';
+    const authTimer = setTimeout(() => sock.destroy(), 15_000);
+    sock.on('close', () => clearTimeout(authTimer));
     const onData = (chunk: string) => {
       buf += chunk;
       const nl = buf.indexOf('\n');
       // A worker's first line is short. Any other program on this computer can connect too.
-      if (nl === -1 && buf.length > 4096) sock.destroy();
+      if ((nl === -1 ? buf.length : nl) > 4096) { sock.destroy(); return; }
       if (nl === -1) return;
+      clearTimeout(authTimer);
       const line = buf.slice(0, nl).trim();
       sock.removeListener('data', onData);
       try {
@@ -1639,7 +1651,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
         const workerId = msg?.workerId;
         if (
           msg?.type === 'auth'
-          && msg.token === ipcToken
+          && sameIpcToken(msg.token, ipcToken)
           && Number.isInteger(workerId) && workerId >= 0 && workerId < workerCount
           && !pendingAuthSockets.has(workerId)
         ) {

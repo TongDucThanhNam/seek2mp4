@@ -30,7 +30,7 @@ const DEFAULT_IDLE_MS = 5 * 60 * 1000;
 // not grow without end, nor a connection wait for ever. A request is options and page variables, not media.
 const MAX_REQUEST_CHARS = 64 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
-const MAX_CONNECTIONS = 256;
+const MAX_CONNECTIONS = 32;
 
 /** Compares two secrets in a time that does not tell how much of them agrees. */
 export function sameToken(given: unknown, token: string): boolean {

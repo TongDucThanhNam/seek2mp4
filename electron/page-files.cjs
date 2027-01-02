@@ -21,11 +21,27 @@ const os = require('os');
 const path = require('path');
 const { fileURLToPath } = require('url');
 
-const OWN = path.resolve(__dirname, '..');
 const PROJECT_MARKERS = ['package.json', 'hyperframes.json'];
 const MAX_LEVELS = 12;
 
-const real = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+// Resolves symbolic links even when the leaf does not exist yet (by resolving the nearest existing parent).
+const real = (p) => {
+  const abs = path.resolve(p);
+  try { return fs.realpathSync(abs); } catch {}
+  const tail = [];
+  let cur = abs;
+  for (let i = 0; i < 64; i++) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+    try { return path.join(fs.realpathSync(cur), ...tail); } catch {}
+  }
+  return abs;
+};
+const OWN = real(__dirname);
+const pathKey = (p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p));
+const samePath = (a, b) => a !== null && b !== null && pathKey(a) === pathKey(b);
 const inside = (dir, file) => {
   const rel = path.relative(dir, file);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -34,7 +50,7 @@ const homeDir = () => { try { return real(os.homedir()); } catch { return null; 
 // Home, or a folder above it: a page there would reach every file of the user.
 // The temp folder itself holds every program's files, as the root of a drive does.
 const tmpRoot = () => { try { return real(os.tmpdir()); } catch { return null; } };
-const tooWide = (dir, home) => path.dirname(dir) === dir || (home !== null && inside(dir, home)) || dir === tmpRoot();
+const tooWide = (dir, home) => path.dirname(dir) === dir || (home !== null && inside(dir, home)) || samePath(dir, tmpRoot());
 
 const isWorkspaceRoot = (dir) => {
   if (fs.existsSync(path.join(dir, 'pnpm-workspace.yaml')) || fs.existsSync(path.join(dir, '.git'))) return true;
@@ -82,7 +98,7 @@ function pageFiles(entryUrl, opts = {}) {
     let isDir = false;
     try { isDir = fs.statSync(r).isDirectory(); } catch {}
     if (isDir) folders.push({ dir: r, flat: false });
-    else allowed.add(r);
+    else allowed.add(pathKey(r));
   }
   const project = projectOf(entry);
   return { strict, project, roots: [project, ...folders, ...(strict ? extraFolders() : [])], files: allowed, warned: false };
@@ -92,8 +108,8 @@ function pageFiles(entryUrl, opts = {}) {
 function inProject(policy, file) {
   if (!policy || !file || isNetworkFile(file)) return false;
   const r = real(file);
-  if (inside(OWN, r) || policy.files.has(r)) return true;
-  return policy.roots.some(({ dir, flat }) => (flat ? path.dirname(r) === dir && !path.basename(r).startsWith('.') : inside(dir, r)));
+  if (inside(OWN, r) || policy.files.has(pathKey(r))) return true;
+  return policy.roots.some(({ dir, flat }) => (flat ? samePath(path.dirname(r), dir) && !path.basename(r).startsWith('.') : inside(dir, r)));
 }
 
 /** Whether the policy lets the page load `file`: always without strict, and never a network share. */
@@ -216,8 +232,9 @@ function webContentsMayRead(id, file, kind = 'load') {
   }
   const all = [...policies.values()];
   if (all.length === 0) return !processStrict;
-  if (all.some((p) => !p.strict)) return true;
-  return all.some((p) => inProject(p, file));
+  // Fail closed: once any page of this process is strict, untracked/worker requests get only strict project files.
+  if (processStrict || all.some((p) => p.strict)) return all.some((p) => p.strict && inProject(p, file));
+  return true;
 }
 
 const READS = new Set(['xhr', 'subFrame', 'object']);

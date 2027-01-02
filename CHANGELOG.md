@@ -12,8 +12,8 @@ Each release on npm has a section here, newest first. The release workflow publi
 - **Warnings** show what a page wrote without control characters.
 - **Windows:** `taskkill`, `tasklist`, `reg` and the GPU driver's DLLs are taken from the system folder only.
 - `setup` on Linux suggests the Node.js snap, no longer a script that is downloaded and run as root.
+- **IPC and cache hardening:** worker pool IPC tokens use constant-time comparison (`crypto.timingSafeEqual`), and pre-existing Chromium cache folders on Linux/macOS are tightened to `0700`.
 
-## 0.2.13 - 2026-12-28
 
 A security fix: a page from the web gets no file of this computer into the sound, and the EGL vendor file on Linux is private. A new `--strict-files` keeps a local page to the files of its project.
 

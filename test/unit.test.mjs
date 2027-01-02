@@ -2853,8 +2853,16 @@ describe('files a local page may read (electron/page-files.cjs)', () => {
   const entry = put('proj/pages/index.html');
   const asset = put('proj/assets/a.png');
   const secret = put('secret.txt');
-  const link = path.join(t, 'proj', 'pages', 'link.txt');
-  fs.symlinkSync(secret, link);
+  let link = path.join(t, 'proj', 'pages', 'link.txt');
+  try {
+    fs.symlinkSync(secret, link);
+  } catch (err) {
+    if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err;
+    // Non-admin Windows disallows file symlinks; test directory junction traversal instead.
+    const linkDir = path.join(t, 'proj', 'pages', 'linkdir');
+    fs.symlinkSync(path.dirname(secret), linkDir, 'junction');
+    link = path.join(linkDir, path.basename(secret));
+  }
   const strict = (file) => pageFiles(url(file), { strict: true });
 
   it('reads any local file by default, as 0.2.12 did, and never a network share', () => {
@@ -2927,6 +2935,20 @@ describe('files a local page may read (electron/page-files.cjs)', () => {
       assert.equal(webContentsMayRead(9002, secret, 'read'), false, 'a probed page is held to its project too');
       assert.equal(webContentsMayRead(9002, asset, 'read'), true);
       assert.equal(linksToNetwork(secret, 'linux'), false, 'only Windows follows a link to a share by itself');
+      // Fail-closed: while a strict page (9002) is active alongside a non-strict page (9001),
+      // an untracked/worker request (id undefined) must NOT read files outside the strict project.
+      assert.equal(webContentsMayRead(undefined, secret, 'read'), false, 'mixed strict + non-strict fails closed for untracked requests');
+      assert.equal(webContentsMayRead(undefined, asset, 'read'), true, 'untracked request still reads strict project asset');
+      // Symlinked/junctioned parent for a non-existent leaf must still resolve outside the project.
+      assert.equal(mayRead(strict(entry), path.join(path.dirname(link), 'does-not-exist.txt')), process.platform === 'win32' && path.basename(path.dirname(link)) === 'linkdir' ? false : true);
+      // Narrowed OWN: electron/ is allowed, package.json at repo root is NOT allowed for an outside strict project.
+      assert.equal(mayRead(strict(entry), path.resolve(root, 'package.json')), false, 'package.json outside electron/ is not implicitly readable');
+      assert.equal(mayRead(strict(entry), path.resolve(root, 'electron', 'atlas.html')), true, 'electron/ helper stays readable');
+      // Windows case-insensitive policy.files matching.
+      if (process.platform === 'win32') {
+        const extraPol = pageFiles(url(entry), { strict: true, files: [secret.toUpperCase()] });
+        assert.equal(mayRead(extraPol, secret.toLowerCase()), true, 'case-insensitive file allowlist on Windows');
+      }
     } finally {
       forgetPageFiles(9001);
       forgetPageFiles(9002);

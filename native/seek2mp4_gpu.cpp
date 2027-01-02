@@ -36,6 +36,7 @@
 #include <codecapi.h>
 #include <strmif.h>
 #include <propvarutil.h>
+#include <shlobj.h>
 #include "nvenc_min.h"
 #include "nvof_min.h"
 #include "amf_min.h"
@@ -50,6 +51,7 @@
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "shell32.lib")
 #ifndef USE_PRECOMPILED_DXBC
 #pragma comment(lib, "d3dcompiler.lib")
 #endif
@@ -1822,6 +1824,20 @@ static HMODULE load_system_dll(const wchar_t* name) {
   return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
+// Older non-DCH NVIDIA drivers placed nvml.dll under %ProgramFiles%\NVIDIA Corporation\NVSMI\.
+// Never search the current folder or PATH: try System32 first, then that fixed Program Files path.
+static HMODULE load_nvml_dll() {
+  HMODULE h = load_system_dll(L"nvml.dll");
+  if (h) return h;
+  PWSTR pf = nullptr;
+  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &pf)) && pf) {
+    std::wstring full = std::wstring(pf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+    CoTaskMemFree(pf);
+    h = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  }
+  return h;
+}
+
 struct SharedGpu {
   std::mutex initMtx; // Protects shared adapter info and lazy NVENC/NVOF DLL loading across threads
   bool ready = false;
@@ -2119,7 +2135,7 @@ struct SharedGpu {
         caps.nvofApiVersion = vbuf;
       }
     }
-    HMODULE nvml = load_system_dll(L"nvml.dll");
+    HMODULE nvml = load_nvml_dll();
     if (nvml) {
       auto pInit = (PFN_nvmlInit_v2)GetProcAddress(nvml, "nvmlInit_v2");
       auto pShut = (PFN_nvmlShutdown)GetProcAddress(nvml, "nvmlShutdown");
@@ -3166,11 +3182,15 @@ struct Engine {
         // A clip can change its size on the way: never copy from outside the decoder's texture.
         D3D11_TEXTURE2D_DESC decDesc = {};
         decTex->GetDesc(&decDesc);
-        D3D11_BOX box = { 0, 0, 0, vidW < (int)decDesc.Width ? (UINT)vidW : decDesc.Width, vidH < (int)decDesc.Height ? (UINT)vidH : decDesc.Height, 1 };
-        ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
+        if (vidW > 0 && vidH > 0 && decDesc.Width > 0 && decDesc.Height > 0) {
+          UINT bw = (UINT)vidW < decDesc.Width ? (UINT)vidW : decDesc.Width;
+          UINT bh = (UINT)vidH < decDesc.Height ? (UINT)vidH : decDesc.Height;
+          D3D11_BOX box = { 0, 0, 0, bw, bh, 1 };
+          ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
+          copied = true;
+          vidHardware = true;
+        }
         decTex->Release();
-        copied = true;
-        vidHardware = true;
       }
       dxgiBuf->Release();
     }

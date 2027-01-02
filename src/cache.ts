@@ -99,6 +99,10 @@ export interface CacheLease {
 export function acquireCacheSet(root: string): CacheLease | null {
   try {
     fs.mkdirSync(root, { recursive: true, mode: 0o700 }); // what pages loaded is nobody else's business
+    if (process.platform !== 'win32') {
+      const st = fs.lstatSync(root);
+      if (!st.isSymbolicLink() && st.isDirectory()) fs.chmodSync(root, 0o700);
+    }
   } catch {
     return null;
   }

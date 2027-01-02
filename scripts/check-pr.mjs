@@ -88,13 +88,19 @@ export function checkFiles(files) {
     if (!/unsafe-commands\.mjs$|^test\/repo-rules\.test\.mjs$/.test(f.path)) {
       for (const u of findUnsafe(f.added())) notices.push(`${f.path}: adds text that ${u.what}`);
     }
+    if (!/^test\/repo-rules\.test\.mjs$/.test(f.path) && /\b0x07230203\b/i.test(f.added())) {
+      notices.push(`${f.path}: embeds SPIR-V bytecode (0x07230203); verify it reproduces from shader source`);
+    }
     if (path.basename(f.path) === 'package.json') {
       const now = json(data), before = json(f.readBase() || Buffer.from('{}')) || {};
       if (!now) errors.push(`${f.path}: not valid JSON`);
       for (const s of ['preinstall', 'install', 'postinstall']) {
         if (now?.scripts?.[s] && now.scripts[s] !== before.scripts?.[s]) errors.push(`${f.path}: "${s}" would run on the machine of everyone who installs it`);
       }
-      for (const kind of ['dependencies', 'optionalDependencies', 'peerDependencies', 'devDependencies', 'bundleDependencies']) {
+      for (const s of ['prepare', 'preprepare', 'postprepare', 'prepack', 'postpack', 'prepublish', 'prepublishOnly']) {
+        if (now?.scripts?.[s] && now.scripts[s] !== before.scripts?.[s]) notices.push(`${f.path}: script "${s}" runs on install/pack/publish`);
+      }
+      for (const kind of ['dependencies', 'optionalDependencies', 'peerDependencies', 'devDependencies', 'bundleDependencies', 'bundledDependencies']) {
         for (const name of Object.keys(now?.[kind] || {})) {
           if (now[kind][name] !== before[kind]?.[name]) notices.push(`${f.path}: ${kind} ${name} ${before[kind]?.[name] || '(new)'} -> ${now[kind][name]}`);
         }
