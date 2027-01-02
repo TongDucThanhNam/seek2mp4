@@ -1833,7 +1833,7 @@ static HMODULE load_nvml_dll() {
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &pf)) && pf) {
     std::wstring full = std::wstring(pf) + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
     CoTaskMemFree(pf);
-    h = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    h = LoadLibraryExW(full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   }
   return h;
 }
@@ -3179,16 +3179,23 @@ struct Engine {
       UINT subIdx = 0;
       if (SUCCEEDED(dxgiBuf->GetResource(__uuidof(ID3D11Texture2D), (void**)&decTex)) && decTex) {
         dxgiBuf->GetSubresourceIndex(&subIdx);
-        // A clip can change its size on the way: never copy from outside the decoder's texture.
-        D3D11_TEXTURE2D_DESC decDesc = {};
+        // A clip can change its size on the way: never copy from outside either texture, and keep NV12 boxes even.
+        D3D11_TEXTURE2D_DESC decDesc = {}, dstDesc = {};
         decTex->GetDesc(&decDesc);
-        if (vidW > 0 && vidH > 0 && decDesc.Width > 0 && decDesc.Height > 0) {
-          UINT bw = (UINT)vidW < decDesc.Width ? (UINT)vidW : decDesc.Width;
-          UINT bh = (UINT)vidH < decDesc.Height ? (UINT)vidH : decDesc.Height;
-          D3D11_BOX box = { 0, 0, 0, bw, bh, 1 };
-          ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
-          copied = true;
-          vidHardware = true;
+        vidTex->GetDesc(&dstDesc);
+        if (vidW > 0 && vidH > 0 && decDesc.Width > 0 && decDesc.Height > 0 && dstDesc.Width > 0 && dstDesc.Height > 0) {
+          UINT bw = std::min({ (UINT)vidW, decDesc.Width, dstDesc.Width });
+          UINT bh = std::min({ (UINT)vidH, decDesc.Height, dstDesc.Height });
+          if (decDesc.Format == DXGI_FORMAT_NV12 || dstDesc.Format == DXGI_FORMAT_NV12) {
+            bw &= ~1u;
+            bh &= ~1u;
+          }
+          if (bw > 0 && bh > 0) {
+            D3D11_BOX box = { 0, 0, 0, bw, bh, 1 };
+            ctx->CopySubresourceRegion(vidTex, 0, 0, 0, 0, decTex, subIdx, &box);
+            copied = true;
+            vidHardware = true;
+          }
         }
         decTex->Release();
       }

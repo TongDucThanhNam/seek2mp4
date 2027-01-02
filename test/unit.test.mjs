@@ -2941,6 +2941,9 @@ describe('files a local page may read (electron/page-files.cjs)', () => {
       assert.equal(webContentsMayRead(undefined, asset, 'read'), true, 'untracked request still reads strict project asset');
       // Symlinked/junctioned parent for a non-existent leaf must still resolve outside the project.
       assert.equal(mayRead(strict(entry), path.join(path.dirname(link), 'does-not-exist.txt')), process.platform === 'win32' && path.basename(path.dirname(link)) === 'linkdir' ? false : true);
+      // Valid files whose names start with ".." inside the project must NOT be rejected by inside().
+      const dotdot = put('proj/..cache/item.txt', 'ok');
+      assert.equal(mayRead(strict(entry), dotdot), true, 'file inside ..cache inside project is allowed');
       // Narrowed OWN: electron/ is allowed, package.json at repo root is NOT allowed for an outside strict project.
       assert.equal(mayRead(strict(entry), path.resolve(root, 'package.json')), false, 'package.json outside electron/ is not implicitly readable');
       assert.equal(mayRead(strict(entry), path.resolve(root, 'electron', 'atlas.html')), true, 'electron/ helper stays readable');

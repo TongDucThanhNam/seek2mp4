@@ -24,10 +24,11 @@ const { fileURLToPath } = require('url');
 const PROJECT_MARKERS = ['package.json', 'hyperframes.json'];
 const MAX_LEVELS = 12;
 
+const realpathNative = fs.realpathSync.native || fs.realpathSync;
 // Resolves symbolic links even when the leaf does not exist yet (by resolving the nearest existing parent).
 const real = (p) => {
   const abs = path.resolve(p);
-  try { return fs.realpathSync(abs); } catch {}
+  try { return realpathNative(abs); } catch {}
   const tail = [];
   let cur = abs;
   for (let i = 0; i < 64; i++) {
@@ -35,7 +36,7 @@ const real = (p) => {
     if (parent === cur) return abs;
     tail.unshift(path.basename(cur));
     cur = parent;
-    try { return path.join(fs.realpathSync(cur), ...tail); } catch {}
+    try { return path.join(realpathNative(cur), ...tail); } catch {}
   }
   return abs;
 };
@@ -44,7 +45,7 @@ const pathKey = (p) => (process.platform === 'win32' ? String(p).toLowerCase() :
 const samePath = (a, b) => a !== null && b !== null && pathKey(a) === pathKey(b);
 const inside = (dir, file) => {
   const rel = path.relative(dir, file);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 };
 const homeDir = () => { try { return real(os.homedir()); } catch { return null; } };
 // Home, or a folder above it: a page there would reach every file of the user.
@@ -108,6 +109,7 @@ function pageFiles(entryUrl, opts = {}) {
 function inProject(policy, file) {
   if (!policy || !file || isNetworkFile(file)) return false;
   const r = real(file);
+  if (isNetworkFile(r)) return false;
   if (inside(OWN, r) || policy.files.has(pathKey(r))) return true;
   return policy.roots.some(({ dir, flat }) => (flat ? samePath(path.dirname(r), dir) && !path.basename(r).startsWith('.') : inside(dir, r)));
 }

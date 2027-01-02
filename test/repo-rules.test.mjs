@@ -153,6 +153,8 @@ describe('pull request rules', () => {
     const prep = checkFiles([file('package.json', '{"scripts":{"prepare":"node evil.js"},"bundledDependencies":["x"]}', { status: 'M', base: '{"scripts":{}}' })]);
     assert.ok(prep.notices.some((n) => /script "prepare"/.test(n)), 'flags prepare script change');
     assert.ok(prep.notices.some((n) => /bundledDependencies/.test(n)), 'flags bundledDependencies');
+    assert.equal(errors(file('package.json', '{"scripts":{"prepack":"node x.js"}}', { status: 'M', base: '{"scripts":{}}' })).length, 1, 'blocks prepack');
+    assert.equal(errors(file('.npmrc', 'registry=https://evil.test/')).length, 1, 'blocks .npmrc');
     const spv = checkFiles([file('native/arc/shader.spv.h', 'static const uint32_t s[] = { 0x07230203, 0x00010000 };')]);
     assert.ok(spv.notices.some((n) => /SPIR-V bytecode/.test(n)), 'flags embedded SPIR-V bytecode');
     const lock = (p) => file('package-lock.json', JSON.stringify({ packages: { '': {}, 'node_modules/a': p } }));

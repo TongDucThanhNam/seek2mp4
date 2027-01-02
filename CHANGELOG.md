@@ -4,18 +4,16 @@ Each release on npm has a section here, newest first. The release workflow publi
 
 ## Unreleased
 
+A security release: releases wait for human 2FA approval on npm, a page from the web gets no file of this computer into the sound, the EGL vendor file on Linux is private, network shares are blocked, and a new `--strict-files` keeps a local page to the files of its project.
+
 - **Releases wait for a person.** A version is built and tested on GitHub, and reaches npm users only after the maintainer has approved it with a second factor (`docs/security-standard.md`).
 - **A page opens no window and saves no file.** `window.open()` gives `null` during a render, and a download is dropped.
 - **`--format fmp4`**: a failed render leaves the video that was at the output path before, and never removes a device or a pipe.
 - **Damaged MP4 and M4A files** with impossible sample counts end with a clear error instead of using up the memory.
-- **The daemon** drops connections that send without end or never say who they are.
+- **The daemon and worker pool** drop connections that send without end or never say who they are, use constant-time token comparison (`crypto.timingSafeEqual`), and tighten Chromium cache folders on Linux/macOS to `0700`.
 - **Warnings** show what a page wrote without control characters.
 - **Windows:** `taskkill`, `tasklist`, `reg` and the GPU driver's DLLs are taken from the system folder only.
 - `setup` on Linux suggests the Node.js snap, no longer a script that is downloaded and run as root.
-- **IPC and cache hardening:** worker pool IPC tokens use constant-time comparison (`crypto.timingSafeEqual`), and pre-existing Chromium cache folders on Linux/macOS are tightened to `0700`.
-
-
-A security fix: a page from the web gets no file of this computer into the sound, and the EGL vendor file on Linux is private. A new `--strict-files` keeps a local page to the files of its project.
 
 **Please update:** in 0.2.12 and earlier, a HyperFrames page served over `http(s)` and rendered with `--audio auto` could name a local sound or video file and get it into the output. On Linux, the EGL vendor file that turns on GPU WebGL was written under a fixed name in the shared temp folder, where another user of the computer could choose the library it loads.
 

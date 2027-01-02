@@ -88,17 +88,20 @@ export function checkFiles(files) {
     if (!/unsafe-commands\.mjs$|^test\/repo-rules\.test\.mjs$/.test(f.path)) {
       for (const u of findUnsafe(f.added())) notices.push(`${f.path}: adds text that ${u.what}`);
     }
-    if (!/^test\/repo-rules\.test\.mjs$/.test(f.path) && /\b0x07230203\b/i.test(f.added())) {
+    if (!/^(?:scripts\/check-pr\.mjs|test\/repo-rules\.test\.mjs)$/.test(f.path) && /\b0x07230203\b/i.test(f.added())) {
       notices.push(`${f.path}: embeds SPIR-V bytecode (0x07230203); verify it reproduces from shader source`);
+    }
+    if (path.basename(f.path) === '.npmrc') {
+      errors.push(`${f.path}: .npmrc files are not allowed in this repository (they can change registry or script-shell)`);
     }
     if (path.basename(f.path) === 'package.json') {
       const now = json(data), before = json(f.readBase() || Buffer.from('{}')) || {};
       if (!now) errors.push(`${f.path}: not valid JSON`);
-      for (const s of ['preinstall', 'install', 'postinstall']) {
-        if (now?.scripts?.[s] && now.scripts[s] !== before.scripts?.[s]) errors.push(`${f.path}: "${s}" would run on the machine of everyone who installs it`);
+      for (const s of ['preinstall', 'install', 'postinstall', 'prepack', 'postpack', 'prepublish', 'prepublishOnly']) {
+        if (now?.scripts?.[s] && now.scripts[s] !== before.scripts?.[s]) errors.push(`${f.path}: "${s}" would run automatically during install, pack or publish`);
       }
-      for (const s of ['prepare', 'preprepare', 'postprepare', 'prepack', 'postpack', 'prepublish', 'prepublishOnly']) {
-        if (now?.scripts?.[s] && now.scripts[s] !== before.scripts?.[s]) notices.push(`${f.path}: script "${s}" runs on install/pack/publish`);
+      for (const s of ['prepare', 'preprepare', 'postprepare']) {
+        if (now?.scripts?.[s] && now.scripts[s] !== before.scripts?.[s]) notices.push(`${f.path}: script "${s}" runs on git install/build`);
       }
       for (const kind of ['dependencies', 'optionalDependencies', 'peerDependencies', 'devDependencies', 'bundleDependencies', 'bundledDependencies']) {
         for (const name of Object.keys(now?.[kind] || {})) {

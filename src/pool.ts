@@ -13,8 +13,13 @@ const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 
 function sameIpcToken(given: unknown, expected: string): boolean {
   if (typeof given !== 'string') return false;
-  const digest = (s: string) => crypto.createHash('sha256').update(s).digest();
+  const digest = (b: Buffer | string) => crypto.createHash('sha256').update(b).digest();
   return crypto.timingSafeEqual(digest(given), digest(expected));
+}
+
+function sameIpcTokenBuf(given: Buffer, expected: string): boolean {
+  const digest = (b: Buffer) => crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(digest(given), digest(Buffer.from(expected, 'utf8')));
 }
 
 export interface SegmentJob {
@@ -999,6 +1004,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
   // 1. JSON control IPC server
   const server = net.createServer();
+  server.maxConnections = Math.max(32, workerCount * 4);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
@@ -1011,6 +1017,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
 
   // 2. Zero-disk binary AVCC segment receiver over localhost loopback
   const binServer = net.createServer((sock) => {
+    sock.on('error', () => sock.destroy());
     sock.setNoDelay(true);
     const hdrTimer = setTimeout(() => sock.destroy(), 30_000);
     sock.on('close', () => clearTimeout(hdrTimer));
@@ -1032,8 +1039,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
       received += chunk.length;
       if (!parsedHdr && received >= 60) {
         const hdrAll = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, received);
-        const tokenStr = hdrAll.subarray(0, 32).toString('ascii');
-        if (!sameIpcToken(tokenStr, ipcToken)) {
+        if (!sameIpcTokenBuf(hdrAll.subarray(0, 32), ipcToken)) {
           sock.destroy();
           return;
         }
@@ -1085,6 +1091,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     });
     sock.on('error', () => {});
   });
+  binServer.maxConnections = Math.max(32, workerCount * 4);
   await new Promise<void>((resolve, reject) => {
     binServer.once('error', reject);
     binServer.listen(0, '127.0.0.1', () => {
@@ -1635,6 +1642,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     sock.setNoDelay(true);
     sock.setEncoding('utf8');
     let buf = '';
+    sock.on('error', () => sock.destroy());
     const authTimer = setTimeout(() => sock.destroy(), 15_000);
     sock.on('close', () => clearTimeout(authTimer));
     const onData = (chunk: string) => {

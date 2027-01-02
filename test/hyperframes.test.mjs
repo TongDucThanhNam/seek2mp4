@@ -742,7 +742,7 @@ describe('HyperFrames renders', () => {
     return own('proj4/page/index.html', `<!doctype html><body style="margin:0;background:#f00"><script>
       const get = (u) => fetch(u).then((r) => r.text(), () => null);
       const frame = (u) => new Promise((done) => { const f = document.createElement('iframe'); f.src = u;
-        f.onload = () => { let t = null; try { t = f.contentDocument.body.textContent; } catch {} done(t || null); }; document.body.appendChild(f); });
+        f.onload = () => { let t = null; try { t = f.contentDocument.body.textContent; } catch {} f.remove(); done(t || null); }; document.body.appendChild(f); });
       const worker = () => new Promise((done) => { const w = new Worker(URL.createObjectURL(new Blob([\`fetch(${JSON.stringify(pathToFileURL(secret).href)}).then((r) => r.text(), () => null).then(postMessage)\`]))); w.onmessage = (e) => done(e.data); w.onerror = () => done(null); });
       window.ready = (async () => {
         const got = [await get(${JSON.stringify(pathToFileURL(secret).href)}), await get('../data/link.txt'), await frame(${JSON.stringify(pathToFileURL(secret).href)}), await worker()];
