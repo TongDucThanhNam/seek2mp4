@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRenderer, type Renderer, type RenderOptions, type RenderResult } from './index.js';
+import { dropWhenSilent } from './pool.js';
 
 export interface DaemonStateFile {
   pid: number;
@@ -250,8 +251,7 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
     const parts: string[] = [];
     let chars = 0;
     let done = false;
-    const waiting = setTimeout(() => sock.destroy(), REQUEST_TIMEOUT_MS);
-    sock.on('close', () => clearTimeout(waiting));
+    const stopWaiting = dropWhenSilent(sock, REQUEST_TIMEOUT_MS);
     const reply = (obj: Record<string, unknown>) => {
       if (!sock.destroyed) {
         try { sock.end(JSON.stringify(obj) + '\n'); } catch {}
@@ -266,7 +266,7 @@ export async function runDaemonServer(opts: { idleTimeoutMs?: number } = {}): Pr
       if (chars > MAX_REQUEST_CHARS) { sock.destroy(); return; }
       if (nl === -1) return;
       done = true;
-      clearTimeout(waiting);
+      stopWaiting();
       const line = parts.join('').trim();
       parts.length = 0;
       let msg: any;

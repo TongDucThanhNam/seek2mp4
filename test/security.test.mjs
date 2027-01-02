@@ -7,10 +7,12 @@ import { createRequire } from 'node:module';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { after, describe, it, timed } from './parts.mjs';
 import { getDaemonStatus, rendererConfigKey, startDaemon, stopDaemon } from '../dist/daemon.js';
 import { printable, resolveBackend, windowsTool } from '../dist/env.js';
 import { createRenderer, extractMp4AudioTrack, render } from '../dist/index.js';
+import { dropWhenSilent } from '../dist/pool.js';
 
 const { parseMp4VideoTrack } = createRequire(import.meta.url)('../electron/media-seek.cjs');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-security-'));
@@ -218,5 +220,44 @@ describe('strictFiles per renderer', () => {
         await r.close();
       }
     }
+  });
+});
+
+describe('silent connection timer', () => {
+  timed('accepts data that arrived during a stall longer than the limit and still drops a silent socket', async () => {
+    const runStall = () => new Promise((resolve) => {
+      const srv = net.createServer((sock) => {
+        let gotData = false;
+        sock.on('error', () => {});
+        const stop = dropWhenSilent(sock, 300, 100);
+        sock.on('data', () => { gotData = true; stop(); sock.end(); });
+        sock.on('close', () => { srv.close(); resolve(gotData); });
+        const end = Date.now() + 900;
+        while (Date.now() < end);
+      });
+      srv.listen(0, '127.0.0.1', () => {
+        const w = new Worker(`const n=require('net');const s=n.connect(${srv.address().port},'127.0.0.1',()=>s.write('auth\\n'));s.on('error',()=>{});setTimeout(()=>s.destroy(),1600)`, { eval: true });
+        w.unref();
+      });
+    });
+    let accepted = 0;
+    for (let i = 0; i < 5; i++) accepted += (await runStall()) ? 1 : 0;
+    assert.equal(accepted, 5, 'all 5 connections whose data arrived during the stall are accepted');
+
+    const started = Date.now();
+    await new Promise((resolve) => {
+      const srv = net.createServer((sock) => {
+        sock.on('error', () => {});
+        dropWhenSilent(sock, 300, 100);
+        sock.on('close', () => { srv.close(); resolve(); });
+      });
+      srv.listen(0, '127.0.0.1', () => {
+        const client = net.connect(srv.address().port, '127.0.0.1');
+        client.on('error', () => {});
+        srv.once('close', () => client.destroy());
+      });
+    });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 200 && elapsed < 2000, `silent socket closed after ${elapsed} ms`);
   });
 });

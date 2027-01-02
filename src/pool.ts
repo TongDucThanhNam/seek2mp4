@@ -11,6 +11,41 @@ import type { AvccSegment } from './mp4-muxer.js';
 
 const EVENT_PREFIX = '__SEEK2MP4_EVENT__ ';
 
+/**
+ * Destroys a silent socket after limitMs counted in tickMs steps so a stalled event loop or
+ * system sleep spends only one tick, letting data that already arrived be read first.
+ */
+export function dropWhenSilent(sock: net.Socket, limitMs: number, tickMs = 1000): () => void {
+  if (sock.destroyed) return () => {};
+  let remaining = Math.max(1, Math.ceil(limitMs / tickMs));
+  let stopped = false;
+  let timer: NodeJS.Timeout | null = null;
+  let immediate: NodeJS.Immediate | null = null;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (immediate) { clearImmediate(immediate); immediate = null; }
+    sock.removeListener('close', stop);
+  };
+  const onTick = () => {
+    timer = null;
+    if (stopped || sock.destroyed) return;
+    remaining -= 1;
+    if (remaining > 0) {
+      timer = setTimeout(onTick, tickMs);
+      return;
+    }
+    immediate = setImmediate(() => {
+      immediate = null;
+      if (!stopped && !sock.destroyed) sock.destroy();
+    });
+  };
+  timer = setTimeout(onTick, tickMs);
+  sock.once('close', stop);
+  return stop;
+}
+
 function sameIpcToken(given: unknown, expected: string): boolean {
   if (typeof given !== 'string') return false;
   const digest = (b: Buffer | string) => crypto.createHash('sha256').update(b).digest();
@@ -1020,8 +1055,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
   const binServer = net.createServer((sock) => {
     sock.on('error', () => sock.destroy());
     sock.setNoDelay(true);
-    const hdrTimer = setTimeout(() => sock.destroy(), 30_000);
-    sock.on('close', () => clearTimeout(hdrTimer));
+    const stopHdrTimer = dropWhenSilent(sock, 30_000);
     const chunks: Buffer[] = [];
     let received = 0;
     let parsedHdr: {
@@ -1044,7 +1078,7 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
           sock.destroy();
           return;
         }
-        clearTimeout(hdrTimer);
+        stopHdrTimer();
         const segIndex = hdrAll.readUInt32LE(32);
         const spsLen = hdrAll.readUInt32LE(36);
         const ppsLen = hdrAll.readUInt32LE(40);
@@ -1644,15 +1678,14 @@ export async function createPersistentPool(opts: PersistentPoolOptions): Promise
     sock.setEncoding('utf8');
     let buf = '';
     sock.on('error', () => sock.destroy());
-    const authTimer = setTimeout(() => sock.destroy(), 15_000);
-    sock.on('close', () => clearTimeout(authTimer));
+    const stopAuthTimer = dropWhenSilent(sock, 15_000);
     const onData = (chunk: string) => {
       buf += chunk;
       const nl = buf.indexOf('\n');
       // A worker's first line is short. Any other program on this computer can connect too.
       if ((nl === -1 ? buf.length : nl) > 4096) { sock.destroy(); return; }
       if (nl === -1) return;
-      clearTimeout(authTimer);
+      stopAuthTimer();
       const line = buf.slice(0, nl).trim();
       sock.removeListener('data', onData);
       try {
