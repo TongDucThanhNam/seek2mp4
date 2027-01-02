@@ -118,7 +118,7 @@ function sendRpc(port: number, payload: Record<string, unknown>, timeoutMs = 150
   });
 }
 
-function rendererConfigKey(opts: RenderOptions): string {
+export function rendererConfigKey(opts: RenderOptions): string {
   return JSON.stringify({
     width: opts.width,
     height: opts.height,
@@ -131,6 +131,7 @@ function rendererConfigKey(opts: RenderOptions): string {
     compositeTransforms: opts.compositeTransforms !== false,
     transparent: Boolean(opts.transparent),
     holdFrames: Boolean(opts.holdFrames),
+    strictFiles: Boolean(opts.strictFiles),
     encoder: opts.encoder ?? 'auto',
     preset: opts.preset ?? 'balanced',
     qp: opts.qp ?? null,

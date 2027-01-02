@@ -120,7 +120,8 @@ export interface PageOptions {
    * A page opened from a file may load only the files of its project (the folder of the entry, or
    * the root of its package or workspace, never the home folder), and seek2mp4 reads no other file
    * for it. Without it, such a page can read any file the user can, as in 0.2.12, and a render warns
-   * when it reads one outside its project. Use it for pages that you did not write.
+   * when it reads one outside its project. Use it for pages that you did not write. In
+   * createRenderer(), it is set for the whole renderer; create another renderer to change it.
    */
   strictFiles?: boolean;
 }
@@ -417,6 +418,7 @@ export interface RendererJobOptions {
   segmentSeconds?: SegmentSecondsOption;
   seek?: SeekMode;
   allowStatic?: boolean;
+  /** Must match the renderer's strictFiles setting when given; create another renderer to change it. */
   strictFiles?: boolean;
   element?: string;
   click?: string[] | 'none';
@@ -3044,6 +3046,12 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     return reopening;
   };
 
+  const rendererStrictFiles = Boolean(options.strictFiles);
+  const assertJobStrictFiles = (jobStrictFiles: boolean | undefined) => {
+    if (jobStrictFiles !== undefined && Boolean(jobStrictFiles) !== rendererStrictFiles) {
+      throw new Error(`strictFiles (${Boolean(jobStrictFiles)}) does not match this renderer (${rendererStrictFiles}); create another renderer for it.`);
+    }
+  };
   let activeUrl = initialUrl;
   const audioCache = new Map<string, ExtractedAudioTrack>();
 
@@ -3056,6 +3064,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
     async render(job: RendererJobOptions): Promise<RenderResult> {
       if (reopening) await reopening;
       if (closed) throw new Error('Renderer has been closed');
+      assertJobStrictFiles(job.strictFiles);
       const tStart = performance.now();
       if (!job.output || typeof job.output !== 'string') throw new Error('Missing required option: output (path to output .mp4 file).');
       if (typeof job.duration !== 'number' || !Number.isFinite(job.duration) || job.duration <= 0) {
@@ -3262,6 +3271,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const done = (async (): Promise<RenderResult> => {
         const tStart = performance.now();
         if (closed) throw new Error('Renderer has been closed');
+        assertJobStrictFiles(job.strictFiles);
         if (transparent) {
           throw new Error('renderer.renderStream() does not support transparent renderers (alpha output renders to a .mov or .webm file).');
         }

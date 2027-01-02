@@ -8,9 +8,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, it, timed } from './parts.mjs';
-import { getDaemonStatus, startDaemon, stopDaemon } from '../dist/daemon.js';
+import { getDaemonStatus, rendererConfigKey, startDaemon, stopDaemon } from '../dist/daemon.js';
 import { printable, resolveBackend, windowsTool } from '../dist/env.js';
-import { extractMp4AudioTrack, render } from '../dist/index.js';
+import { createRenderer, extractMp4AudioTrack, render } from '../dist/index.js';
 
 const { parseMp4VideoTrack } = createRequire(import.meta.url)('../electron/media-seek.cjs');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-security-'));
@@ -157,6 +157,34 @@ describe('the daemon', () => {
       await stopDaemon().catch(() => {});
       if (before === undefined) delete process.env.SEEK2MP4_DAEMON_FILE;
       else process.env.SEEK2MP4_DAEMON_FILE = before;
+    }
+  });
+});
+
+describe('strictFiles per renderer', () => {
+  it('keys daemon pools by strictFiles and treats missing as false', () => {
+    const base = { entry: 'a.html', output: 'a.mp4', width: 320, height: 240, fps: 10, duration: 1 };
+    assert.equal(rendererConfigKey(base), rendererConfigKey({ ...base, strictFiles: false }));
+    assert.notEqual(rendererConfigKey({ ...base, strictFiles: true }), rendererConfigKey({ ...base, strictFiles: false }));
+  });
+
+  timed('rejects a job whose strictFiles differs from its renderer in both directions', async () => {
+    const entry = path.join(dir, 'strict-renderer.html');
+    fs.writeFileSync(entry, '<!doctype html><script>window.seek=()=>{}</script>');
+    for (const [rendererStrict, jobStrict] of [[false, true], [true, false]]) {
+      const r = await createRenderer({ entry, width: 320, height: 240, fps: 10, workers: 1, strictFiles: rendererStrict });
+      try {
+        await assert.rejects(
+          r.render({ output: path.join(dir, `mismatch-${rendererStrict}.mp4`), duration: 0.2, strictFiles: jobStrict }),
+          /create another renderer/
+        );
+        await assert.rejects(
+          r.renderStream({ duration: 0.2, strictFiles: jobStrict }).done,
+          /create another renderer/
+        );
+      } finally {
+        await r.close();
+      }
     }
   });
 });
