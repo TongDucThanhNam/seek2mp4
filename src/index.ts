@@ -44,6 +44,7 @@ import {
   macGpuCapture,
   probeGpuCaps,
   spawnGroupOptions,
+  swiftShaderEnv,
   waitProcessGroupsExit,
   resolveBackend,
   type Backend,
@@ -675,18 +676,19 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
   const cfgPath = path.join(tmpDir, 'probe.json');
   const userDataDir = path.join(tmpDir, 'ud');
   fs.mkdirSync(userDataDir, { recursive: true });
+  const chromiumArgs = backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS;
   fs.writeFileSync(cfgPath, JSON.stringify({
     probePage: { url, loadTimeoutMs, element: opts.element ?? null, fx: opts.fx ?? true, strictFiles: Boolean(opts.strictFiles) },
     backend,
     W: opts.width ?? 640,
     H: opts.height ?? 360,
     sub: 1,
-    chromiumArgs: backend === 'cpu' ? cpuBackendArgs() : GPU_RASTER_ARGS,
+    chromiumArgs,
     userDataDir,
     parentPid: process.pid
   }));
   const proc = spawn(resolveElectronBinary(), [...electronLaunchArgs(backend), path.join(electronDir(), 'worker.cjs')], {
-    env: electronSpawnEnv({ SEEK2MP4_CFG: cfgPath }),
+    env: electronSpawnEnv({ ...swiftShaderEnv(chromiumArgs), SEEK2MP4_CFG: cfgPath }),
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     ...spawnGroupOptions()
