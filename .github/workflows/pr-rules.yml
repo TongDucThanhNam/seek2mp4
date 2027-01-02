@@ -4,11 +4,13 @@ name: PR rules
 # install scripts, packages from npm only, no hidden characters. It also lists the changed files that need
 # a careful reader.
 #
-# pull_request_target runs this file and the script from main, so a pull request cannot switch off its own
-# check, and it runs without waiting for approval. That event is only safe because the pull request's
-# commits are read as data: never check them out, install or run anything of them here.
+# The script comes from main and reads the pull request's commits as data: never check them out, install or
+# run anything of them here. A pull request could still change this file, and with it its own check. That
+# shows in its diff, this run has nothing to steal (pull_request: no secrets, a read-only token), and
+# release.yml checks everything since the last release again. Do not use pull_request_target instead: it
+# would run with the rights of main, and GitHub blocks it in public repositories.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions:

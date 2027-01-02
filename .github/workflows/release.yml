@@ -40,12 +40,21 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
+          fetch-depth: 0 # the tags, and every commit since the last one
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
       - id: plan
         run: node scripts/release-check.mjs plan
+      # "PR rules" once more, for all that changed since the last release: a pull request can change the
+      # workflow that checks it.
+      - name: Check every change since the last release
+        if: steps.plan.outputs.publish == 'true'
+        run: |
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD)
+          echo "Since $last"
+          node scripts/check-pr.mjs "$(git rev-parse "$last^{commit}")" "$(git rev-parse HEAD)"
 
   test:
     needs: plan
