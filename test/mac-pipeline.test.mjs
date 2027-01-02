@@ -104,11 +104,20 @@ describe('macOS GPU capture defaults', () => {
 
 describe('macOS IOSurface conversion', { skip: darwin ? false : 'macOS only' }, () => {
   let native;
-  const load = () => {
-    if (native) return native;
+  let testAddonDir = null;
+  const loadProd = () => {
     const file = path.join(root, 'electron/mac-iosurface.node');
     if (!fs.existsSync(file)) execFileSync(process.execPath, [path.join(root, 'scripts/build-mac-iosurface.mjs')], { stdio: 'inherit' });
-    native = require(file);
+    return require(file);
+  };
+  const load = () => {
+    if (native) return native;
+    loadProd();
+    testAddonDir = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-iosurface-test-'));
+    const testFile = path.join(testAddonDir, 'mac-iosurface-test.node');
+    execFileSync(process.execPath, [path.join(root, 'scripts/build-mac-iosurface.mjs'), '--testing', '--out', testFile], { stdio: 'inherit' });
+    native = require(testFile);
+    process.once('exit', () => { try { fs.rmSync(testAddonDir, { recursive: true, force: true }); } catch {} });
     return native;
   };
 
@@ -121,6 +130,14 @@ describe('macOS IOSurface conversion', { skip: darwin ? false : 'macOS only' }, 
     assert.ok(handle);
     return { handle, ox, oy };
   };
+
+  it('does not export test surface helpers in the production addon and rejects bogus handles in test builds', () => {
+    const prod = loadProd();
+    assert.equal(prod.makeTestSurface, undefined, 'production addon omits makeTestSurface');
+    assert.equal(prod.freeTestSurface, undefined, 'production addon omits freeTestSurface');
+    const n = load();
+    assert.equal(n.freeTestSurface(Buffer.alloc(8, 0x41)), false, 'rejects arbitrary pointer buffer');
+  });
 
   it('keeps at most 12 surfaces mapped and lets them go', () => {
     const n = load();
