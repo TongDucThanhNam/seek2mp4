@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_SEEK2MP4_dmabuf_import",
+    "type": "GLOBAL",
+    "library_path": "./libvkimport_layer.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Strips VkExportMemoryAllocateInfo when importing a dma-buf fd so NVIDIA drivers do not allocate new memory."
+  }
+}

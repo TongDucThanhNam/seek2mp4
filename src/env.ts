@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -85,7 +86,7 @@ export const MAC_GPU_ARGS = [
 
 /**
  * Linux zero-copy (SEEK2MP4_ARC=1): Chromium composites with Vulkan and paints into dma-bufs, which
- * electron/arc-acc.cjs hands to a VA-API encoder. The worker recognises this mode by --use-angle=vulkan.
+ * electron/arc-acc.cjs hands to a hardware encoder. The worker recognises this mode by --enable-features=Vulkan*.
  */
 export const ARC_ARGS: string[] = [
   ...CPU_RASTER_ARGS,
@@ -96,43 +97,231 @@ export const ARC_ARGS: string[] = [
   '--enable-gpu-rasterization',
   '--enable-accelerated-2d-canvas',
   '--enable-features=Vulkan,VulkanFromANGLE,DefaultANGLEVulkan',
-  '--disable-features=StatefulMemoryPressure'
+  '--disable-features=StatefulMemoryPressure',
+  // What a page sees must not depend on the desktop behind DISPLAY: its font for system-ui and its 'reduce motion' setting are the ones of headless Chromium.
+  '--system-font-family=sans',
+  '--force-prefers-no-reduced-motion'
 ];
+
+/** True for the switches of the zero-copy path (either vendor); the worker tests the same thing. */
+export function isArcArgs(chromiumArgs: string[]): boolean {
+  return chromiumArgs.some((a) => a.startsWith('--enable-features=Vulkan'));
+}
+
+/** Settings of the CPU backend: whoever sets one wants that backend. */
+const CPU_BACKEND_ENV_VARS = ['SEEK2MP4_CPU_WEBGL', 'SEEK2MP4_CPU_WASM', 'SEEK2MP4_SHM_CAPTURE'] as const;
 
 export interface ArcPlan {
   /** Render node that composites and encodes, or null when the CPU backend renders. */
   device: string | null;
+  nvidia: boolean;
   reason: string;
 }
 
+/** sysfs folder of the PCI device behind a render node, '' when there is no such node. */
+function renderNodeSysDir(device: string, sysRoot: string): string {
+  try {
+    const { rdev } = fs.statSync(device);
+    const major = (rdev >> 8) & 0xfff;
+    const minor = (rdev & 0xff) | ((rdev >> 12) & 0xfff00);
+    return path.join(sysRoot, 'dev', 'char', `${major}:${minor}`, 'device');
+  } catch {
+    return '';
+  }
+}
+
+/** PCI vendor of a render node ('0x10de' NVIDIA, '0x8086' Intel), '' when unknown. */
+export function renderNodeVendor(device: string, sysRoot: string = '/sys'): string {
+  const dir = renderNodeSysDir(device, sysRoot);
+  return dir && readTrimmed(path.join(dir, 'vendor'));
+}
+
+/** First accessible render node of an NVIDIA GPU, or null. */
+export function findNvidiaRenderNode(sysRoot: string = '/sys', driDir: string = '/dev/dri'): string | null {
+  try {
+    for (const n of fs.readdirSync(driDir).filter((d) => /^renderD\d+$/.test(d)).sort()) {
+      const node = path.join(driDir, n);
+      if (renderNodeVendor(node, sysRoot) !== '0x10de') continue;
+      try { fs.accessSync(node, fs.constants.R_OK | fs.constants.W_OK); return node; } catch {}
+    }
+  } catch {}
+  return null;
+}
+
 /**
- * Whether a render takes the zero-copy path, or why not; null unless SEEK2MP4_ARC=1 on Linux. This only looks at
- * what is cheap to check: a display without DRI3 or a driver that refuses the frames shows up when
- * the render starts, and render() then falls back to the CPU backend too.
+ * Render node of the zero-copy path; setup and render() must agree on it. With two GPUs the first node is often the
+ * integrated one, but where the NVIDIA part is built the NVIDIA GPU is meant.
+ */
+export function findArcDevice(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  helperDir: string = path.join(packageRoot(), 'native', 'arc'),
+  sysRoot: string = '/sys'
+): string | null {
+  return (!env.SEEK2MP4_VAAPI_DEVICE && arcBuilt(helperDir, true) && findNvidiaRenderNode(sysRoot)) || findVaapiDevice(env, platform);
+}
+
+/** True when native/arc helpers exist for the requested vendor; a change means run setup again. */
+export function arcBuilt(helperDir: string = path.join(packageRoot(), 'native', 'arc'), nvidia: boolean = false): boolean {
+  if (!fs.existsSync(path.join(helperDir, 'dmabuf.node'))) return false;
+  if (!nvidia) return fs.existsSync(path.join(helperDir, 'arcenc'));
+  const nvDir = path.join(helperDir, 'nvidia');
+  return (
+    fs.existsSync(path.join(nvDir, 'nvarcenc')) &&
+    fs.existsSync(path.join(nvDir, 'libvkimport_layer.so')) &&
+    fs.existsSync(path.join(nvDir, 'vkimport_layer.json'))
+  );
+}
+
+/**
+ * Whether a render takes the zero-copy path, or why not.
+ * SEEK2MP4_ARC=0 disables it; SEEK2MP4_ARC=1 tries it and returns a reason when it cannot;
+ * otherwise (automatic) it is used only when setup verified this device and the CPU backend was not explicitly chosen.
  */
 export function arcPlan(
-  job: { oneShot?: boolean; fps: number; subframes: number; transparent: boolean; encoder: string },
+  job: { oneShot?: boolean; fps: number; subframes: number; transparent: boolean; encoder: string; cpuOnly?: boolean },
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-  helperDir: string = path.join(packageRoot(), 'native', 'arc')
+  helperDir: string = path.join(packageRoot(), 'native', 'arc'),
+  isVerified: (device: string) => boolean = () => false,
+  sysRoot: string = '/sys'
 ): ArcPlan | null {
-  if (platform !== 'linux' || env.SEEK2MP4_ARC !== '1') return null;
-  if (!job.oneShot) return { device: null, reason: 'only render() to an MP4 file uses it' };
-  if (job.transparent) return { device: null, reason: 'it has no alpha output' };
-  if (job.subframes > 1) return { device: null, reason: 'it has no motion blur' };
-  if (!Number.isInteger(job.fps)) return { device: null, reason: 'it needs a whole number of frames per second' };
-  if (job.encoder !== 'auto' && job.encoder !== 'vaapi') {
-    return { device: null, reason: `--encoder ${job.encoder} was asked for` };
+  if (platform !== 'linux') return null;
+  const mode = env.SEEK2MP4_ARC;
+  if (mode === '0') return null;
+  const asked = mode === '1';
+  if (!asked && (job.cpuOnly || String(env.SEEK2MP4_BACKEND || '').trim().toLowerCase() === 'cpu' || CPU_BACKEND_ENV_VARS.some((k) => Boolean(env[k])))) return null;
+  const fail = (reason: string): ArcPlan | null => (asked ? { device: null, nvidia: false, reason } : null);
+  if (!job.oneShot) return fail('only render() to an MP4 file uses it');
+  if (job.transparent) return fail('it has no alpha output');
+  if (job.subframes > 1) return fail('it has no motion blur');
+  if (!Number.isInteger(job.fps)) return fail('it needs a whole number of frames per second');
+  if (job.encoder !== 'auto' && job.encoder !== 'vaapi' && job.encoder !== 'nvenc') {
+    return fail(`--encoder ${job.encoder} was asked for`);
   }
-  if (arch !== 'x64') return { device: null, reason: 'it needs Linux x64' };
-  if (!fs.existsSync(path.join(helperDir, 'arcenc')) || !fs.existsSync(path.join(helperDir, 'dmabuf.node'))) {
-    return { device: null, reason: 'native/arc is not built (bash native/arc/build.sh)' };
+  if (arch !== 'x64') return fail('it needs Linux x64');
+  if (!arcBuilt(helperDir) && !arcBuilt(helperDir, true)) {
+    return fail('native/arc is not built (bash native/arc/build.sh)');
   }
-  if (!env.DISPLAY) return { device: null, reason: 'it needs an X display with DRI3 (DISPLAY is not set)' };
-  const device = findVaapiDevice(env, platform);
-  if (!device) return { device: null, reason: 'no VA-API render node is accessible' };
-  return { device, reason: '' };
+  if (!env.DISPLAY) return fail('it needs an X display with DRI3 (DISPLAY is not set)');
+  const device = findArcDevice(env, platform, helperDir, sysRoot);
+  if (!device) return fail('no VA-API render node is accessible');
+  const nvidia = renderNodeVendor(device, sysRoot) === '0x10de';
+  if (nvidia && job.encoder === 'vaapi') return fail('--encoder vaapi was asked for');
+  if (!nvidia && job.encoder === 'nvenc') return fail('--encoder nvenc was asked for');
+  if (!arcBuilt(helperDir, nvidia)) {
+    return fail(nvidia ? 'the NVIDIA part of native/arc is not built (bash native/arc/build.sh nvidia)' : 'native/arc is not built (bash native/arc/build.sh)');
+  }
+  if (!asked && !isVerified(device)) return null;
+  return { device, nvidia, reason: '' };
+}
+
+function readTrimmed(filePath: string): string {
+  try {
+    return fs.readFileSync(filePath, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function sha256Prefix(filePath: string): string {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 16);
+  } catch {
+    return '';
+  }
+}
+
+/** Environment fingerprint (GPU, kernel, DISPLAY, Electron, VA-API/Vulkan drivers, helper binaries); a change means run setup again. */
+export function arcKey(
+  device: string,
+  env: NodeJS.ProcessEnv = process.env,
+  helperDir: string = path.join(packageRoot(), 'native', 'arc'),
+  sysRoot: string = '/sys',
+  procRoot: string = '/proc'
+): string {
+  const sysDir = renderNodeSysDir(device, sysRoot);
+  if (!sysDir) return '';
+  const realDevice = fs.realpathSync(device);
+  const vendor = readTrimmed(path.join(sysDir, 'vendor'));
+  const deviceId = readTrimmed(path.join(sysDir, 'device'));
+  if (!vendor || !deviceId) return '';
+  const libvaDirs = String(env.LIBVA_DRIVERS_PATH || '').split(':').filter(Boolean);
+  const vaDrivers = ['iHD_drv_video.so', 'i965_drv_video.so', 'radeonsi_drv_video.so'];
+  const mesaFiles = ['dri/iHD_drv_video.so', 'dri/i965_drv_video.so', 'dri/radeonsi_drv_video.so', 'libvulkan_intel.so', 'libvulkan_radeon.so'];
+  const candidates: string[] = [];
+  for (const dir of libvaDirs) {
+    for (const name of vaDrivers) candidates.push(path.join(dir, name));
+  }
+  for (const dir of MESA_LIB_DIRS) {
+    for (const name of mesaFiles) candidates.push(path.join(dir, name));
+  }
+  const seen = new Set<string>();
+  const libs: [string, number, number][] = [];
+  for (const p of candidates) {
+    try {
+      const real = fs.realpathSync(p);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      const st = fs.statSync(real);
+      libs.push([real, st.size, Math.floor(st.mtimeMs)]);
+    } catch {}
+  }
+  return JSON.stringify([
+    realDevice,
+    vendor,
+    deviceId,
+    os.release(),
+    electronRuntimeStatus().version,
+    env.ELECTRON_OVERRIDE_DIST_PATH || '',
+    env.DISPLAY || '',
+    env.LIBVA_DRIVER_NAME || '',
+    env.LIBVA_DRIVERS_PATH || '',
+    env.VK_DRIVER_FILES || '',
+    env.VK_ICD_FILENAMES || '',
+    env.DRI_PRIME || '',
+    env.LD_LIBRARY_PATH || '',
+    env.LD_PRELOAD || '',
+    env.SEEK2MP4_CHROMIUM_ARGS || '',
+    ...(vendor === '0x10de'
+      ? [
+          sha256Prefix(path.join(helperDir, 'nvidia', 'nvarcenc')),
+          sha256Prefix(path.join(helperDir, 'dmabuf.node')),
+          sha256Prefix(path.join(helperDir, 'nvidia', 'libvkimport_layer.so')),
+          libs,
+          readTrimmed(path.join(procRoot, 'driver', 'nvidia', 'version')).split(/\r?\n/, 1)[0] || '',
+          env.VK_ADD_LAYER_PATH || '',
+          env.VK_INSTANCE_LAYERS || '',
+          env.__EGL_VENDOR_LIBRARY_FILENAMES || ''
+        ]
+      : [
+          sha256Prefix(path.join(helperDir, 'arcenc')),
+          sha256Prefix(path.join(helperDir, 'dmabuf.node')),
+          libs
+        ])
+  ]);
+}
+
+/**
+ * Environment of the zero-copy workers. On NVIDIA a Vulkan layer removes VkExportMemoryAllocateInfo from Chromium's
+ * dma-buf imports: with it, NVIDIA's driver allocates new memory and every frame is empty.
+ */
+export function arcChildEnv(
+  plan: { device: string; nvidia: boolean },
+  env: NodeJS.ProcessEnv = process.env,
+  helperDir: string = path.join(packageRoot(), 'native', 'arc')
+): Record<string, string> {
+  const out: Record<string, string> = { SEEK2MP4_VAAPI_DEVICE: plan.device };
+  if (plan.nvidia) {
+    out.SEEK2MP4_ARC_NVIDIA = '1'; // worker.cjs: which helper encodes; preload.cjs: WebGL power preference
+    const nvDir = path.join(helperDir, 'nvidia');
+    out.VK_ADD_LAYER_PATH = env.VK_ADD_LAYER_PATH ? `${nvDir}:${env.VK_ADD_LAYER_PATH}` : nvDir;
+    out.VK_INSTANCE_LAYERS = env.VK_INSTANCE_LAYERS
+      ? `VK_LAYER_SEEK2MP4_dmabuf_import:${env.VK_INSTANCE_LAYERS}`
+      : 'VK_LAYER_SEEK2MP4_dmabuf_import';
+  }
+  return out;
 }
 
 export function macGpuCapture(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
@@ -346,7 +535,7 @@ export function electronLaunchArgs(
 ): string[] {
   if (backend !== 'cpu' || platform !== 'linux') return [];
   // Zero-copy (ARC_ARGS): headless Ozone cannot allocate dma-bufs, X11 with DRI3 can.
-  if (chromiumArgs.includes('--use-angle=vulkan')) return ['--no-sandbox', '--ozone-platform=x11'];
+  if (isArcArgs(chromiumArgs)) return ['--no-sandbox', '--ozone-platform=x11'];
   // No display server on cloud VMs / Colab / containers: Ozone's headless platform needs none.
   // Chromium refuses to run as root with its sandbox (Colab and most containers run as root), and
   // the SUID helper is rarely configured on pip/npm installs. Pages are the user's own content.

@@ -1,0 +1,63 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D u_src;
+layout(std430, binding = 1) writeonly buffer OutBuf {
+  uint data[];
+} u_out;
+
+layout(push_constant) uniform PC {
+  uint W;
+  uint H;
+  uint pitch;
+  uint chroma_off;
+} pc;
+
+uint pack_y(vec3 c0, vec3 c1, vec3 c2, vec3 c3) {
+  const vec3 k = vec3(0.2126, 0.7152, 0.0722);
+  uint y0 = uint(clamp(round(16.0 + 219.0 * dot(c0, k)), 16.0, 235.0));
+  uint y1 = uint(clamp(round(16.0 + 219.0 * dot(c1, k)), 16.0, 235.0));
+  uint y2 = uint(clamp(round(16.0 + 219.0 * dot(c2, k)), 16.0, 235.0));
+  uint y3 = uint(clamp(round(16.0 + 219.0 * dot(c3, k)), 16.0, 235.0));
+  return y0 | (y1 << 8) | (y2 << 16) | (y3 << 24);
+}
+
+uint pack_uv(vec3 avg0, vec3 avg1) {
+  const vec3 k = vec3(0.2126, 0.7152, 0.0722);
+  float y0 = dot(avg0, k);
+  uint cb0 = uint(clamp(round(128.0 + 224.0 * (avg0.b - y0) / 1.8556), 16.0, 240.0));
+  uint cr0 = uint(clamp(round(128.0 + 224.0 * (avg0.r - y0) / 1.5748), 16.0, 240.0));
+  float y1 = dot(avg1, k);
+  uint cb1 = uint(clamp(round(128.0 + 224.0 * (avg1.b - y1) / 1.8556), 16.0, 240.0));
+  uint cr1 = uint(clamp(round(128.0 + 224.0 * (avg1.r - y1) / 1.5748), 16.0, 240.0));
+  return cb0 | (cr0 << 8) | (cb1 << 16) | (cr1 << 24);
+}
+
+void main() {
+  uint gx = gl_GlobalInvocationID.x;
+  uint gy = gl_GlobalInvocationID.y;
+  uint x0 = gx * 4u;
+  uint y0 = gy * 2u;
+  if (x0 >= pc.W || y0 >= pc.H) return;
+
+  ivec2 maxc = ivec2(int(pc.W) - 1, int(pc.H) - 1);
+  vec3 r00 = texelFetch(u_src, clamp(ivec2(int(x0) + 0, int(y0) + 0), ivec2(0), maxc), 0).rgb;
+  vec3 r01 = texelFetch(u_src, clamp(ivec2(int(x0) + 1, int(y0) + 0), ivec2(0), maxc), 0).rgb;
+  vec3 r02 = texelFetch(u_src, clamp(ivec2(int(x0) + 2, int(y0) + 0), ivec2(0), maxc), 0).rgb;
+  vec3 r03 = texelFetch(u_src, clamp(ivec2(int(x0) + 3, int(y0) + 0), ivec2(0), maxc), 0).rgb;
+
+  vec3 r10 = texelFetch(u_src, clamp(ivec2(int(x0) + 0, int(y0) + 1), ivec2(0), maxc), 0).rgb;
+  vec3 r11 = texelFetch(u_src, clamp(ivec2(int(x0) + 1, int(y0) + 1), ivec2(0), maxc), 0).rgb;
+  vec3 r12 = texelFetch(u_src, clamp(ivec2(int(x0) + 2, int(y0) + 1), ivec2(0), maxc), 0).rgb;
+  vec3 r13 = texelFetch(u_src, clamp(ivec2(int(x0) + 3, int(y0) + 1), ivec2(0), maxc), 0).rgb;
+
+  u_out.data[(y0 * pc.pitch + x0) >> 2] = pack_y(r00, r01, r02, r03);
+  if (y0 + 1u < pc.H) {
+    u_out.data[((y0 + 1u) * pc.pitch + x0) >> 2] = pack_y(r10, r11, r12, r13);
+  }
+
+  vec3 avg0 = 0.25 * (r00 + r01 + r10 + r11);
+  vec3 avg1 = 0.25 * (r02 + r03 + r12 + r13);
+  u_out.data[(pc.chroma_off + gy * pc.pitch + x0) >> 2] = pack_uv(avg0, avg1);
+}

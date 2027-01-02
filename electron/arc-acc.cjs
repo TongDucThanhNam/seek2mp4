@@ -1,9 +1,8 @@
 'use strict';
 
-// Linux zero-copy engine for Intel Arc (VAAPI): the API native-acc.cjs drives, like the D3D11 engine.
+// Linux zero-copy engine for Intel Arc (VAAPI) and NVIDIA (NVENC): the API native-acc.cjs drives, like the D3D11 engine.
 //   Chromium (ANGLE Vulkan) paints into a dma-buf ─► marker row read with a tiny Vulkan copy ─► same stale /
-//   rewind / accept protocol ─► fd passed to native/arc/arcenc ─► VAAPI import, RGB->NV12 on the GPU,
-//   hardware H.264 ─► raw .h264 segment. Frame pixels never pass through system memory copies.
+//   rewind / accept protocol ─► fd passed to native/arc/arcenc or nvidia/nvarcenc ─► GPU import, RGB->NV12, hardware H.264.
 const path = require('node:path');
 const dir = path.resolve(__dirname, '..', 'native', 'arc');
 
@@ -16,7 +15,9 @@ const RELEASE_TIMEOUT_MS = 10000;
 const releaseWait = (e) => Math.max(1, Math.ceil(RELEASE_TIMEOUT_MS - (performance.now() - (e.sent[0] ?? performance.now()))));
 
 // `nat`: tests pass a fake addon.
-function createArcAddon(nat = null) {
+function createArcAddon(nat = null, nvidia = false) {
+  const helper = nvidia ? 'nvarcenc' : 'arcenc';
+  const helperPath = nvidia ? path.join(dir, 'nvidia', 'nvarcenc') : path.join(dir, 'arcenc');
   const engines = new Map();
   let nextId = 1;
 
@@ -31,8 +32,8 @@ function createArcAddon(nat = null) {
     for (;;) {
       const r = nat.recv(e.sock, wantType ? timeoutMs : 0);
       if (!r) {
-        if (wantType) return fail(e, 'arcenc timed out');
-        if (e.sent.length > 0 && performance.now() - e.sent[0] >= RELEASE_TIMEOUT_MS) return fail(e, 'arcenc timed out');
+        if (wantType) return fail(e, `${helper} timed out`);
+        if (e.sent.length > 0 && performance.now() - e.sent[0] >= RELEASE_TIMEOUT_MS) return fail(e, `${helper} timed out`);
         return null;
       }
       if (r[0] === RELEASED) {
@@ -42,15 +43,15 @@ function createArcAddon(nat = null) {
         if (wantType === RELEASED) return { type: RELEASED };
         continue;
       }
-      if (r[0] === ERROR) return fail(e, r[5] || 'arcenc failed');
+      if (r[0] === ERROR) return fail(e, r[5] || `${helper} failed`);
       if (r[0] === wantType) return { type: r[0], a: r[1], b: r[2], tVpp: r[3], tEnc: r[4] };
     }
   };
 
   // A send failed: the helper is gone, but its own error message is usually still queued.
   const sendFailed = (e, what, s) => {
-    for (let r = nat.recv(e.sock, 0); r; r = nat.recv(e.sock, 0)) if (r[0] === ERROR) return fail(e, r[5] || 'arcenc failed').msg;
-    return fail(e, 'arcenc is gone (' + what + ' ' + s + ')').msg;
+    for (let r = nat.recv(e.sock, 0); r; r = nat.recv(e.sock, 0)) if (r[0] === ERROR) return fail(e, r[5] || `${helper} failed`).msg;
+    return fail(e, `${helper} is gone (` + what + ' ' + s + ')').msg;
   };
 
   const init = (W, H, sub, _seed, _nv, fps, qp) => {
@@ -59,14 +60,22 @@ function createArcAddon(nat = null) {
     let sock, pid;
     try {
       nat ??= require(path.join(dir, 'dmabuf.node'));
-      [sock, pid] = nat.start([path.join(dir, 'arcenc'), String(W), String(H), String(Math.round(fps)), String(qp), 'h264_vaapi', node]);
+      [sock, pid] = nat.start([helperPath, String(W), String(H), String(Math.round(fps)), String(qp), 'h264_vaapi', node]);
     } catch (err) { return { ok: false, error: String(err.message || err) }; }
     const e = { W, H, sock, pid, dead: false, held: 0, sent: [], released: 0, proven: false, error: null, totalFrames: 0, frames: 0, nextExpected: 1, epoch: 0, rewinds: 0, stale: 0, disagree: 0, markerMs: 0, encMs: 0 };
     const r = pump(e, READY, 15000);
     if (r.type !== READY) { fail(e, r.msg); return { ok: false, error: r.msg }; }
     const id = nextId++;
     engines.set(id, e);
-    return { ok: true, id, yuvBytes: 0, gpuRenderer: 'Zero-copy (Chromium Vulkan -> dma-buf -> VA-API H.264)', nvencActive: true, directEncoder: 'vaapi', nvofActive: false };
+    return {
+      ok: true,
+      id,
+      yuvBytes: 0,
+      gpuRenderer: nvidia ? 'Zero-copy (Chromium Vulkan -> dma-buf -> NVENC H.264)' : 'Zero-copy (Chromium Vulkan -> dma-buf -> VA-API H.264)',
+      nvencActive: true,
+      directEncoder: 'vaapi',
+      nvofActive: false
+    };
   };
 
   const beginSegment = (id, totalFrames, epoch, h264Path, _outMode, _directTarget, _directOffset, _chunkFrames, segIndex) => {
@@ -147,7 +156,7 @@ function createArcAddon(nat = null) {
     if (r.type !== FINISHED) return { ok: false, error: r.msg };
     if (e.error) return { ok: false, error: e.error };
     e.encMs = r.tVpp + r.tEnc;
-    if (r.a !== e.totalFrames || r.b !== e.totalFrames) return { ok: false, error: `arcenc wrote ${r.b} of ${e.totalFrames} frames` };
+    if (r.a !== e.totalFrames || r.b !== e.totalFrames) return { ok: false, error: `${helper} wrote ${r.b} of ${e.totalFrames} frames` };
     const out = { ok: true, outMode: 0 };
     if (!e.stillNull && e.stillHash !== undefined) {
       out.stillFrames = e.stillFrames;

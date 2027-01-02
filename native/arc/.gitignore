@@ -2,3 +2,5 @@
 arcenc
 dmabuf.node
 gbmtile.so
+nvidia/nvarcenc
+nvidia/libvkimport_layer.so

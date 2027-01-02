@@ -150,7 +150,7 @@ describe('--encoder vt hot path, from the source', () => {
     assert.match(worker, /const gpuEngine = macVt \|\| arcCapture;/);
     assert.match(worker, /if \(cpuBackend && !gpuEngine\) \{\n\s+\/\/ Software OSR/);
     assert.equal(worker.match(/macSurface\.copy\(/g).length, 1);
-    assert.match(worker, /addonOverride: arcCapture \? createArcAddon\(\) : \(macVt \? createVtAddon\(\)/);
+    assert.match(worker, /addonOverride: arcCapture \? createArcAddon\(null, process\.env\.SEEK2MP4_ARC_NVIDIA === '1'\) : \(macVt \? createVtAddon\(\)/);
     const vtAcc = read('electron/vt-acc.cjs').replace(/^\s*\/\/.*$/gm, '');
     assert.doesNotMatch(vtAcc, /packBgra|readYuvFrame|child_process|spawn|cpu-acc|mac-iosurface/);
   });

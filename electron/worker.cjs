@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
-const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeTheme, sharedTexture } = require('electron');
 require('./page-permissions.cjs').denyPermissionsInApp(require('electron'));
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
@@ -43,8 +43,10 @@ const macGpu = cpuBackend && process.platform === 'darwin' && (cfg.chromiumArgs 
 // the shared-texture path of the Windows engine.
 const macVt = macGpu && cfg.encoder === 'vt';
 // Linux Arc zero-copy (env.ts ARC_ARGS): Chromium composites on the GPU and paints into a dma-buf;
-// the fd goes straight to VA-API (electron/arc-acc.cjs).
-const arcCapture = cpuBackend && process.platform === 'linux' && (cfg.chromiumArgs || []).includes('--use-angle=vulkan');
+// the fd goes straight to VA-API or NVENC (electron/arc-acc.cjs).
+const arcCapture = cpuBackend && process.platform === 'linux' && (cfg.chromiumArgs || []).some((a) => a.startsWith('--enable-features=Vulkan'));
+// The desktop's dark mode must not reach the page; headless Chromium is light.
+if (arcCapture) nativeTheme.themeSource = 'light';
 const gpuEngine = macVt || arcCapture;
 // Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
 const shmCapture = cpuBackend && !arcCapture && shmCaptureSupported();
@@ -1587,7 +1589,7 @@ async function runWorkerSlot(slotId) {
     if (cpuBackend && atlas) throw new Error('--atlas needs the Windows GPU backend (this machine uses the CPU backend).');
     if (cfg.encoder === 'vt' && !macVt) throw new Error('--encoder vt needs macOS GPU capture, which is off for this render.');
     nativeAcc = await createNativeAccumulator({
-      addonOverride: arcCapture ? createArcAddon() : (macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null)),
+      addonOverride: arcCapture ? createArcAddon(null, process.env.SEEK2MP4_ARC_NVIDIA === '1') : (macVt ? createVtAddon() : (cpuBackend ? createCpuAddon() : null)),
       W,
       H,
       sub,

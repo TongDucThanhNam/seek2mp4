@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+
+// These tests are about the CPU backend (same bytes, shared-memory capture), also on a machine where setup turned zero-copy on.
+process.env.SEEK2MP4_ARC ??= '0';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';

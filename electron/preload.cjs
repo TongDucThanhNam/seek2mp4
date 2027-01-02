@@ -96,11 +96,16 @@ if (typeof window !== 'undefined' && ipcRenderer) {
       return ext;
     };
   }
+  const dropPowerPreference = typeof process !== 'undefined' && process.env.SEEK2MP4_ARC_NVIDIA === '1';
   const watchWebgl = (Ctor) => {
     if (!Ctor || !Ctor.prototype || typeof Ctor.prototype.getContext !== 'function') return;
     const orig = Ctor.prototype.getContext;
-    Ctor.prototype.getContext = function (type) {
-      const res = orig.apply(this, arguments);
+    Ctor.prototype.getContext = function (type, attrs) {
+      // NVIDIA zero-copy: with ANGLE on Vulkan the driver gives a 'high-performance' canvas no context. One GPU draws
+      // everything there, so the preference changes nothing else.
+      const res = dropPowerPreference && attrs && attrs.powerPreference === 'high-performance'
+        ? orig.call(this, type, { ...attrs, powerPreference: 'default' })
+        : orig.apply(this, arguments);
       if (res) {
         if (type !== 'bitmaprenderer' && type !== 'webgpu') watchContextLoss(this, type !== '2d');
         if (videoRedirect && !isInternalOverlayCanvas(this)) {
