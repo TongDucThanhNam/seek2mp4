@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from './parts.mjs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { acquireCacheSet, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
+import { acquireCacheSet, cacheSetInUse, linkProfileCaches, resolveCacheRoot } from '../dist/cache.js';
 import { annexBToAvccSegment, applyEntryQuery, buildFfmpegArgs, chromiumArgsFor, buildFmp4InitSegment, buildFmp4MediaSegment, computeAutoSegmentFrames, computeDefaultWorkers, computeMaxWorkers, computeFaststartReserve, computePoolTelemetry, extractMp4AudioTrack, formatPoolTelemetryLines, getGpuCapabilities, getGpuFingerprint, invalidateGpuCapsCache, nativeMfEncoder, patchFaststartHeader, render, resolveAudioTrackForEntry, resolveEncoderChoice, resolveSegmentSeconds, writeFaststartMp4 } from '../dist/index.js';
 import { electronRuntimeStatus, gpuCapsInElectron, probeGpuCaps, resolveElectronBinary } from '../dist/env.js';
 import { checkSetup, packageVersion, readValidatedSetupGpuCaps } from '../dist/setup.js';
@@ -385,6 +385,26 @@ describe('persistent Chromium cache sets', () => {
       b.release();
       c.release();
       assert.deepEqual(fs.readdirSync(root).filter((n) => n.endsWith('.lock')), []);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('checks on Windows that no process still holds a cache set open, and leaves a free set as it was', () => {
+    const root = tmpRoot();
+    try {
+      const dir = path.join(root, 'set-0');
+      fs.mkdirSync(path.join(dir, 'part-0', 'Cache'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'part-0', 'Cache', 'index'), 'x');
+      assert.equal(cacheSetInUse(dir, 'linux'), false, 'only Windows keeps a folder from being renamed');
+      assert.equal(cacheSetInUse(dir, 'win32'), false, 'nothing holds it open here');
+      assert.equal(fs.readFileSync(path.join(dir, 'part-0', 'Cache', 'index'), 'utf8'), 'x', 'the set is back where it was');
+      assert.deepEqual(fs.readdirSync(root), ['set-0']);
+      if (process.platform === 'win32') {
+        const fd = fs.openSync(path.join(dir, 'part-0', 'Cache', 'index'), 'r');
+        try { assert.equal(cacheSetInUse(dir), true, 'a file of the set is open'); } finally { fs.closeSync(fd); }
+        assert.equal(cacheSetInUse(dir), false);
+      }
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

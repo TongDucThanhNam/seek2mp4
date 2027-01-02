@@ -19,6 +19,7 @@ A security fix: a page from the web gets no file of this computer into the sound
 - **`--strict-files`** (`strictFiles` in the API and the daemon): a page opened from a file loads only the files of its project, through Chromium and through seek2mp4's readers of scenes, clips and `--audio auto` sounds, also while the CLI first opens the page to read `--duration`, `--fps` or an `--element` size. Files inside the project, hidden ones included, stay readable. The project is the folder of the entry file, the nearest folder above it with `package.json` or `hyperframes.json`, or above that the root of a workspace (`pnpm-workspace.yaml`, `package.json` with `workspaces`, `.git`), never your home folder or the temp folder itself. `SEEK2MP4_PAGE_FILES` adds folders (`docs/pages.md`, "Local files").
 - **A page from the web gets no local sound or clip** in HyperFrames, and the warning about it no longer repeats what the page wrote.
 - **Linux: the EGL vendor file** goes into a new folder for each process that only you can open, removed at exit.
+- **Windows: a render right after another loads http(s) pages again.** A render's Electron could exit while its network service still held the shared HTTP cache open; the next render took the same cache, could not open it, and every http(s) load of its page failed with `ERR_FAILED`. seek2mp4 now skips a cache set that a process still holds open. The failure came and went: on GitHub's Windows machines, 5 of 6 runs of one test failed on 0.2.12 and none with the cache turned off.
 
 ## 0.2.12 - 2026-12-28
 

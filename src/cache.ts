@@ -95,6 +95,28 @@ export interface CacheLease {
   release(): void;
 }
 
+/**
+ * Windows: whether a process still has files of a cache set open. A render's Electron can exit while
+ * its network service keeps the HTTP cache open a moment longer; a render that takes that set then
+ * cannot create its cache, and every http(s) load of the page fails with ERR_FAILED. Windows refuses to
+ * rename a folder while a file in it is open. Only called on a set whose lock this process holds.
+ */
+export function cacheSetInUse(dir: string, platform: string = process.platform): boolean {
+  if (platform !== 'win32' || !fs.existsSync(dir)) return false;
+  const probe = `${dir}.check-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.renameSync(dir, probe);
+  } catch {
+    return true;
+  }
+  try {
+    fs.renameSync(probe, dir);
+  } catch {
+    try { fs.rmSync(probe, { recursive: true, force: true }); } catch {} // a cache: starting empty is fine
+  }
+  return false;
+}
+
 /** Locks the first free cache set under root, or returns null if none is free. */
 export function acquireCacheSet(root: string): CacheLease | null {
   try {
@@ -106,6 +128,11 @@ export function acquireCacheSet(root: string): CacheLease | null {
     const lockPath = path.join(root, `set-${i}.lock`);
     const initialToken = tryLock(root, lockPath);
     if (!initialToken) continue;
+    if (cacheSetInUse(path.join(root, `set-${i}`))) {
+      heldLockTokens.delete(initialToken);
+      try { if (fs.readFileSync(lockPath, 'utf8') === initialToken) fs.unlinkSync(lockPath); } catch {}
+      continue;
+    }
     let token: string = initialToken;
     const rand = token.slice(token.indexOf(':') + 1);
     let released = false;
