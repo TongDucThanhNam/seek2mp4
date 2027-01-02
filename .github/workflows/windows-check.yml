@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   cache-diag:
-    name: HTTP cache after a hung render, ${{ matrix.version }}
+    name: Which cache setting breaks http loads, ${{ matrix.version }}
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
@@ -41,4 +41,4 @@ jobs:
       - run: node dist/cli.js setup
       - name: Diagnose
         shell: pwsh
-        run: node tools/.github/win-check/cache-diag.mjs "$PWD"
+        run: node tools/.github/win-check/cache-diag2.mjs "$PWD"
