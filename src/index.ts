@@ -2,7 +2,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { hyperframesFontSheet } from './hyperframes-fonts.js';
 import { usesHyperframesEffects, loadHyperframesProject, type HyperframesProject } from './hyperframes-project.js';
 import { isHyperframesHtml, mixArgs, mixerFor, planHyperframesAudio, probeMedia, scriptsVolume, type AudioPlan, type MediaInfo } from './hyperframes-audio.js';
-import { projectFileFilter } from './hyperframes-clips.js';
+import { isNetworkFile, projectFileFilter } from './hyperframes-clips.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { PassThrough, type Readable } from 'node:stream';
@@ -632,11 +632,20 @@ export function applyEntryQuery(url: string, query: string | undefined): string 
   return u.href;
 }
 
+const NETWORK_ENTRY = 'is on a network share, which seek2mp4 does not open: on Windows, opening it could send your Windows login to that computer. Copy the project to a local drive and render it from there (docs/pages.md, "Local files").';
+
 function resolveEntryUrl(entry: string, query?: string): string {
-  if (/^https?:\/\//i.test(entry) || /^file:\/\//i.test(entry)) {
+  if (/^https?:\/\//i.test(entry)) return applyEntryQuery(entry, query);
+  if (/^file:\/\//i.test(entry)) {
+    let host = '';
+    try { host = new URL(entry).host.toLowerCase(); } catch { /* Chromium reports it */ }
+    let file: string | null = null;
+    try { file = fileURLToPath(entry.split(/[?#]/)[0]); } catch { /* not a path */ }
+    if ((host && host !== 'localhost') || (file && isNetworkFile(file))) throw new Error(`The entry ${entry} ${NETWORK_ENTRY}`);
     return applyEntryQuery(entry, query);
   }
   const abs = path.resolve(entry);
+  if (isNetworkFile(abs)) throw new Error(`The entry "${abs}" ${NETWORK_ENTRY}`);
   if (!fs.existsSync(abs)) {
     throw new Error(`Entry file not found: "${abs}".`);
   }
@@ -1693,6 +1702,10 @@ export function resolveAudioTrackForEntry(
       const candidate = path.resolve(dir, decoded);
       if (seen.has(candidate)) continue;
       seen.add(candidate);
+      if (isNetworkFile(candidate)) {
+        if (tag === 'audio' || TRANSCODABLE_AUDIO_EXT.test(candidate)) skippedReasons.push(`"${rawSrc}" (on a network share, which seek2mp4 does not open)`);
+        continue;
+      }
       if (allowFile && !allowFile(candidate)) {
         if (tag === 'audio' || TRANSCODABLE_AUDIO_EXT.test(candidate)) skippedReasons.push(`"${rawSrc}" (outside the page's project folder, with --strict-files)`);
         continue;

@@ -90,7 +90,7 @@ function pageFiles(entryUrl, opts = {}) {
 
 /** Whether `file` (a local path) is one of the policy's files. */
 function inProject(policy, file) {
-  if (!policy || !file || /^[\\/]{2}/.test(String(file))) return false;
+  if (!policy || !file || isNetworkFile(file)) return false;
   const r = real(file);
   if (inside(OWN, r) || policy.files.has(r)) return true;
   return policy.roots.some(({ dir, flat }) => (flat ? path.dirname(r) === dir && !path.basename(r).startsWith('.') : inside(dir, r)));
@@ -98,7 +98,7 @@ function inProject(policy, file) {
 
 /** Whether the policy lets the page load `file`: always without strict, and never a network share. */
 function mayRead(policy, file) {
-  if (!file || /^[\\/]{2}/.test(String(file))) return false;
+  if (!file || isNetworkFile(file)) return false;
   if (!policy || !policy.strict) return true;
   return inProject(policy, file);
 }
@@ -113,6 +113,40 @@ function filePathOf(url) {
   if (u.host && u.host.toLowerCase() !== 'localhost') return '\\\\remote';
   try { return fileURLToPath(u.href.split(/[?#]/)[0]); } catch { return UNREADABLE; }
 }
+
+// A network share: \\\\server\\share, //server/share, \\\\?\\UNC\\... and the sentinels above. On Windows, opening one can
+// send the user's Windows login (an NTLM hash) to that computer, so seek2mp4 loads none, with or without --strict-files.
+const isNetworkPath = (p) => /^[\\/]{2}/.test(String(p || '')) || /^(?:\\\\|\/\/)[?.][\\/]UNC[\\/]/i.test(String(p || ''));
+const NETWORK_TARGET = /^(?:[\\/]{2}|\\\?\?\\UNC\\|UNC\\)/i;
+/**
+ * Windows: whether a local path reaches a network share through a symbolic link or junction on the way
+ * (C:\\proj\\media -> \\\\server\\share). Reads the links only, never what they point to, so it opens no
+ * connection itself. Elsewhere a share is a mounted folder that the user set up: false.
+ */
+function linksToNetwork(file, platform = process.platform) {
+  if (platform !== 'win32' || !file) return false;
+  const p = path.win32;
+  let rest = p.resolve(String(file)).split(/[\\/]+/).filter(Boolean);
+  let cur = '';
+  for (let hops = 0; rest.length > 0 && hops < 64; hops++) {
+    const part = rest.shift();
+    cur = cur ? p.join(cur, part) : part + p.sep;
+    let st;
+    try { st = fs.lstatSync(cur); } catch { return false; }
+    if (!st.isSymbolicLink()) continue;
+    let target;
+    try { target = fs.readlinkSync(cur); } catch { return false; }
+    if (NETWORK_TARGET.test(target)) return true;
+    const next = p.resolve(p.dirname(cur), target.replace(/^\\\\\?\\/, ''));
+    rest = [...next.split(/[\\/]+/).filter(Boolean), ...rest];
+    cur = '';
+  }
+  return false;
+}
+/** Whether seek2mp4 must not open `file` because it is, or leads to, a network share. */
+const isNetworkFile = (file) => isNetworkPath(file) || linksToNetwork(file);
+/** The same for a file: URL (file://server/... included). */
+const isNetworkUrl = (url) => { const f = filePathOf(url); return f !== null && f !== UNREADABLE && isNetworkFile(f); };
 
 // What a warning shows of a path: no control characters, which a terminal would act on.
 const shown = (s) => {
@@ -165,16 +199,12 @@ const onPageFileWarning = (webContentsId, fn) => warners.set(webContentsId, fn);
  * every page is strict. kind 'read': the page reads the contents (fetch, XHR, an iframe, a reader of
  * seek2mp4), which is reported without strict.
  */
-function webContentsMayRead(id, file, kind = 'load', viaChromium = false) {
+function webContentsMayRead(id, file, kind = 'load') {
   if (!file) return false;
   const own = policies.get(id);
-  if (/^[\\/]{2}/.test(String(file))) {
-    // A network share or a path seek2mp4 cannot read: seek2mp4's own readers never open one. Chromium
-    // loads it for a page without --strict-files, as in 0.2.12.
-    if (!viaChromium) return false;
-    if (own) return !own.strict;
-    return policies.size > 0 ? [...policies.values()].some((p) => !p.strict) : !processStrict;
-  }
+  // A network share, or a file: URL that names no path seek2mp4 can check: never, in any mode
+  // (isNetworkPath). Neither is a file that a link on the way leads to a share (Windows).
+  if (isNetworkFile(file)) return false;
   if (own) {
     if (own.strict) return inProject(own, file);
     if (kind === 'read' && !own.warned && !inProject(own, file)) {
@@ -198,7 +228,7 @@ function guardPageFiles(ses) {
   ses.webRequest.onBeforeRequest((details, callback) => {
     const file = filePathOf(details.url);
     if (file === null) return callback({});
-    callback({ cancel: !webContentsMayRead(details.webContentsId, file, READS.has(details.resourceType) ? 'read' : 'load', true) });
+    callback({ cancel: !webContentsMayRead(details.webContentsId, file, READS.has(details.resourceType) ? 'read' : 'load') });
   });
 }
 
@@ -214,4 +244,4 @@ function guardPageFilesInApp(electron) {
 /** The project folder of webContents `id`, for messages; null when its page is not a local file. */
 const projectFolderOf = (id) => { const p = policies.get(id); return p && p.strict ? p.project.dir : null; };
 
-module.exports = { projectFolderOf, setProbePageFiles, pageFiles, mayRead, inProject, filePathOf, projectOf, setPageFiles, forgetPageFiles, onPageFileWarning, webContentsMayRead, guardPageFiles, guardPageFilesInApp, shown };
+module.exports = { projectFolderOf, setProbePageFiles, isNetworkFile, isNetworkUrl, linksToNetwork, pageFiles, mayRead, inProject, filePathOf, projectOf, setPageFiles, forgetPageFiles, onPageFileWarning, webContentsMayRead, guardPageFiles, guardPageFilesInApp, shown };

@@ -118,7 +118,7 @@ ipcMain.handle('seek2mp4-native-video', async (ev, req) => {
   if (req && req.op === 'open') {
     let pageIsLocal = false;
     try { pageIsLocal = new URL(ev.sender.getURL()).protocol === 'file:'; } catch {}
-    if (!pageIsLocal || typeof req.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(req.path)) return { ok: false, error: 'not a local file' };
+    if (!pageIsLocal || typeof req.path !== 'string' || !/^[A-Za-z]:[\\/]/.test(req.path) || pageFileAccess.isNetworkFile(req.path)) return { ok: false, error: 'not a local file' };
     if (!pageFileAccess.webContentsMayRead(ev.sender.id, req.path)) return { ok: false, error: 'not a file of this page\'s project' };
   }
   return await fn(req);
@@ -640,9 +640,10 @@ async function runWorkerSlot(slotId) {
       if (!details.error || details.error === 'net::ERR_ABORTED' || details.error === 'net::ERR_CACHE_MISS' || isIgnoredSubresourceUrl(details.url)) return;
       // Chromium gives up its own request for a clip that it has read enough of; seek2mp4 decodes the file itself.
       if (details.resourceType === 'media' && details.error === 'net::ERR_FAILED' && isLocalFile(details.url)) return;
-      const folder = details.error === 'net::ERR_BLOCKED_BY_CLIENT' && /^file:/i.test(details.url) ? pageFileAccess.projectFolderOf(wc.id) : null;
-      const remote = folder && /^file:\/\/(?!\/|localhost\/)/i.test(details.url);
-      if (remote) addPageLoadWarning(`seek2mp4: warning — --strict-files: ${pageFileAccess.shown(details.url)} is on a network share, which --strict-files does not load (docs/pages.md, "Local files").`);
+      const blockedFile = details.error === 'net::ERR_BLOCKED_BY_CLIENT' && /^file:/i.test(details.url);
+      const folder = blockedFile ? pageFileAccess.projectFolderOf(wc.id) : null;
+      if (blockedFile && (/^file:\/\/(?!\/|localhost\/)/i.test(details.url) || pageFileAccess.isNetworkUrl(details.url))) addPageLoadWarning(`seek2mp4: warning — ${pageFileAccess.shown(details.url)} is on a network share, which seek2mp4 does not load: on Windows, opening it could send your Windows login to that computer. Copy the file into the project on a local drive (docs/pages.md, "Local files").`);
+      else if (blockedFile && !folder) addPageLoadWarning(`seek2mp4: warning — ${pageFileAccess.shown(details.url)} is not a file address that seek2mp4 can check, so it was not loaded (docs/pages.md, "Local files").`);
       else if (folder) addPageLoadWarning(`seek2mp4: warning — --strict-files: ${pageFileAccess.shown(details.url)} is outside the page's project folder ${pageFileAccess.shown(folder)}, so it was not loaded (docs/pages.md, "Local files").`);
       else addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (${details.error})`);
     });

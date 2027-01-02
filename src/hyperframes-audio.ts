@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { insideFolder } from './hyperframes-clips.js';
+import { insideFolder, isNetworkFile } from './hyperframes-clips.js';
 
 const requireNode = createRequire(import.meta.url);
 
@@ -259,7 +259,8 @@ export function planHyperframesAudio(
       let clean = src.replace(/^file:\/\/\/?(?=[a-z]:|\/)/i, '').split(/[?#]/)[0];
       try { clean = decodeURIComponent(clean); } catch { /* a literal % in a file name */ }
       file = path.resolve(dir, clean);
-      if (!fs.existsSync(file)) { warnings.push(`the audio file "${src}" was not found.`); file = null; }
+      if (isNetworkFile(file)) { warnings.push(`the audio file "${src}" is on a network share, which seek2mp4 does not open; copy it into the project on a local drive.`); file = null; }
+      else if (!fs.existsSync(file)) { warnings.push(`the audio file "${src}" was not found.`); file = null; }
       else if (opts.allowFile && !opts.allowFile(file)) { warnings.push(`--strict-files: the audio file "${src}" is outside the page's project folder and is left out of the audio mix.`); file = null; }
     }
     files.set(el, file);

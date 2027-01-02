@@ -101,7 +101,13 @@ const attr = (tag: string, name: string): string | undefined => {
 const pageFileRules = createRequire(import.meta.url)('../electron/page-files.cjs') as {
   pageFiles(entryUrl: string, opts: { strict: boolean }): unknown;
   inProject(policy: unknown, file: string): boolean;
+  isNetworkFile(file: string): boolean;
 };
+
+/** Whether a path is, or leads through a link to, a network share, which seek2mp4 never opens (electron/page-files.cjs). */
+export function isNetworkFile(file: string): boolean {
+  return pageFileRules.isNetworkFile(file);
+}
 
 /** With --strict-files: whether a local file belongs to the project of the page at entryFile (electron/page-files.cjs). */
 export function projectFileFilter(entryFile: string): (file: string) => boolean {
@@ -142,7 +148,7 @@ export function clipsIn(text: string, from: string, root: string, served = false
           files.push(path.resolve(root, path.dirname(from), clean), path.resolve(root, clean));
         }
       } catch { continue; } // not an address
-      for (const file of new Set(files)) if (fs.existsSync(file) && (!served || insideFolder(root, file))) clips.push({ file, until });
+      for (const file of new Set(files)) if (!isNetworkFile(file) && fs.existsSync(file) && (!served || insideFolder(root, file))) clips.push({ file, until });
     }
   }
   return clips;

@@ -2904,20 +2904,25 @@ describe('files a local page may read (electron/page-files.cjs)', () => {
     assert.equal(mayRead(policy, path.join(t, 'secret.txt')), false);
   });
   // Kept last: a strict page makes the rules of this process stricter for requests that name no page.
-  it('with strict refuses a network share and a file: URL it cannot read; without strict Chromium loads them as in 0.2.12, and seek2mp4 itself never', () => {
-    const { webContentsMayRead, filePathOf, setProbePageFiles, forgetPageFiles } = createRequire(import.meta.url)('../electron/page-files.cjs');
+  it('refuses a network share and a file: URL it cannot check, with strict or without, and holds a probed page to its project', () => {
+    const { webContentsMayRead, filePathOf, setProbePageFiles, forgetPageFiles, isNetworkFile, linksToNetwork } = createRequire(import.meta.url)('../electron/page-files.cjs');
     const share = filePathOf('file://nas/share/a.mp4');
     const odd = filePathOf('file:///tmp/a%2Fb.txt');
     setProbePageFiles(9001, url(entry), false);
     setProbePageFiles(9002, url(entry), true);
     try {
-      assert.equal(webContentsMayRead(9001, share, 'load', true), true, 'Chromium, without strict');
-      assert.equal(webContentsMayRead(9001, odd, 'read', true), true, 'Chromium, without strict');
-      assert.equal(webContentsMayRead(9001, share, 'read'), false, 'seek2mp4 never opens a network share');
-      assert.equal(webContentsMayRead(9002, share, 'load', true), false);
-      assert.equal(webContentsMayRead(9002, odd, 'read', true), false);
-      assert.equal(webContentsMayRead(9002, secret, 'read', true), false, 'a probed page is held to its project too');
-      assert.equal(webContentsMayRead(9002, asset, 'read', true), true);
+      for (const id of [9001, 9002]) {
+        assert.equal(webContentsMayRead(id, share, 'load'), false, `a network share (${id})`);
+        assert.equal(webContentsMayRead(id, odd, 'read'), false, `an encoded slash (${id})`);
+        for (const p of ['\\\\nas\\share\\a.mp4', '//nas/share/a.mp4', '\\\\?\\UNC\\nas\\share\\a.mp4', '\\\\.\\UNC\\nas\\a.mp4']) {
+          assert.equal(isNetworkFile(p), true, p);
+          assert.equal(webContentsMayRead(id, p, 'read'), false, p);
+        }
+      }
+      assert.equal(webContentsMayRead(9001, secret, 'read'), true, 'without strict a local file outside the project still loads, as in 0.2.12');
+      assert.equal(webContentsMayRead(9002, secret, 'read'), false, 'a probed page is held to its project too');
+      assert.equal(webContentsMayRead(9002, asset, 'read'), true);
+      assert.equal(linksToNetwork(secret, 'linux'), false, 'only Windows follows a link to a share by itself');
     } finally {
       forgetPageFiles(9001);
       forgetPageFiles(9002);

@@ -185,8 +185,9 @@ With `--strict-files` (`strictFiles: true` in the API), a page opened from a fil
 - Every file inside the project can be loaded, hidden ones included (`.env`, `.git`, `.npmrc`). Keep secrets out of the folder of a page that you did not write, or give such a page a folder of its own.
 - A file reached through a symbolic link counts where the link leads. pnpm's links into `node_modules/.pnpm` stay in the workspace; a package linked with `npm link` from elsewhere does not.
 - seek2mp4's own files and the copies it makes for this render are always allowed.
-- A file on a network share (`\\server\share\…`, `file://server/…`) is not loaded, and the render warns. Without `--strict-files` Chromium loads it as in 0.2.12; seek2mp4's own readers never open one.
 - `SEEK2MP4_PAGE_FILES` adds folders, separated as in `PATH` (`:`, or `;` on Windows).
+
+**Network shares are never loaded**, with or without `--strict-files`: a page, a clip, a sound or the entry itself at `\\server\share\…`, `//server/…`, `file://server/…` or `\\?\UNC\…`, or reached through a symbolic link or junction that leads to one. On Windows, opening such a file can send your Windows login (an NTLM hash) to that computer, so a page that names one could collect it. The render warns and goes on without the file, or stops when the entry is on a share. Copy the project to a local drive. A drive letter that you mapped to a share yourself (`Z:`) is not recognised and still loads. A `file:` address that seek2mp4 cannot check, such as one with an encoded slash (`%2F`, `%5C`), is not loaded either.
 
 A page served over `http(s)` loads no local file in either case, as in Chromium. With `--audio auto`, the sound of a HyperFrames page from a server comes only from that server.
 
