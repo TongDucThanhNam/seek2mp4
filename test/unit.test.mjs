@@ -2897,6 +2897,33 @@ describe('files a local page may read (electron/page-files.cjs)', () => {
   it('shows a path in a warning without control characters', () => {
     assert.equal(shown('/tmp/a\u001b[31m\nb\u202e'), '/tmp/a?[31m?b?');
   });
+  it('never makes the temp folder itself a project: a page kept right in it gets only the files beside it', () => {
+    const tmp = fs.realpathSync(os.tmpdir());
+    const policy = pageFiles(url(path.join(tmp, 'clip.html')), { strict: true });
+    assert.equal(mayRead(policy, path.join(tmp, 'beside.txt')), true);
+    assert.equal(mayRead(policy, path.join(t, 'secret.txt')), false);
+  });
+  // Kept last: a strict page makes the rules of this process stricter for requests that name no page.
+  it('with strict refuses a network share and a file: URL it cannot read; without strict Chromium loads them as in 0.2.12, and seek2mp4 itself never', () => {
+    const { webContentsMayRead, filePathOf, setProbePageFiles, forgetPageFiles } = createRequire(import.meta.url)('../electron/page-files.cjs');
+    const share = filePathOf('file://nas/share/a.mp4');
+    const odd = filePathOf('file:///tmp/a%2Fb.txt');
+    setProbePageFiles(9001, url(entry), false);
+    setProbePageFiles(9002, url(entry), true);
+    try {
+      assert.equal(webContentsMayRead(9001, share, 'load', true), true, 'Chromium, without strict');
+      assert.equal(webContentsMayRead(9001, odd, 'read', true), true, 'Chromium, without strict');
+      assert.equal(webContentsMayRead(9001, share, 'read'), false, 'seek2mp4 never opens a network share');
+      assert.equal(webContentsMayRead(9002, share, 'load', true), false);
+      assert.equal(webContentsMayRead(9002, odd, 'read', true), false);
+      assert.equal(webContentsMayRead(9002, secret, 'read', true), false, 'a probed page is held to its project too');
+      assert.equal(webContentsMayRead(9002, asset, 'read', true), true);
+    } finally {
+      forgetPageFiles(9001);
+      forgetPageFiles(9002);
+    }
+    assert.equal(webContentsMayRead(-1, secret, 'read', true), false, 'after a strict page, a request of no known page is refused');
+  });
 });
 
 

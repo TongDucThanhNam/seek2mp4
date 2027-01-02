@@ -32,7 +32,9 @@ const inside = (dir, file) => {
 };
 const homeDir = () => { try { return real(os.homedir()); } catch { return null; } };
 // Home, or a folder above it: a page there would reach every file of the user.
-const tooWide = (dir, home) => path.dirname(dir) === dir || (home !== null && inside(dir, home));
+// The temp folder itself holds every program's files, as the root of a drive does.
+const tmpRoot = () => { try { return real(os.tmpdir()); } catch { return null; } };
+const tooWide = (dir, home) => path.dirname(dir) === dir || (home !== null && inside(dir, home)) || dir === tmpRoot();
 
 const isWorkspaceRoot = (dir) => {
   if (fs.existsSync(path.join(dir, 'pnpm-workspace.yaml')) || fs.existsSync(path.join(dir, '.git'))) return true;
@@ -56,17 +58,6 @@ function projectOf(entryFile) {
 }
 
 const extraFolders = () => String(process.env.SEEK2MP4_PAGE_FILES || '').split(path.delimiter).filter(Boolean).map((d) => ({ dir: real(d), flat: false }));
-
-// A copy src/hyperframes-project.ts made: in a seek2mp4-hf-* folder of the temp folder that this user
-// owns (anyone may make a folder of that name).
-const ownCopy = (file) => {
-  const tmp = real(os.tmpdir());
-  if (!inside(tmp, file)) return false;
-  const first = path.relative(tmp, file).split(path.sep)[0];
-  if (!/^seek2mp4-hf-/.test(first)) return false;
-  if (typeof process.getuid !== 'function') return true;
-  try { return fs.statSync(path.join(tmp, first)).uid === process.getuid(); } catch { return false; }
-};
 
 /**
  * The files of the page at entryUrl. opts.strict: only these may be loaded; otherwise reading others
@@ -101,7 +92,7 @@ function pageFiles(entryUrl, opts = {}) {
 function inProject(policy, file) {
   if (!policy || !file || /^[\\/]{2}/.test(String(file))) return false;
   const r = real(file);
-  if (inside(OWN, r) || policy.files.has(r) || ownCopy(r)) return true;
+  if (inside(OWN, r) || policy.files.has(r)) return true;
   return policy.roots.some(({ dir, flat }) => (flat ? path.dirname(r) === dir && !path.basename(r).startsWith('.') : inside(dir, r)));
 }
 
@@ -112,13 +103,15 @@ function mayRead(policy, file) {
   return inProject(policy, file);
 }
 
-/** The local path of a file: URL, '\\\\remote' for another computer, or null (not a file: URL). */
+// A file: URL that names no path seek2mp4 can check, such as an encoded slash.
+const UNREADABLE = '\\\\?unreadable';
+/** The local path of a file: URL, '\\\\remote' for another computer, UNREADABLE, or null (not a file: URL). */
 function filePathOf(url) {
   let u;
-  try { u = new URL(String(url)); } catch { return null; }
+  try { u = new URL(String(url)); } catch { return /^file:/i.test(String(url)) ? UNREADABLE : null; }
   if (u.protocol !== 'file:') return null;
   if (u.host && u.host.toLowerCase() !== 'localhost') return '\\\\remote';
-  try { return fileURLToPath(u.href.split(/[?#]/)[0]); } catch { return null; }
+  try { return fileURLToPath(u.href.split(/[?#]/)[0]); } catch { return UNREADABLE; }
 }
 
 // What a warning shows of a path: no control characters, which a terminal would act on.
@@ -151,7 +144,17 @@ function setPageFiles(webContentsId, entryUrl, seekMode, more = []) {
   const policy = pageFiles(entryUrl, { strict: parsed.strictFiles, files: [...seekModeFiles(parsed), ...more] });
   if (policy) policies.set(webContentsId, policy);
   else policies.delete(webContentsId);
+  if (parsed.strictFiles) processStrict = true;
 }
+
+/** The same for a page that is only probed (its length, fps or element size): strict or not. */
+function setProbePageFiles(webContentsId, entryUrl, strict) {
+  const policy = pageFiles(entryUrl, { strict });
+  if (policy) policies.set(webContentsId, policy);
+  if (strict) processStrict = true;
+}
+// Set once a page of this process was opened with --strict-files: a request that names no page is then refused.
+let processStrict = false;
 const forgetPageFiles = (webContentsId) => { policies.delete(webContentsId); warners.delete(webContentsId); };
 /** fn(message) gets the warning of webContents `id` (once for each page load). */
 const onPageFileWarning = (webContentsId, fn) => warners.set(webContentsId, fn);
@@ -162,9 +165,16 @@ const onPageFileWarning = (webContentsId, fn) => warners.set(webContentsId, fn);
  * every page is strict. kind 'read': the page reads the contents (fetch, XHR, an iframe, a reader of
  * seek2mp4), which is reported without strict.
  */
-function webContentsMayRead(id, file, kind = 'load') {
-  if (!file || /^[\\/]{2}/.test(String(file))) return false;
+function webContentsMayRead(id, file, kind = 'load', viaChromium = false) {
+  if (!file) return false;
   const own = policies.get(id);
+  if (/^[\\/]{2}/.test(String(file))) {
+    // A network share or a path seek2mp4 cannot read: seek2mp4's own readers never open one. Chromium
+    // loads it for a page without --strict-files, as in 0.2.12.
+    if (!viaChromium) return false;
+    if (own) return !own.strict;
+    return policies.size > 0 ? [...policies.values()].some((p) => !p.strict) : !processStrict;
+  }
   if (own) {
     if (own.strict) return inProject(own, file);
     if (kind === 'read' && !own.warned && !inProject(own, file)) {
@@ -175,7 +185,8 @@ function webContentsMayRead(id, file, kind = 'load') {
     return true;
   }
   const all = [...policies.values()];
-  if (all.length === 0 || all.some((p) => !p.strict)) return true;
+  if (all.length === 0) return !processStrict;
+  if (all.some((p) => !p.strict)) return true;
   return all.some((p) => inProject(p, file));
 }
 
@@ -187,7 +198,7 @@ function guardPageFiles(ses) {
   ses.webRequest.onBeforeRequest((details, callback) => {
     const file = filePathOf(details.url);
     if (file === null) return callback({});
-    callback({ cancel: !webContentsMayRead(details.webContentsId, file, READS.has(details.resourceType) ? 'read' : 'load') });
+    callback({ cancel: !webContentsMayRead(details.webContentsId, file, READS.has(details.resourceType) ? 'read' : 'load', true) });
   });
 }
 
@@ -201,6 +212,6 @@ function guardPageFilesInApp(electron) {
 }
 
 /** The project folder of webContents `id`, for messages; null when its page is not a local file. */
-const projectFolderOf = (id) => { const p = policies.get(id); return p ? p.project.dir : null; };
+const projectFolderOf = (id) => { const p = policies.get(id); return p && p.strict ? p.project.dir : null; };
 
-module.exports = { projectFolderOf, pageFiles, mayRead, inProject, filePathOf, projectOf, setPageFiles, forgetPageFiles, onPageFileWarning, webContentsMayRead, guardPageFiles, guardPageFilesInApp, shown };
+module.exports = { projectFolderOf, setProbePageFiles, pageFiles, mayRead, inProject, filePathOf, projectOf, setPageFiles, forgetPageFiles, onPageFileWarning, webContentsMayRead, guardPageFiles, guardPageFilesInApp, shown };

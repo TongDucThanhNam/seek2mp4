@@ -14,6 +14,7 @@ import { after, before, describe, it } from './parts.mjs';
 import { assertSamePicture } from './same-picture.mjs';
 import { render, resolveAudioTrackForEntry, resolveFfmpeg } from '../dist/index.js';
 import { mixArgs, parseHtml, planHyperframesAudio } from '../dist/hyperframes-audio.js';
+import { projectFileFilter } from '../dist/hyperframes-clips.js';
 import { clipCodec, clipsIn, needsConversion } from '../dist/hyperframes-clips.js';
 
 const require = createRequire(import.meta.url);
@@ -236,6 +237,18 @@ describe('HyperFrames audio', () => {
     assert.ok(!plan.warnings.join().includes('secret'), 'the warning does not repeat what the page wrote');
     // The same page as a local file reads what it names.
     assert.equal(planHyperframesAudio(entry, 2, known).clips.length, 4);
+  });
+
+  it('with strictFiles mixes only the sounds of the page\'s project', () => {
+    const secret = write('strict-heard-private/secret.wav', '');
+    write('strict-heard/package.json', '{}');
+    write('strict-heard/own.wav', '');
+    const entry = write('strict-heard/index.html', `<div data-composition-id="main" data-start="0" data-duration="2">
+      <audio src="${pathToFileURL(secret).href}" data-start="0"></audio><audio src="../strict-heard-private/secret.wav" data-start="0"></audio>
+      <audio src="own.wav" data-start="0"></audio></div>`);
+    const plan = planHyperframesAudio(entry, 2, known, { allowFile: projectFileFilter(entry) });
+    assert.deepEqual(plan.clips.map((c) => path.basename(c.file)), ['own.wav']);
+    assert.match(plan.warnings.join('\n'), /--strict-files: the audio file "file:.*secret\.wav" is outside the page's project folder/);
   });
 
   it('mixes the clips at their times and levels', () => {
@@ -686,10 +699,13 @@ describe('HyperFrames renders', () => {
     return file;
   };
   const READS = ['the project file', 'fetch() of the outside file', 'fetch() through the link', 'an <iframe>', 'a worker'];
+  // Chromium on Windows does not read a file: URL through a symbolic link, in 0.2.12 as well, so there that read is not checked.
+  const unchecked = process.platform === 'win32' ? ['fetch() through the link'] : [];
   const assertReads = (px, what) => {
     if (Math.abs(px[1] - 255) <= 12 && px[0] <= 12 && px[2] <= 12) return;
     const mask = Math.round(px[0] / 8) * 8; // the video is within a few levels of the colour
     const bad = READS.filter((_, i) => mask & (128 >> i));
+    if (px[1] <= 12 && px[2] >= 240 && bad.length > 0 && bad.every((b) => unchecked.includes(b))) return;
     assert.fail(`${what}: wrong for ${bad.join(', ') || 'an unknown read'} (pixel ${px})`);
   };
   const fileOutside = () => own('proj4-private/secret.txt', 'secret');
@@ -728,6 +744,24 @@ describe('HyperFrames renders', () => {
     const res = await render({ ...base, entry: readingPage(null), output: out, workers: 1, allowStatic: true, strictFiles: true });
     assertReads(frames(out)(15, 160, 90), 'only the project file loaded');
     assert.ok(!(res.warnings ?? []).some((w) => /outside its project/.test(w)), 'nothing to warn about: it was not read');
+  });
+
+  it('with --strict-files the CLI\'s first look at the page (for --duration and --fps) is held to the project too', () => {
+    const secret = fileOutside();
+    own('proj5/package.json', '{}');
+    // The page asks for 2 s when it could read the file outside its project, 1 s when it could not.
+    const page = own('proj5/index.html', `<!doctype html><body style="margin:0;background:#00f"><script>
+      window.__fx = { bridge: 1, ready: false, duration: 1, fps: 10, seek() {} };
+      fetch(${JSON.stringify(pathToFileURL(secret).href)}).then((r) => r.text(), () => null).then((t) => { if (t === 'secret') window.__fx.duration = 2; window.__fx.ready = true; });
+    </script></body>`);
+    const cli = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([a-z]:)/i, '$1')), '..', 'dist', 'cli.js');
+    const run = (...flags) => spawnSync(process.execPath, [cli, 'render', page, '-o', path.join(dir, 'probe-files.mp4'), '--width', '160', '--height', '90', '--allow-static', ...flags], { encoding: 'utf8', timeout: 120000, env: { ...process.env, SEEK2MP4_SKIP_SETUP_CHECK: '1' } });
+    const strict = run('--strict-files');
+    assert.equal(strict.status, 0, strict.stderr);
+    assert.match(strict.stdout + strict.stderr, /Rendered 10 frames/, 'the probe could not read the file outside the project');
+    const open = run();
+    assert.equal(open.status, 0, open.stderr);
+    assert.match(open.stdout + open.stderr, /Rendered 20 frames/, 'without --strict-files it can, as in 0.2.12');
   });
 
   it('with strictFiles a package of an npm or pnpm workspace still loads from the node_modules of the root', async () => {

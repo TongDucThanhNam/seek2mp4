@@ -11,7 +11,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { isHyperframesHtml } from './hyperframes-audio.js';
-import { clipsIn, convertClips, type Clip } from './hyperframes-clips.js';
+import { clipsIn, convertClips, projectFileFilter, type Clip } from './hyperframes-clips.js';
 
 const { loadsOwnRuntime } = createRequire(import.meta.url)('../electron/hyperframes.cjs') as { loadsOwnRuntime(html: string): boolean };
 
@@ -21,6 +21,8 @@ const MEDIA_TIMEOUT_MS = 180000;
 const MEDIA_CONNECTIONS = 8;
 
 export interface HyperframesProject {
+  /** With --strict-files: the local files that the page may use (clips and sounds of its project). */
+  allowFile?: (file: string) => boolean;
   htmlPath: string;
   html: string;
   /** index.html, scene files and linked stylesheets. */
@@ -123,7 +125,7 @@ async function fetchText(url: string): Promise<string | null> {
 }
 
 /** Null when the entry is not a HyperFrames composition, or cannot be read (the page load reports that). */
-export async function loadHyperframesProject(entry: string, opts: { variables?: Record<string, unknown>; media?: boolean; sound?: boolean; ffmpeg?: () => string } = {}): Promise<HyperframesProject | null> {
+export async function loadHyperframesProject(entry: string, opts: { variables?: Record<string, unknown>; media?: boolean; sound?: boolean; ffmpeg?: () => string; strictFiles?: boolean } = {}): Promise<HyperframesProject | null> {
   const remote = /^https?:\/\//i.test(entry);
   let htmlPath: string;
   let html: string | null = null;
@@ -210,8 +212,12 @@ export async function loadHyperframesProject(entry: string, opts: { variables?: 
   const urls = opts.media === false ? [] : remoteMediaUrls(texts, opts.variables);
   if (urls.length > 0) dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-hf-'));
   const media = urls.length > 0 ? await downloadMedia(urls, dir!, warnings) : {};
-  if (opts.media !== false && opts.ffmpeg) await convertClips(clips, media, () => (dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-hf-'))), opts.ffmpeg, warnings);
+  const allowFile = !remote && opts.strictFiles ? projectFileFilter(htmlPath) : undefined;
+  const usable = allowFile ? clips.filter((c) => allowFile(c.file)) : clips;
+  if (usable.length < clips.length) warnings.push(`seek2mp4: warning — --strict-files: ${clips.length - usable.length} video clip${clips.length - usable.length === 1 ? ' is' : 's are'} outside the page's project folder, so seek2mp4 leaves ${clips.length - usable.length === 1 ? 'it' : 'them'} out (docs/pages.md, "Local files").`);
+  if (opts.media !== false && opts.ffmpeg) await convertClips(usable, media, () => (dir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-hf-'))), opts.ffmpeg, warnings);
   return {
+    ...(allowFile ? { allowFile } : {}),
     ...(remote && !loadsOwnRuntime(html) ? { served: fragment ? 'fragment' as const : 'document' as const } : {}),
     htmlPath, html, texts, styles, baseUrl: remote ? entry.split(/[?#]/)[0] : null, media, warnings,
     dispose: () => { if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* the system's temp cleanup gets it */ } } }

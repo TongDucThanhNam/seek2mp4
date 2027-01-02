@@ -179,11 +179,13 @@ Limits (measured on Electron 45 / Chromium 156):
 
 A page opened from a file can read any file you can read, through `fetch()`, `XMLHttpRequest`, an `<iframe>` or a worker: Electron allows it, and Chromium does not. A script that such a page loads from the web could read your private files and send them away. seek2mp4 keeps this by default, so that no project breaks, and a render warns once when a page reads the contents of a file outside its project. Images, video, fonts and scripts load from anywhere, without a warning.
 
-With `--strict-files` (`strictFiles: true` in the API), a page opened from a file loads only the files of its project, as a local web server would serve them, and seek2mp4's own readers of HyperFrames scenes and `<video>` clips read no other file for it. Use it for pages that you did not write.
+With `--strict-files` (`strictFiles: true` in the API), a page opened from a file loads only the files of its project, as a local web server would serve them. That holds while the CLI first opens the page to read `--duration`, `--fps` or the size of `--element` too, and seek2mp4's own readers of HyperFrames scenes, `<video>` clips and `--audio auto` sounds read no other file for it. Use it for pages that you did not write.
 
-- The project is the folder of the entry file, the nearest folder above it that holds `package.json` or `hyperframes.json`, or above that the root of a workspace (`pnpm-workspace.yaml`, a `package.json` with `workspaces`, `.git`), so that a package of a monorepo loads from the root's `node_modules`. It is never your home folder or a folder above it: a page kept right in such a folder gets only the files beside it that are not hidden, and no subfolder.
+- The project is the folder of the entry file, the nearest folder above it that holds `package.json` or `hyperframes.json`, or above that the root of a workspace (`pnpm-workspace.yaml`, a `package.json` with `workspaces`, `.git`), so that a package of a monorepo loads from the root's `node_modules`. It is never your home folder, a folder above it or the temp folder itself: a page kept right in such a folder gets only the files beside it that are not hidden, and no subfolder.
+- Every file inside the project can be loaded, hidden ones included (`.env`, `.git`, `.npmrc`). Keep secrets out of the folder of a page that you did not write, or give such a page a folder of its own.
 - A file reached through a symbolic link counts where the link leads. pnpm's links into `node_modules/.pnpm` stay in the workspace; a package linked with `npm link` from elsewhere does not.
-- seek2mp4's own files and the copies it makes in the temp folder are always allowed.
+- seek2mp4's own files and the copies it makes for this render are always allowed.
+- A file on a network share (`\\server\share\…`, `file://server/…`) is not loaded, and the render warns. Without `--strict-files` Chromium loads it as in 0.2.12; seek2mp4's own readers never open one.
 - `SEEK2MP4_PAGE_FILES` adds folders, separated as in `PATH` (`:`, or `;` on Windows).
 
 A page served over `http(s)` loads no local file in either case, as in Chromium. With `--audio auto`, the sound of a HyperFrames page from a server comes only from that server.

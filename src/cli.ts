@@ -276,12 +276,12 @@ function parseArgs(argv: string[]) {
 // --duration / --fps left out: take them from the page's window.__fx bridge. --width / --height left
 // out with --element: take the element's own size. One extra page load, only when something is missing;
 // an invalid value still fails validation as before.
-async function fillFromPage(opts: { entry: string; query?: string; width: number; height: number; loadTimeout?: number; fps: number; duration: number; element?: string }): Promise<void> {
+async function fillFromPage(opts: { entry: string; query?: string; width: number; height: number; loadTimeout?: number; fps: number; duration: number; element?: string; strictFiles?: boolean }): Promise<void> {
   const timing = [Number.isNaN(opts.duration) ? '--duration' : '', Number.isNaN(opts.fps) ? '--fps' : ''].filter(Boolean);
   const size = opts.element !== undefined && (Number.isNaN(opts.width) || Number.isNaN(opts.height));
   if ((timing.length === 0 && !size) || !opts.entry) return;
   const info = await probePage({
-    entry: opts.entry, query: opts.query, loadTimeout: opts.loadTimeout, element: size ? opts.element : undefined, fx: timing.length > 0,
+    entry: opts.entry, query: opts.query, loadTimeout: opts.loadTimeout, element: size ? opts.element : undefined, fx: timing.length > 0, strictFiles: opts.strictFiles,
     width: Number.isNaN(opts.width) ? undefined : opts.width, height: Number.isNaN(opts.height) ? undefined : opts.height
   });
   const notes: string[] = [];

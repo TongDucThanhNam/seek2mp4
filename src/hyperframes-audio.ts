@@ -216,7 +216,7 @@ function mountScenes(root: Node, dir: string, entryName: string): Map<Node, Scen
 /** Every audible clip of the composition at htmlPath, in film time and cut to totalSec. */
 export function planHyperframesAudio(
   htmlPath: string, totalSec: number, probe: (file: string) => MediaInfo,
-  opts: { variables?: Record<string, unknown>; baseUrl?: string | null; media?: Record<string, string> } = {}
+  opts: { variables?: Record<string, unknown>; baseUrl?: string | null; media?: Record<string, string>; allowFile?: (file: string) => boolean } = {}
 ): AudioPlan {
   const dir = path.dirname(htmlPath);
   const entryName = path.basename(htmlPath);
@@ -260,6 +260,7 @@ export function planHyperframesAudio(
       try { clean = decodeURIComponent(clean); } catch { /* a literal % in a file name */ }
       file = path.resolve(dir, clean);
       if (!fs.existsSync(file)) { warnings.push(`the audio file "${src}" was not found.`); file = null; }
+      else if (opts.allowFile && !opts.allowFile(file)) { warnings.push(`--strict-files: the audio file "${src}" is outside the page's project folder and is left out of the audio mix.`); file = null; }
     }
     files.set(el, file);
     return file;

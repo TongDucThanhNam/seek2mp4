@@ -330,6 +330,7 @@ async function runProbePage() {
     show: false, width: Number(cfg.W) || 640, height: Number(cfg.H) || 360,
     webPreferences: { offscreen: true, sandbox: false, backgroundThrottling: false }
   });
+  pageFileAccess.setProbePageFiles(w.webContents.id, String(p.url), Boolean(p.strictFiles));
   const deadline = Date.now() + timeoutMs;
   let timer = null;
   await Promise.race([
@@ -640,7 +641,9 @@ async function runWorkerSlot(slotId) {
       // Chromium gives up its own request for a clip that it has read enough of; seek2mp4 decodes the file itself.
       if (details.resourceType === 'media' && details.error === 'net::ERR_FAILED' && isLocalFile(details.url)) return;
       const folder = details.error === 'net::ERR_BLOCKED_BY_CLIENT' && /^file:/i.test(details.url) ? pageFileAccess.projectFolderOf(wc.id) : null;
-      if (folder) addPageLoadWarning(`seek2mp4: warning — --strict-files: ${pageFileAccess.shown(details.url)} is outside the page's project folder ${pageFileAccess.shown(folder)}, so it was not loaded (docs/pages.md, "Local files").`);
+      const remote = folder && /^file:\/\/(?!\/|localhost\/)/i.test(details.url);
+      if (remote) addPageLoadWarning(`seek2mp4: warning — --strict-files: ${pageFileAccess.shown(details.url)} is on a network share, which --strict-files does not load (docs/pages.md, "Local files").`);
+      else if (folder) addPageLoadWarning(`seek2mp4: warning — --strict-files: ${pageFileAccess.shown(details.url)} is outside the page's project folder ${pageFileAccess.shown(folder)}, so it was not loaded (docs/pages.md, "Local files").`);
       else addPageLoadWarning(`seek2mp4: warning — failed to load ${details.url} (${details.error})`);
     });
   }

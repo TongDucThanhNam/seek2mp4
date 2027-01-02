@@ -2,6 +2,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { hyperframesFontSheet } from './hyperframes-fonts.js';
 import { usesHyperframesEffects, loadHyperframesProject, type HyperframesProject } from './hyperframes-project.js';
 import { isHyperframesHtml, mixArgs, mixerFor, planHyperframesAudio, probeMedia, scriptsVolume, type AudioPlan, type MediaInfo } from './hyperframes-audio.js';
+import { projectFileFilter } from './hyperframes-clips.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { PassThrough, type Readable } from 'node:stream';
@@ -132,10 +133,10 @@ interface PreparedComposition extends PageComposition { project: HyperframesProj
 
 // A HyperFrames project names fonts, and may be served over http: read its files before the page opens.
 // Dispose the project when the render is over: the page reads its copies of remote media.
-async function prepareComposition(entry: string, seek: SeekMode | undefined, fps: number, variables?: HyperframesVariables, opts: { media?: boolean; sound?: boolean; ffmpegPath?: string } = {}): Promise<PreparedComposition> {
+async function prepareComposition(entry: string, seek: SeekMode | undefined, fps: number, variables?: HyperframesVariables, opts: { media?: boolean; sound?: boolean; ffmpegPath?: string; strictFiles?: boolean } = {}): Promise<PreparedComposition> {
   const none: PreparedComposition = { project: null, warnings: [] };
   if (seek !== undefined && seek !== 'auto' && seek !== 'hyperframes') return none;
-  const project = await loadHyperframesProject(entry, { variables, media: opts.media, sound: opts.sound, ffmpeg: () => resolveFfmpeg(opts.ffmpegPath) });
+  const project = await loadHyperframesProject(entry, { variables, media: opts.media, sound: opts.sound, ffmpeg: () => resolveFfmpeg(opts.ffmpegPath), strictFiles: opts.strictFiles });
   if (!project) return none;
   const sheet = await hyperframesFontSheet(project.texts, { styles: project.styles, remote: project.baseUrl !== null });
   const missing = sheet?.unavailable ?? [];
@@ -653,7 +654,7 @@ export interface PageInfo {
  * Loads the entry once in Electron and reads its window.__fx bridge (after waiting for
  * __fx.ready), so a render can take duration and fps from the page. Costs one page load.
  */
-export async function probePage(opts: { entry: string; query?: string; width?: number; height?: number; loadTimeout?: number; element?: string; fx?: boolean }): Promise<PageInfo> {
+export async function probePage(opts: { entry: string; query?: string; width?: number; height?: number; loadTimeout?: number; element?: string; fx?: boolean; strictFiles?: boolean }): Promise<PageInfo> {
   const url = resolveEntryUrl(opts.entry, opts.query);
   await ensureElectronRuntime();
   const backend = resolveBackend();
@@ -663,7 +664,7 @@ export async function probePage(opts: { entry: string; query?: string; width?: n
   const userDataDir = path.join(tmpDir, 'ud');
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.writeFileSync(cfgPath, JSON.stringify({
-    probePage: { url, loadTimeoutMs, element: opts.element ?? null, fx: opts.fx ?? true },
+    probePage: { url, loadTimeoutMs, element: opts.element ?? null, fx: opts.fx ?? true, strictFiles: Boolean(opts.strictFiles) },
     backend,
     W: opts.width ?? 640,
     H: opts.height ?? 360,
@@ -1444,6 +1445,8 @@ export interface ResolveAudioOptions {
   tmpDir?: string;
   warnings?: string[];
   tempFiles?: string[];
+  /** --strict-files: only sound files of the page's project go into the mix. */
+  strictFiles?: boolean;
 }
 
 const TRANSCODABLE_AUDIO_EXT = /\.(?:mp3|wav|wave|ogg|oga|opus|flac|aac|mka|webm|aif|aiff)$/i;
@@ -1546,7 +1549,8 @@ function mixHyperframesAudio(
   opts?: ResolveAudioOptions
 ): ExtractedAudioTrack | null | undefined {
   const warn = (msg: string) => opts?.warnings?.push(`seek2mp4: warning — --audio auto: ${msg}`);
-  const planOpts = { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media };
+  const allowFile = opts?.project?.allowFile ?? (opts?.strictFiles ? projectFileFilter(htmlPath) : undefined);
+  const planOpts = { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media, allowFile };
   const ff = tryFindFfmpegForAudio(opts?.ffmpegPath);
   if (!ff) {
     const assumed = planHyperframesAudio(htmlPath, durationSec, () => ({ duration: null, hasAudio: true }), planOpts);
@@ -1597,7 +1601,7 @@ export function resolveAudioTrackForEntry(
   if (!audio) {
     const hf = opts?.warnings ? readHyperframesEntry(entry, opts?.project) : null;
     if (hf) {
-      const { clips } = planHyperframesAudio(hf.htmlPath, durationSec, () => ({ duration: null, hasAudio: true }), { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media });
+      const { clips } = planHyperframesAudio(hf.htmlPath, durationSec, () => ({ duration: null, hasAudio: true }), { variables: opts?.variables, baseUrl: opts?.project?.baseUrl, media: opts?.project?.media, allowFile: opts?.project?.allowFile ?? (opts?.strictFiles ? projectFileFilter(hf.htmlPath) : undefined) });
       // A <video> may have no sound of its own; only <audio> clips are certainly missed.
       const count = clips.filter((c) => c.isAudio && c.volume > 0).length;
       if (count > 0) {
@@ -1666,6 +1670,7 @@ export function resolveAudioTrackForEntry(
     if (!st.isFile() || st.size > 2 * 1024 * 1024) return null;
     const html = fs.readFileSync(htmlPath, 'utf8');
     const dir = path.dirname(htmlPath);
+    const allowFile = opts?.strictFiles ? projectFileFilter(htmlPath) : null;
     const re = /<(video|audio|source)\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi;
     const seen = new Set<string>();
     const skippedReasons: string[] = [];
@@ -1688,6 +1693,10 @@ export function resolveAudioTrackForEntry(
       const candidate = path.resolve(dir, decoded);
       if (seen.has(candidate)) continue;
       seen.add(candidate);
+      if (allowFile && !allowFile(candidate)) {
+        if (tag === 'audio' || TRANSCODABLE_AUDIO_EXT.test(candidate)) skippedReasons.push(`"${rawSrc}" (outside the page's project folder, with --strict-files)`);
+        continue;
+      }
       const native = extractCached(candidate);
       if (native) return native;
       if (tag === 'audio' || TRANSCODABLE_AUDIO_EXT.test(candidate)) {
@@ -2608,7 +2617,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
   const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
   await ensureElectronRuntime();
   const electronBin = resolveElectronBinary();
-  const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { sound: Boolean(options.audio) && options.audio !== 'none', ffmpegPath: options.ffmpegPath });
+  const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { sound: Boolean(options.audio) && options.audio !== 'none', ffmpegPath: options.ffmpegPath, strictFiles: options.strictFiles });
   const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
   const audioWarnings: string[] = [...composition.warnings];
   const audioTempFiles: string[] = [];
@@ -2624,6 +2633,7 @@ export async function render(options: RenderOptions): Promise<RenderResult> {
 
   try {
   const audioTrack = resolveAudioTrackForEntry(options.audio, options.entry, options.duration, undefined, {
+    strictFiles: options.strictFiles,
     ffmpegPath: options.ffmpegPath,
     warnings: audioWarnings,
     tempFiles: audioTempFiles,
@@ -2840,7 +2850,7 @@ export function renderStream(options: RenderStreamOptions): RenderStreamHandle {
     if (options.atlas && !url.startsWith('file:')) {
       throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
     }
-    const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { ffmpegPath: options.ffmpegPath });
+    const composition = await prepareComposition(options.entry, options.seek, options.fps, options.variables, { ffmpegPath: options.ffmpegPath, strictFiles: options.strictFiles });
     const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...composition, variables: options.variables });
     const totalFramesEst = Math.max(1, Math.round(options.duration * options.fps));
     const rc = resolveRuntimeConfig({ ...options, estimatedFrames: totalFramesEst });
@@ -2946,7 +2956,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
   if (options.atlas && initialUrl && !initialUrl.startsWith('file:')) {
     throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
   }
-  const initial = options.entry ? await prepareComposition(options.entry, options.seek, options.fps, options.variables, { media: false }) : null;
+  const initial = options.entry ? await prepareComposition(options.entry, options.seek, options.fps, options.variables, { media: false, strictFiles: options.strictFiles }) : null;
   initial?.project?.dispose();
   const seekWire = seekModeWire(options.seek, options.remotion, options.allowStatic, options, { ...initial, media: undefined, variables: options.variables });
   // The wire names the font sheet, and one that differs from the warm page's makes the job load it again.
@@ -3058,7 +3068,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       const jobTmpDir = path.join(tmpDir, `job-${++jobCounter}`);
       fs.mkdirSync(jobTmpDir, { recursive: true });
       validateVariables(job.variables);
-      const composition = await prepareComposition(job.entry ?? jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { sound: Boolean(job.audio) && job.audio !== 'none', ffmpegPath: options.ffmpegPath });
+      const composition = await prepareComposition(job.entry ?? jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { sound: Boolean(job.audio) && job.audio !== 'none', ffmpegPath: options.ffmpegPath, strictFiles: job.strictFiles ?? options.strictFiles });
       const seekWire = jobWire(job, composition);
       const audioWarnings: string[] = [...composition.warnings];
       const outPath = path.resolve(job.output);
@@ -3068,6 +3078,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
       let directStream: DirectStreamConfig | undefined;
       try {
       const audioTrack = format === 'fmp4' ? null : resolveAudioTrackForEntry(job.audio, job.entry ?? jobUrl, job.duration, audioCache, {
+        strictFiles: job.strictFiles ?? options.strictFiles,
         ffmpegPath: options.ffmpegPath,
         tmpDir,
         warnings: audioWarnings,
@@ -3237,7 +3248,7 @@ export async function createRenderer(options: RendererOptions): Promise<Renderer
           throw new Error('--atlas needs a local file entry: the atlas page must be able to script every copy of the page.');
         }
         activeUrl = jobUrl;
-        const composition = await prepareComposition(jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { ffmpegPath: options.ffmpegPath });
+        const composition = await prepareComposition(jobUrl, job.seek ?? options.seek, options.fps, job.variables ?? options.variables, { ffmpegPath: options.ffmpegPath, strictFiles: job.strictFiles ?? options.strictFiles });
         const seekWire = jobWire(job, composition);
         const jobTmpDir = path.join(tmpDir, `stream-${++jobCounter}`);
         fs.mkdirSync(jobTmpDir, { recursive: true });

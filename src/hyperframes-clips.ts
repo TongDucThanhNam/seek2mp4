@@ -3,6 +3,7 @@
 // converted once, before the page opens.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveBackend } from './env.js';
@@ -97,6 +98,17 @@ const attr = (tag: string, name: string): string | undefined => {
 };
 
 /** Whether `file` is `folder` or inside it, symbolic links followed. False when either is missing. */
+const pageFileRules = createRequire(import.meta.url)('../electron/page-files.cjs') as {
+  pageFiles(entryUrl: string, opts: { strict: boolean }): unknown;
+  inProject(policy: unknown, file: string): boolean;
+};
+
+/** With --strict-files: whether a local file belongs to the project of the page at entryFile (electron/page-files.cjs). */
+export function projectFileFilter(entryFile: string): (file: string) => boolean {
+  const policy = pageFileRules.pageFiles(pathToFileURL(path.resolve(entryFile)).href, { strict: true });
+  return (file) => policy !== null && pageFileRules.inProject(policy, file);
+}
+
 export function insideFolder(folder: string, file: string): boolean {
   try {
     const rel = path.relative(fs.realpathSync(folder), fs.realpathSync(file));
