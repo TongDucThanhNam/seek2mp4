@@ -14,23 +14,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  cache-diag:
-    name: Which cache setting breaks http loads, ${{ matrix.version }}
+  lt-log:
+    name: The --load-timeout test with Chromium's log, with the fixes
     runs-on: windows-2025
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ['0.2.12', 'with the fixes']
+    timeout-minutes: 40
     env:
       SEEK2MP4_BACKEND: cpu
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          ref: ${{ matrix.version == '0.2.12' && 'd6fc16f9b66760882a9ba94c9644a9f17b4adb3e' || github.sha }}
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          path: tools
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: '22'
@@ -39,6 +30,20 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node dist/cli.js setup
-      - name: Diagnose
+      - run: node bench/ai-pages/setup.mjs
+      - name: Runs with the log
         shell: pwsh
-        run: node tools/.github/win-check/cache-diag2.mjs "$PWD"
+        run: |
+          $env:ELECTRON_ENABLE_LOGGING = 'file'
+          foreach ($n in 1..6) {
+            $env:ELECTRON_LOG_FILE = "$env:RUNNER_TEMP\el-$n.log"
+            node --test --test-name-pattern="Proposal 3: --load-timeout" test/render.test.mjs *> "$env:RUNNER_TEMP\rep.log"
+            $code = $LASTEXITCODE
+            Write-Host "RUN $n exit $code"
+            if ($code -ne 0) {
+              Select-String -Path "$env:RUNNER_TEMP\rep.log" -Pattern "ERR_FAILED" | Select-Object -First 1 | ForEach-Object { Write-Host ("  test: " + $_.Line.Trim()) }
+              if (Test-Path "$env:RUNNER_TEMP\el-$n.log") {
+                Select-String -Path "$env:RUNNER_TEMP\el-$n.log" -Pattern "ERROR|WARNING|net::|cache|Cache|ERR_" | Select-Object -First 25 | ForEach-Object { Write-Host ("  log: " + $_.Line.Substring(0, [Math]::Min(230, $_.Line.Length))) }
+              } else { Write-Host "  no log file" }
+            }
+          }
