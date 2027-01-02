@@ -45,7 +45,7 @@ A version with a pre-release suffix (`0.3.0-beta.1`) is published under the npm 
 
 | Job | What it does | Stops the release when |
 | --- | --- | --- |
-| `plan` | `release-check.mjs plan`: reads the registry and the tags on origin | The version is already on npm (nothing to publish); or tag `v<version>` exists on another commit |
+| `plan` | `release-check.mjs plan`: reads the registry and the tags on origin | The version is already on npm (nothing to publish); tag `v<version>` exists on another commit; or `check-pr.mjs` finds something that is [not allowed](security-standard.md#pull-requests) in the changes since the last release |
 | `test` | The CI workflow: Ubuntu 24.04, Node 22.12.0 (the `engines` minimum) and current 22, ffmpeg from apt, `setup`, the whole test suite in three parts. The push itself does not start CI a second time | Any test fails. Windows GPU tests skip on Linux with a reason |
 | `test-macos` | The macOS workflow: the whole suite on Apple Silicon. Passes at once when this code has passed there already, that is when only documentation, workflows and the version number have changed since | Any test fails, or GitHub has no Mac free. In that case the **macOS retry** workflow starts the job again up to three times; after that, use **Re-run failed jobs** |
 | `windows-native` | `build-windows-native.yml`: builds `native/seek2mp4_gpu.node` from `native/seek2mp4_gpu.cpp` with MSVC on a GitHub Windows runner, checks that it loads in Node and exports every function the source declares, and keeps it as an artifact | MSVC or fxc is missing, or the build or the check fails. The runner has no GPU, so the GPU path itself is only tested by `npm test` on a Windows machine |

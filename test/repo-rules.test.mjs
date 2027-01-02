@@ -35,13 +35,25 @@ describe('workflows', () => {
     });
   }
 
-  it('run a pull request\'s code only with a read-only token', () => {
+  it('give a pull request a read-only token, and check it with main\'s rules', () => {
     for (const [name, text] of Object.entries(workflows)) {
-      if (!/^ {2}pull_request_target:/m.test(text)) continue;
-      assert.ok(['pr-rules.yml', 'comment-guard.yml'].includes(name), `${name} uses pull_request_target`);
-      assert.match(text, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/, `${name} checks out the default branch`);
-      assert.doesNotMatch(code(text), /npm |git (?:checkout|switch|merge|pull)|cache:/, `${name} runs nothing of the pull request`);
+      // It runs with the rights of main. GitHub blocks it in public repositories, so the workflow would not start.
+      assert.doesNotMatch(code(text), /pull_request_target/, `${name} uses pull_request_target`);
+      if (/^ {2}pull_request:/m.test(code(text))) assert.doesNotMatch(code(text), /: write\b/, `${name} gives a pull request the right to write`);
     }
+    assert.match(code(workflows['pr-rules.yml']), /^ {2}pull_request:/m);
+    assert.match(code(workflows['pr-rules.yml']), /^ {4}name: PR rules$/m, 'the name that the rule for main asks for');
+    for (const name of ['pr-rules.yml', 'comment-guard.yml']) {
+      assert.match(workflows[name], /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/, `${name} checks out the default branch`);
+      assert.doesNotMatch(code(workflows[name]), /npm |git (?:checkout|switch|merge|pull)|cache:/, `${name} runs nothing of the pull request`);
+    }
+  });
+
+  it('check all changes since the last release before a new one', () => {
+    const { plan, pack } = jobs(workflows['release.yml']);
+    assert.match(plan, /fetch-depth: 0/);
+    assert.match(plan, /if: steps\.plan\.outputs\.publish == 'true'\n {8}run: \|\n[^]*git describe --tags[^]*node scripts\/check-pr\.mjs/);
+    assert.match(pack, /needs: \[plan, /);
   });
 
   it('stage a release from main only, with nothing but npm beside the token', () => {

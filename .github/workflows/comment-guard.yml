@@ -1,16 +1,15 @@
 name: Comment guard
 
-# Warns readers when an issue, a pull request text or a comment tells them to download and run something
-# (scripts/ci-comment-guard.mjs). These events run the default branch's version of this file, and the
-# checkout is that branch too: never the code of a pull request. The token can write comments and nothing
-# else, and the text of a stranger is never put into a command line.
+# Warns readers when an issue or a comment, also one on a pull request, tells them to download and run
+# something (scripts/ci-comment-guard.mjs). These events run the default branch's version of this file, and
+# the checkout is that branch too: never the code of a pull request. The token can write comments and
+# nothing else, and the text of a stranger is never put into a command line. The text at the top of a pull
+# request is not covered: that would need pull_request_target, which GitHub blocks in public repositories.
 on:
   issues:
     types: [opened, edited]
   issue_comment:
     types: [created, edited]
-  pull_request_target:
-    types: [opened, edited]
 
 permissions:
   contents: read
@@ -18,7 +17,7 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: comment-guard-${{ github.event.comment.id || github.event.issue.number || github.event.pull_request.number }}
+  group: comment-guard-${{ github.event.comment.id || github.event.issue.number }}
 
 jobs:
   look:

@@ -4,7 +4,7 @@
 //   node scripts/check-pr.mjs <base commit> <head commit>
 //
 // Reads both commits from git and never runs or checks out the pull request's code. Run by
-// .github/workflows/pr-rules.yml from main, so a pull request cannot change its own check.
+// .github/workflows/pr-rules.yml in main's version, and by release.yml on all changes since the last release.
 // Exit code 1 for what may not be merged. Everything else worth a closer look is printed as a notice.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';

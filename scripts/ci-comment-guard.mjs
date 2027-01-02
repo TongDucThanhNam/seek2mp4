@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Answers an issue, pull request text or comment that tells readers to download and run something, so that
+// Answers an issue or a comment that tells readers to download and run something, so that
 // the next reader sees a warning. A comment by someone who never contributed here is hidden as well; the
 // maintainer can show it again. Run by .github/workflows/comment-guard.yml.
 //
@@ -16,8 +16,8 @@ const TRUSTED = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
 /** What to do about a GitHub event: null, or { number, key, hide, what }. */
 export function decide(event) {
-  const thing = event.comment || event.issue || event.pull_request;
-  const number = (event.issue || event.pull_request)?.number;
+  const thing = event.comment || event.issue;
+  const number = event.issue?.number;
   if (!thing || !Number.isInteger(number) || TRUSTED.has(thing.author_association) || thing.user?.type === 'Bot') return null;
   const found = findUnsafe(`${event.comment ? '' : thing.title || ''}\n${thing.body || ''}`);
   if (found.length === 0) return null;

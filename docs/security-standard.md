@@ -40,13 +40,13 @@ If one of these is not so, reject the version (`npm stage reject <stage-id>`) an
 
 ## Pull requests
 
-[`pr-rules.yml`](../.github/workflows/pr-rules.yml) runs [`check-pr.mjs`](../scripts/check-pr.mjs) from `main` on every pull request, whoever sent it.
+[`pr-rules.yml`](../.github/workflows/pr-rules.yml) runs [`check-pr.mjs`](../scripts/check-pr.mjs) from `main` on every pull request, whoever sent it. A first pull request waits until the maintainer lets its workflows run. A pull request can change that workflow file, so read changes in `.github/` first; the release checks everything since the last version again. **Checked**
 
 1. **No binaries.** No program, library, archive or WebAssembly, also not "just for testing". CI builds them from source. The one exception is `electron/cpu-pack.wasm`, together with its source: CI compiles it again and compares the bytes. **Checked**
 2. **No install scripts** (`preinstall`, `install`, `postinstall`): they run on the machine of everyone who installs. **Checked**
 3. **Dependencies.** Electron is the only one at run time, and it stays that way unless the maintainer decides otherwise in an issue. A package in a lock file comes from registry.npmjs.org and has a sha512 hash. **Checked.** For a new development dependency, the pull request says why, who maintains it and how old the version is: at least three days, unless it fixes a hole.
 4. **No hidden characters**, which make code read differently from what it does. **Checked**
-5. **GitHub actions by commit**, with the version in a comment, and `persist-credentials: false`. A workflow asks for the rights it needs and no more. A stranger's text reaches a command through `env`, never through `${{ }}`. `pull_request_target` never touches the pull request's code. **Checked**
+5. **GitHub actions by commit**, with the version in a comment, and `persist-credentials: false`. A workflow asks for the rights it needs and no more. A stranger's text reaches a command through `env`, never through `${{ }}`. No workflow uses `pull_request_target`, which runs with the rights of `main` and which GitHub blocks in public repositories. **Checked**
 6. **Read closely** what the check lists: workflows, scripts, native code, minified bundles, and the files that tell coding agents what to do (`AGENTS.md`, `skills/`).
 7. **Do not run a stranger's branch on your own computer before you have read it.** CI runs it on a machine that is thrown away and has nothing to steal.
 8. The maintainer merges. Nobody merges their own change without a green **PR rules** and **CI result**.
