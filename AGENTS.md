@@ -133,7 +133,7 @@ Keep the numbers honest:
 | `electron/preload.cjs`, `electron/worker.cjs` | Capture loop, page side and host side; frame markers; Chromium switches | 🔴 `docs/research/capture-invariants.md` · 🔵 `docs/architecture.md` "Marker protocol & epoch rewind" ~0.3k |
 | `electron/shm-frames.cjs`, `electron/cpu-acc.cjs`, `native/cpu-pack/pack.c` | CPU backend: Linux capture, SIMD kernels | 🔴 `docs/research/capture-invariants.md` · 🔵 `docs/cpu-backend.md` "How it works" and "Shared-memory capture (Linux x64)" ~1.2k · 🟣 r50, r61 |
 | `native/seek2mp4_gpu.cpp`, `electron/native-acc.cjs` | Windows engine: D3D11, NVENC, NVOF, NVDEC, QuickSync | 🔵 `docs/internals.md` ~1.9k · 🔴 `docs/research/no-gain.md` · 🟣 r09, r13, r14; Intel r57, r58 |
-| `electron/arc-acc.cjs`, `native/arc/` (built by `native/arc/build.sh`, not committed) | Linux zero-copy engine: dma-buf → VA-API (`SEEK2MP4_ARC=1`) | 🔵 `docs/cpu-backend.md` "Linux zero-copy on Intel Arc (opt-in)" ~1.3k |
+| `electron/arc-acc.cjs`, `native/arc/` (built by `native/arc/build.sh`, not committed), `src/arc-check.ts` | Linux zero-copy engine: dma-buf → VA-API, and the check by `setup` that turns it on | 🔵 `docs/cpu-backend.md` "Linux zero-copy on Intel Arc" ~1.6k |
 | `src/pool.ts` | Workers, segments, shared queue, stealing | 🔵 `docs/architecture.md` "Process & GPU model", item 1 ~2k · 🟣 r28, r33, r46 |
 | `electron/virtual-time.cjs` | Virtual clock for pages without `window.seek` | 🔵 `docs/pages.md` "Pages without `window.seek` (virtual time)" ~1.5k · 🟣 r26, r30, r44, r47 |
 | `electron/media-seek.cjs`, `electron/webm-demux.cjs`, `electron/media-file.cjs`, `electron/video-source-redirect.cjs` | Seek adapters, `<video>` | 🟣 r02, r19, r42 |

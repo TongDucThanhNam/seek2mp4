@@ -1,5 +1,8 @@
 import { after, test, timed } from './parts.mjs';
 import { assertSamePicture } from './same-picture.mjs';
+
+// These tests are about the CPU backend (same bytes, shared-memory capture), also on a machine where setup turned zero-copy on.
+process.env.SEEK2MP4_ARC ??= '0';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

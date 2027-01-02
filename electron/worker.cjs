@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const net = require('node:net');
 const path = require('node:path');
 const { fileURLToPath, pathToFileURL } = require('node:url');
-const { app, BrowserWindow, ipcMain, sharedTexture } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeTheme, sharedTexture } = require('electron');
 require('./page-permissions.cjs').denyPermissionsInApp(require('electron'));
 const { createNativeAccumulator, releaseNativeShm } = require('./native-acc.cjs');
 const { createCpuAddon } = require('./cpu-acc.cjs');
@@ -45,6 +45,8 @@ const macVt = macGpu && cfg.encoder === 'vt';
 // Linux Arc zero-copy (env.ts ARC_ARGS): Chromium composites on the GPU and paints into a dma-buf;
 // the fd goes straight to VA-API (electron/arc-acc.cjs).
 const arcCapture = cpuBackend && process.platform === 'linux' && (cfg.chromiumArgs || []).includes('--use-angle=vulkan');
+// The desktop's dark mode must not reach the page; headless Chromium is light.
+if (arcCapture) nativeTheme.themeSource = 'light';
 const gpuEngine = macVt || arcCapture;
 // Read finished frames straight from Chromium's shared memory instead of 'paint' (shm-frames.cjs).
 const shmCapture = cpuBackend && !arcCapture && shmCaptureSupported();
