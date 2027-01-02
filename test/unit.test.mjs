@@ -390,6 +390,28 @@ describe('persistent Chromium cache sets', () => {
     }
   });
 
+  it('tightens pre-existing cache directories to 0700 and refuses a symlink root on POSIX', { skip: process.platform === 'win32' }, () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'seek2mp4-cache-perm-'));
+    try {
+      const existing = path.join(base, 'existing');
+      fs.mkdirSync(existing, { mode: 0o755 });
+      fs.chmodSync(existing, 0o755);
+      const lease = acquireCacheSet(existing);
+      assert.ok(lease);
+      assert.equal(fs.statSync(existing).mode & 0o777, 0o700, 'tightened pre-existing directory to 0700');
+      lease.release();
+
+      const target = path.join(base, 'target');
+      fs.mkdirSync(target, { mode: 0o755 });
+      const sym = path.join(base, 'symlink-root');
+      fs.symlinkSync(target, sym);
+      assert.equal(acquireCacheSet(sym), null, 'refuses symlink cache root');
+      assert.equal(fs.statSync(target).mode & 0o777, 0o755, 'did not chmod symlink target');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('reclaims locks left by dead processes, by this process or old empty ones, but not live ones', () => {
     const root = tmpRoot();
     try {
