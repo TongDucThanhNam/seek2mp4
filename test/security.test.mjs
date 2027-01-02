@@ -159,6 +159,38 @@ describe('the daemon', () => {
       else process.env.SEEK2MP4_DAEMON_FILE = before;
     }
   });
+
+  timed('answers more than 32 clients that wait at the same time', async () => {
+    const before = process.env.SEEK2MP4_DAEMON_FILE;
+    const stateFile = path.join(dir, 'daemon-many.json');
+    process.env.SEEK2MP4_DAEMON_FILE = stateFile;
+    try {
+      const { port } = await startDaemon({ idleTimeoutMs: 60000 });
+      const { token } = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      const count = 48;
+      const sockets = await Promise.all(Array.from({ length: count }, () => new Promise((resolve) => {
+        const sock = net.connect(port, '127.0.0.1');
+        sock.on('error', () => resolve(sock));
+        sock.once('connect', () => resolve(sock));
+      })));
+      const req = JSON.stringify({ cmd: 'ping', token }) + '\n';
+      const results = await Promise.all(sockets.map((sock) => new Promise((resolve) => {
+        let got = '';
+        sock.on('data', (d) => { got += d; });
+        sock.on('error', () => {});
+        sock.on('close', () => {
+          try { resolve(Boolean(JSON.parse(got.trim()).ok)); } catch { resolve(false); }
+        });
+        if (!sock.destroyed && sock.writable) sock.write(req);
+        else resolve(false);
+      })));
+      assert.equal(results.filter(Boolean).length, count, `expected all ${count} clients to get ok:true`);
+    } finally {
+      await stopDaemon().catch(() => {});
+      if (before === undefined) delete process.env.SEEK2MP4_DAEMON_FILE;
+      else process.env.SEEK2MP4_DAEMON_FILE = before;
+    }
+  });
 });
 
 describe('strictFiles per renderer', () => {
